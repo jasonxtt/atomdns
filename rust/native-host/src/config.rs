@@ -617,6 +617,8 @@ pub struct CompiledConfig {
     pub listeners: Vec<ListenerConfig>,
     pub response_policies: Vec<ResponsePolicyConfig>,
     pub ip_sets: Vec<IpSetConfig>,
+    /// Every compiled `hosts` policy with its management eligibility.
+    pub hosts: Vec<crate::policy::HostsPolicyConfig>,
     /// Every compiled `domain_mapper`, in declaration order.
     pub domain_mappers: Vec<DomainMapperConfig>,
     pub response_ip_rules: Vec<ResponseIpRuleConfig>,
@@ -2257,6 +2259,7 @@ fn compile_definitions(
     let mut provider_rules: BTreeMap<String, providers::ProviderRules> = BTreeMap::new();
     let mut adguard_rules: BTreeMap<String, providers::AdguardRules> = BTreeMap::new();
     let mut rule_providers: Vec<Rc<crate::rule_sources::Provider>> = Vec::new();
+    let mut hosts: Vec<crate::policy::HostsPolicyConfig> = Vec::new();
     for (index, plugin) in definitions.iter().enumerate() {
         match kinds[index].1 {
             PluginKind::Ecs => {
@@ -2280,12 +2283,26 @@ fn compile_definitions(
                 let path = format!("{}.args", plugin.source_path);
                 let policy = if kinds[index].1 == PluginKind::Hosts {
                     let mut candidate_inputs = candidate_inputs.borrow_mut();
-                    ResponsePolicy::Hosts(Rc::new(policy::hosts_with_inputs(
+                    let record_lines =
+                        crate::managed_hosts::ManagedHosts::records_lines(&inline, &files);
+                    let rules = Rc::new(policy::Live::new(policy::hosts_with_inputs(
                         &inline,
                         &files,
                         &path,
                         candidate_inputs.as_mut(),
-                    )?))
+                        record_lines,
+                        0,
+                    )?));
+                    hosts.push(crate::policy::HostsPolicyConfig {
+                        tag: plugin.tag.clone(),
+                        management: Some(crate::managed_hosts::ManagedHosts::new(
+                            &inline,
+                            &files,
+                            Rc::clone(&rules),
+                        )),
+                        rules: Rc::clone(&rules),
+                    });
+                    ResponsePolicy::Hosts(rules)
                 } else {
                     let mut candidate_inputs = candidate_inputs.borrow_mut();
                     ResponsePolicy::Redirect(Rc::new(policy::redirects_with_inputs(
@@ -3040,13 +3057,7 @@ fn compile_definitions(
     }
     // Decide eligibility only after every sequence (including anonymous &file
     // IP sources) has compiled. A second read through any alias is a conflict.
-    for set in &mut ip_sets {
-        let Some(management) = &mut set.management else {
-            continue;
-        };
-        let Some(file) = &management.file else {
-            continue;
-        };
+    let shared = |file: &PathBuf| {
         let aliases = |path: &&PathBuf| {
             crate::managed_ip::actual_path(path) == *file || paths_collide(file, path)
         };
@@ -3055,7 +3066,27 @@ fn compile_definitions(
             .borrow()
             .as_ref()
             .map_or(0, |inputs| inputs.reads.iter().filter(aliases).count());
-        if declared > 1 || reads > 1 {
+        declared > 1 || reads > 1
+    };
+    for set in &mut ip_sets {
+        let Some(management) = &mut set.management else {
+            continue;
+        };
+        let Some(file) = management.file.clone() else {
+            continue;
+        };
+        if shared(&file) {
+            management.reason = Some("the file is shared with other configuration readers".into());
+        }
+    }
+    for policy in &mut hosts {
+        let Some(management) = &mut policy.management else {
+            continue;
+        };
+        let Some(file) = management.file.clone() else {
+            continue;
+        };
+        if shared(&file) {
             management.reason = Some("the file is shared with other configuration readers".into());
         }
     }
@@ -3078,6 +3109,7 @@ fn compile_definitions(
             .map(|(listener, _)| listener)
             .collect(),
         response_policies,
+        hosts,
         ip_sets,
         domain_mappers,
         response_ip_rules: response_ip_rules.into_inner(),
@@ -6790,5 +6822,78 @@ plugins:
         assert_eq!(o1.as_str(), "203.0.113.99:53");
         assert!(!o1.ptr_eq(&o2));
         assert_eq!(config.peer_labels.borrow().len(), super::PEER_LABELS_CAP);
+    }
+
+    #[test]
+    fn hosts_are_manageable_only_from_one_dedicated_txt_file() {
+        let root =
+            std::env::temp_dir().join(format!("atomdns-hosts-eligibility-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("hosts.txt"),
+            "# hand maintained\na.example 192.0.2.1\n",
+        )
+        .unwrap();
+        let yaml = |plugins: &str| {
+            format!(
+                "log: {{level: error}}\nplugins:\n{plugins}  - tag: upstream\n    type: forward\n    args: {{upstreams: [{{addr: udp://127.0.0.1:19000}}]}}\n  - tag: main\n    type: sequence\n    args:\n      - exec: $local\n      - exec: $upstream\n  - tag: listener\n    type: udp_server\n    args: {{entry: main, listen: '127.0.0.1:15353', enable_audit: false}}\n"
+            )
+        };
+        let dedicated = super::compile_yaml_with_base(
+            &yaml("  - tag: local\n    type: hosts\n    args: {files: ['hosts.txt']}\n"),
+            &root,
+        )
+        .expect("dedicated hosts file");
+        let management = dedicated.hosts[0].management.as_ref().unwrap();
+        assert!(management.reason.is_none(), "{:?}", management.reason);
+        assert_eq!(
+            dedicated.hosts[0].rules.get().lines(),
+            ["# hand maintained", "a.example 192.0.2.1"]
+        );
+
+        let shared = super::compile_yaml_with_base(
+            &yaml(
+                "  - tag: local\n    type: hosts\n    args: {files: ['hosts.txt']}\n  - tag: other\n    type: hosts\n    args: {files: ['hosts.txt']}\n",
+            ),
+            &root,
+        )
+        .expect("shared hosts file");
+        assert_eq!(
+            shared.hosts[0]
+                .management
+                .as_ref()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("the file is shared with other configuration readers")
+        );
+        assert_eq!(
+            shared.hosts[1]
+                .management
+                .as_ref()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("the file is shared with other configuration readers")
+        );
+
+        let inline = super::compile_yaml_with_base(
+            &yaml(
+                "  - tag: local\n    type: hosts\n    args: {entries: ['a.example 192.0.2.1']}\n",
+            ),
+            &root,
+        )
+        .expect("inline hosts");
+        assert_eq!(
+            inline.hosts[0]
+                .management
+                .as_ref()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("inline entries are configured")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

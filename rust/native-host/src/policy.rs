@@ -15,6 +15,29 @@ pub const POLICY_RULE_LIMIT: usize = 1_000_000;
 pub struct DomainPayload<T> {
     matcher: MixMatcher<usize>,
     values: Vec<T>,
+    /// Accepted source lines in load order, for `/show`. Only a payload that
+    /// may be edited at runtime records them; every other payload leaves this
+    /// empty and pays nothing.
+    lines: Vec<String>,
+}
+
+/// A value read whole at each use and replaced whole on publication. A reader
+/// holding the previous `Rc` keeps using that generation until it drops it.
+pub struct Live<T>(std::cell::RefCell<Rc<T>>);
+
+impl<T> Live<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(std::cell::RefCell::new(Rc::new(value)))
+    }
+
+    pub fn get(&self) -> Rc<T> {
+        Rc::clone(&self.0.borrow())
+    }
+
+    /// Publishes `value` and returns the replaced generation.
+    pub(crate) fn replace(&self, value: Rc<T>) -> Rc<T> {
+        std::mem::replace(&mut *self.0.borrow_mut(), value)
+    }
 }
 
 #[cfg(test)]
@@ -117,6 +140,12 @@ mod special_group_cname_tests {
     }
 }
 impl<T> DomainPayload<T> {
+    /// The accepted source lines, as `/show` prints them.
+    #[must_use]
+    pub fn lines(&self) -> &[String] {
+        &self.lines
+    }
+
     #[must_use]
     pub fn lookup(&self, domain: &str) -> Option<&T> {
         self.matcher
@@ -139,7 +168,7 @@ pub struct HostAddresses {
 }
 pub enum ResponsePolicy {
     CnameRemover,
-    Hosts(Rc<DomainPayload<HostAddresses>>),
+    Hosts(Rc<Live<DomainPayload<HostAddresses>>>),
     Redirect(Rc<DomainPayload<String>>),
     Ttl(TtlPolicy),
     Ecs(crate::ecs::EcsPolicy),
@@ -149,6 +178,50 @@ pub struct ResponsePolicyConfig {
     pub executable: ExecutableId,
     pub policy: ResponsePolicy,
 }
+pub struct HostsPolicyConfig {
+    pub tag: String,
+    /// The generation the query side reads; a managed edit replaces it whole.
+    pub rules: Rc<Live<DomainPayload<HostAddresses>>>,
+    pub(crate) management: Option<crate::managed_hosts::ManagedHosts>,
+}
+
+/// One compiled hosts payload, movable off the DNS thread and then published as
+/// the immutable generation a query reads.
+pub(crate) struct CompiledHosts {
+    matcher: MixMatcher<usize>,
+    values: Vec<HostAddresses>,
+    lines: Vec<String>,
+}
+
+impl CompiledHosts {
+    /// The accepted source lines, which is also what is persisted.
+    pub(crate) fn lines(&self) -> &[String] {
+        &self.lines
+    }
+
+    pub(crate) fn into_payload(self) -> DomainPayload<HostAddresses> {
+        DomainPayload {
+            matcher: self.matcher,
+            values: self.values,
+            lines: self.lines,
+        }
+    }
+}
+
+/// Compiles submitted rules exactly like a hosts rule file, recording the
+/// accepted lines. Errors name the submitted line.
+pub(crate) fn compile_hosts_lines(
+    values: &[String],
+    path: &str,
+) -> Result<CompiledHosts, ConfigError> {
+    let payload = hosts_with_inputs(values, &[], path, None, true, 1)?;
+    Ok(CompiledHosts {
+        matcher: payload.matcher,
+        values: payload.values,
+        lines: payload.lines,
+    })
+}
+
 pub struct IpSetConfig {
     pub tag: String,
     pub prefixes: Rc<IpListHandle>,
@@ -223,8 +296,31 @@ impl TtlPolicy {
 pub(crate) struct RuleBudget {
     bytes: usize,
     rules: usize,
+    /// When set, every non-empty source line is recorded before comment
+    /// stripping, so an editable list can round-trip what the user wrote.
+    lines: Option<Vec<String>>,
+    /// The number of the first inline entry in error locations: `0` keeps the
+    /// historical index, `1` matches how a submitted list is counted.
+    inline_line_base: usize,
 }
 impl RuleBudget {
+    /// Records the trimmed source lines as they are read.
+    pub(crate) fn recording() -> Self {
+        Self {
+            lines: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn with_inline_line_base(mut self, base: usize) -> Self {
+        self.inline_line_base = base;
+        self
+    }
+
+    pub(crate) fn take_lines(&mut self) -> Vec<String> {
+        self.lines.take().unwrap_or_default()
+    }
+
     pub(crate) fn load_with_inputs(
         &mut self,
         inline: &[String],
@@ -235,7 +331,11 @@ impl RuleBudget {
         mut consume: impl FnMut(&str, &str) -> Result<(), ConfigError>,
     ) -> Result<(), ConfigError> {
         for (index, line) in inline.iter().enumerate() {
-            self.line(line.as_bytes(), &format!("{path}[{index}]"), &mut consume)?;
+            self.line(
+                line.as_bytes(),
+                &format!("{path}[{}]", index + self.inline_line_base),
+                &mut consume,
+            )?;
         }
         for file in files {
             let file_path = file.clone();
@@ -342,6 +442,12 @@ impl RuleBudget {
         }
         let text = std::str::from_utf8(content)
             .map_err(|_| ConfigError::new(path, "rules must be UTF-8 text"))?;
+        if let Some(lines) = self.lines.as_mut() {
+            let raw = text.trim();
+            if !raw.is_empty() {
+                lines.push(raw.to_owned());
+            }
+        }
         let text = text.split('#').next().unwrap_or("").trim();
         if text.is_empty() {
             return Ok(());
@@ -359,40 +465,41 @@ pub(crate) fn domain_payload_with_inputs<T>(
     files: &[PathBuf],
     path: &str,
     inputs: Option<&mut crate::special_groups::CandidateInputSet>,
+    record_lines: bool,
+    inline_line_base: usize,
     parse: impl Fn(&[&str], &str) -> Result<T, ConfigError>,
 ) -> Result<DomainPayload<T>, ConfigError> {
     let mut entries: Vec<(String, T)> = Vec::new();
     let mut positions = BTreeMap::new();
-    RuleBudget::default().load_with_inputs(
-        inline,
-        files,
-        false,
-        path,
-        inputs,
-        |line, location| {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            let (kind, pattern) = fields[0].split_once(':').unwrap_or(("full", fields[0]));
-            let pattern = if kind == "regexp" {
-                pattern.to_owned()
-            } else {
-                normalize(pattern)
-            };
-            let canonical = format!("{kind}:{pattern}");
-            // Validate each rule even if a later duplicate would replace it.
-            let mut validator = MixMatcher::new();
-            validator
-                .add(&canonical, ())
-                .map_err(|error| ConfigError::new(location, error.to_string()))?;
-            let value = parse(&fields[1..], location)?;
-            if let Some(index) = positions.get(&canonical).copied() {
-                entries[index] = (canonical, value);
-            } else {
-                positions.insert(canonical.clone(), entries.len());
-                entries.push((canonical, value));
-            }
-            Ok(())
-        },
-    )?;
+    let mut budget = if record_lines {
+        RuleBudget::recording()
+    } else {
+        RuleBudget::default()
+    }
+    .with_inline_line_base(inline_line_base);
+    budget.load_with_inputs(inline, files, false, path, inputs, |line, location| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let (kind, pattern) = fields[0].split_once(':').unwrap_or(("full", fields[0]));
+        let pattern = if kind == "regexp" {
+            pattern.to_owned()
+        } else {
+            normalize(pattern)
+        };
+        let canonical = format!("{kind}:{pattern}");
+        // Validate each rule even if a later duplicate would replace it.
+        let mut validator = MixMatcher::new();
+        validator
+            .add(&canonical, ())
+            .map_err(|error| ConfigError::new(location, error.to_string()))?;
+        let value = parse(&fields[1..], location)?;
+        if let Some(index) = positions.get(&canonical).copied() {
+            entries[index] = (canonical, value);
+        } else {
+            positions.insert(canonical.clone(), entries.len());
+            entries.push((canonical, value));
+        }
+        Ok(())
+    })?;
     let mut matcher = MixMatcher::new();
     let mut values = Vec::with_capacity(entries.len());
     for (rule, value) in entries {
@@ -401,29 +508,44 @@ pub(crate) fn domain_payload_with_inputs<T>(
             .map_err(|error| ConfigError::new(path, error.to_string()))?;
         values.push(value);
     }
-    Ok(DomainPayload { matcher, values })
+    let lines = budget.take_lines();
+    Ok(DomainPayload {
+        matcher,
+        values,
+        lines,
+    })
 }
 pub(crate) fn hosts_with_inputs(
     inline: &[String],
     files: &[PathBuf],
     path: &str,
     inputs: Option<&mut crate::special_groups::CandidateInputSet>,
+    record_lines: bool,
+    inline_line_base: usize,
 ) -> Result<DomainPayload<HostAddresses>, ConfigError> {
-    domain_payload_with_inputs(inline, files, path, inputs, |fields, location| {
-        let mut result = HostAddresses {
-            ipv4: Vec::new(),
-            ipv6: Vec::new(),
-        };
-        for field in fields {
-            match field.parse::<IpAddr>().map_err(|_| {
-                ConfigError::new(location, format!("invalid hosts address `{field}`"))
-            })? {
-                IpAddr::V4(ip) => result.ipv4.push(ip),
-                IpAddr::V6(ip) => result.ipv6.push(ip),
+    domain_payload_with_inputs(
+        inline,
+        files,
+        path,
+        inputs,
+        record_lines,
+        inline_line_base,
+        |fields, location| {
+            let mut result = HostAddresses {
+                ipv4: Vec::new(),
+                ipv6: Vec::new(),
+            };
+            for field in fields {
+                match field.parse::<IpAddr>().map_err(|_| {
+                    ConfigError::new(location, format!("invalid hosts address `{field}`"))
+                })? {
+                    IpAddr::V4(ip) => result.ipv4.push(ip),
+                    IpAddr::V6(ip) => result.ipv6.push(ip),
+                }
             }
-        }
-        Ok(result)
-    })
+            Ok(result)
+        },
+    )
 }
 #[cfg(test)]
 fn hosts(
@@ -431,7 +553,7 @@ fn hosts(
     files: &[PathBuf],
     path: &str,
 ) -> Result<DomainPayload<HostAddresses>, ConfigError> {
-    hosts_with_inputs(inline, files, path, None)
+    hosts_with_inputs(inline, files, path, None, false, 0)
 }
 pub(crate) fn redirects_with_inputs(
     inline: &[String],
@@ -439,7 +561,7 @@ pub(crate) fn redirects_with_inputs(
     path: &str,
     inputs: Option<&mut crate::special_groups::CandidateInputSet>,
 ) -> Result<DomainPayload<String>, ConfigError> {
-    domain_payload_with_inputs(inline, files, path, inputs, |fields, location| {
+    domain_payload_with_inputs(inline, files, path, inputs, false, 0, |fields, location| {
         if fields.len() != 1 {
             return Err(ConfigError::new(
                 location,
@@ -875,6 +997,8 @@ pub(crate) fn apply_wire_policy(
             let Some(domain) = crate::matchers::wire_name_to_ascii_domain(&q.qname_wire) else {
                 return Ok(false);
             };
+            // One generation for the whole answer: the handle is read once.
+            let rules = rules.get();
             let Some(addresses) = rules.lookup(&domain) else {
                 return Ok(false);
             };
@@ -993,6 +1117,71 @@ mod wire_tests {
         (ExecutionState::new(header, question), wire)
     }
     #[test]
+    fn a_published_hosts_generation_answers_the_next_query() {
+        let rules = Rc::new(Live::new(
+            hosts(&["a.example 192.0.2.1".into()], &[], "fixture").unwrap(),
+        ));
+        let policy = ResponsePolicy::Hosts(Rc::clone(&rules));
+        fn answer(policy: &ResponsePolicy) -> hickory_proto::rr::RData {
+            let (mut state, raw) = state(RecordType::A, DNSClass::IN, "a.example");
+            assert!(apply_wire_policy(policy, &mut state, &raw).unwrap());
+            let atomdns_sequence_core::ResponseState::Raw(wire) = &state.response else {
+                panic!("hosts must answer with a raw response")
+            };
+            let message = Message::from_vec(wire.as_bytes()).unwrap();
+            message.answers()[0].data().clone()
+        }
+        use hickory_proto::rr::{RData, rdata};
+        assert_eq!(
+            answer(&policy),
+            RData::A(rdata::A("192.0.2.1".parse().unwrap()))
+        );
+        // A reader that already took this generation keeps it; the next query
+        // takes the published one.
+        let pinned = rules.get();
+        rules.replace(Rc::new(
+            hosts(&["a.example 192.0.2.9".into()], &[], "fixture").unwrap(),
+        ));
+        assert_eq!(
+            pinned.lookup("a.example").unwrap().ipv4[0].octets(),
+            [192, 0, 2, 1]
+        );
+        assert_eq!(
+            answer(&policy),
+            RData::A(rdata::A("192.0.2.9".parse().unwrap()))
+        );
+    }
+    #[test]
+    fn recorded_lines_keep_comments_and_inline_notes() {
+        let payload = hosts_with_inputs(
+            &[
+                "# managed by hand".into(),
+                "a.example 192.0.2.1 # office".into(),
+                "".into(),
+            ],
+            &[],
+            "fixture",
+            None,
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            payload.lines(),
+            ["# managed by hand", "a.example 192.0.2.1 # office"]
+        );
+        let silent = hosts_with_inputs(
+            &["a.example 192.0.2.1".into()],
+            &[],
+            "fixture",
+            None,
+            false,
+            0,
+        )
+        .unwrap();
+        assert!(silent.lines().is_empty());
+    }
+    #[test]
     fn no_op_hosts_preserves_existing_response_and_generation() {
         let rules = hosts(
             &["a.example 192.0.2.1".into(), "empty.example".into()],
@@ -1000,7 +1189,7 @@ mod wire_tests {
             "fixture",
         )
         .unwrap();
-        let policy = ResponsePolicy::Hosts(Rc::new(rules));
+        let policy = ResponsePolicy::Hosts(Rc::new(Live::new(rules)));
         for (name, kind, class) in [
             ("miss.example", RecordType::A, DNSClass::IN),
             ("empty.example", RecordType::A, DNSClass::IN),

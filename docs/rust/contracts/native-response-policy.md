@@ -2,7 +2,7 @@
 
 ## 1. Scope / Trigger
 
-S1 of `rust-native-response-policy-ip-rules` compiles immutable startup policy descriptors. Runtime hosts/TTL, scoped redirect and expanded IP execution follow in S2–S4. Do not serve descriptors that the request driver cannot execute: assembly currently rejects incomplete policies before listener I/O.
+S1 of `rust-native-response-policy-ip-rules` compiles startup policy descriptors. Runtime hosts/TTL, scoped redirect and expanded IP execution follow in S2–S4. Do not serve descriptors that the request driver cannot execute: assembly currently rejects incomplete policies before listener I/O. A `hosts` policy with one dedicated `.txt` source is a published generation that `/plugins/<tag>/post` replaces in place (see “Named hosts management”); every other descriptor stays immutable after assembly.
 
 ## 2. Signatures
 
@@ -64,7 +64,7 @@ Good: hosts → ttl 42 → has_resp accept yields a Local TTL-42 answer. Base: e
 
 ## 6. Tests Required
 
-`policy_wire.rs` drives real UDP for dual-stack order, FakeSOA fields, no-op/Continue behavior, numeric TTL semantics, upstream→hosts supplier replacement, and direct fallback hosts→TTL. `policy::wire_tests` asserts response/generation preservation and malformed atomic failure. dns-core tests assert all-section range edits, unchanged OPT and malformed late-record failure. Regress full native-host and dns-core suites plus workspace all-target clippy/fmt remotely.
+`policy_wire.rs` drives real UDP for dual-stack order, FakeSOA fields, no-op/Continue behavior, numeric TTL semantics, upstream→hosts supplier replacement, and direct fallback hosts→TTL. `policy::wire_tests` asserts response/generation preservation and malformed atomic failure, plus a published-generation swap that answers the next query while a reader that already took the old generation keeps using it. `managed_hosts` unit tests cover publish-after-persist, failed-write rollback and a rejected line naming its line number. `api::tests::hosts_are_listed_and_replaced_without_a_restart` drives the listing, `show`, `post` and rejection routes over real HTTP. dns-core tests assert all-section range edits, unchanged OPT and malformed late-record failure. Regress full native-host and dns-core suites plus workspace all-target clippy/fmt remotely.
 
 ## 7. Wrong vs Correct
 
@@ -217,3 +217,40 @@ Wrong: silently adding policy keys or excluding every Local response from cachin
 ## Public proof and rule-change cache contract
 
 Public process proof belongs in the owning task's research/public-proof: real DNS wire, API supplier/attempt projection, maintained Vue, and actual SIGTERM/restart. Separate UDP/TCP runs honor the single-listener host contract. Query-cache v2 dump is not policy-versioned: immutable policy reload alone does not invalidate a retained old answer. To apply changed rules immediately, quiesce producers, Flush through the still-open owner API, then stop/drain/final-save and restart; do not stop owner admission before Flush, or permit refill between Flush and stop. Keep this limitation visible rather than adding unapproved hybrid generations or schema changes.
+
+# Named hosts management (2026-12-04)
+
+A `hosts` policy compiled from one dedicated `.txt` file is published as a
+`Live<DomainPayload<HostAddresses>>` generation, the same publication primitive
+that rule providers use. `GET /plugins/<hosts tag>/show` returns the accepted
+source lines with a trailing newline, comments included, exactly as the file is
+written back. `POST /plugins/<hosts tag>/post` accepts `{"values":[...]}` and
+replaces the whole list.
+
+Ineligible tags (inline `entries`, not exactly one `.txt` file, a file over
+4 MiB, or a source shared with another configuration reader) are not mounted:
+`show` and `post` answer 404, and the tag keeps serving queries. The listing
+endpoint carries the reason. `GET /api/v1/rules/hosts` lists every configured
+tag with `manageable`, `reason` and current `entries`. The request-body cap
+grows to 4 MiB only for a `post` to a tag listed in `config.hosts` with
+management, so the editable file fits in one body; every other plugin route
+keeps the 1 MiB cap.
+
+The candidate is compiled and persisted on the rule-build thread, then one
+synchronous handle swap publishes it: a reader that already took the old
+generation finishes on it, and a failure leaves file, generation and temporary
+file untouched. A rejected rule names its submitted line (`post[N]`, one-based,
+only for a submitted list) and nothing is written. Success survives restart
+because the file is the source; no new durability promise is added. Existing
+cache answers are not flushed: a hosts answer lives for its 10 s TTL, and an
+empty-family NOERROR+SOA answer for 300 s.
+
+`rules.local.read`/`rules.local.manage` gate the routes, and the existing
+`ui_operations.local` flag now also becomes true when an eligible hosts tag
+exists. Records are shown per line, so a hand-maintained comment survives a
+round trip; duplicate domains keep their lines and the later address wins, as
+when the file is compiled.
+
+The listing endpoint is `GET /api/v1/rules/hosts`, additive to the capability
+schema: it returns `{"schema_version":1,"hosts":[...]}` and does not change any
+existing operation id.

@@ -4,6 +4,7 @@ import OverviewPage from './OverviewPage.vue'
 import RulesBlockingPage from './rules/RulesBlockingPage.vue'
 import RulesCachePage from './rules/RulesCachePage.vue'
 import RulesClientsPage from './rules/RulesClientsPage.vue'
+import RulesHostsPage from './rules/RulesHostsPage.vue'
 import RulesLearningPage from './rules/RulesLearningPage.vue'
 import RulesModePage from './rules/RulesModePage.vue'
 import RulesRoutingPage from './rules/RulesRoutingPage.vue'
@@ -19,6 +20,7 @@ const PAGE_COMPONENTS = {
   'rules-mode': RulesModePage,
   'rules-upstream': RulesUpstreamPage,
   'rules-routing': RulesRoutingPage,
+  'rules-hosts': RulesHostsPage,
   'rules-blocking': RulesBlockingPage,
   'rules-learning': RulesLearningPage,
   'rules-cache': RulesCachePage,

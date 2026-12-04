@@ -744,6 +744,38 @@ POST /plugins/sd_set/update
 - `POST /plugins/{tag}/update/{name}` - 更新单个
 - `POST /plugins/{tag}/update` - 更新全部
 
+### 11.4 hosts 插件（原生运行时）
+
+只读取一个独立 `.txt` 文件的 `hosts` 可以在线替换，不用重启：
+
+```
+GET  /plugins/{tag}/show      # 当前生效的规则行，一行一条
+POST /plugins/{tag}/post      # {"values": ["example.com 192.0.2.1", ...]}
+```
+
+`show` 返回的行就是文件里会被保留的内容，行内 `#` 注释一起返回。`post` 整份替换：任何一行不合法都返回 400 并指出行号，文件和运行中的规则都不变；写盘失败返回 500，新规则不会生效。
+
+不可编辑的 `tag` 不挂载 `show`/`post` 路由，两个地址都返回 404；原因（写了 inline `entries`、`files` 不是一个独立的 `.txt`、文件超过 4 MiB，或文件同时被其他插件读取）由下面的清单接口给出。不可编辑不影响配置本身的生效。
+
+请求体上限只对可编辑 `hosts` 的 `post` 放宽到 4 MiB，与可编辑文件的上限一致；其他插件路由保持 1 MiB。
+
+列出配置里的 hosts 及其可编辑性：
+
+```
+GET /api/v1/rules/hosts
+```
+
+```json
+{
+  "schema_version": 1,
+  "hosts": [
+    {"tag": "my_hosts", "manageable": true, "reason": null, "entries": 12}
+  ]
+}
+```
+
+`schema_version` 为 `1`；`manageable` 为 `false` 时 `reason` 说明原因。
+
 ---
 
 ## 12. aliapi 插件 API

@@ -32,24 +32,8 @@ use crate::policy::IpListHandle;
 use crate::rule_binary::{self, Want};
 use crate::rule_formats::{self, Format, Parsed, Skipped};
 
-/// A value read whole at each use and replaced whole on publication. A reader
-/// holding the previous `Rc` keeps using that generation until it drops it.
-pub(crate) struct Live<T>(RefCell<Rc<T>>);
-
-impl<T> Live<T> {
-    pub(crate) fn new(value: T) -> Self {
-        Self(RefCell::new(Rc::new(value)))
-    }
-
-    pub(crate) fn get(&self) -> Rc<T> {
-        Rc::clone(&self.0.borrow())
-    }
-
-    /// Publishes `value` and returns the replaced generation.
-    pub(crate) fn replace(&self, value: Rc<T>) -> Rc<T> {
-        std::mem::replace(&mut *self.0.borrow_mut(), value)
-    }
-}
+/// A value read whole at each use and replaced whole on publication.
+pub(crate) use crate::policy::Live;
 
 /// Download and scheduler timings. The defaults are the reference values;
 /// tests shorten them.

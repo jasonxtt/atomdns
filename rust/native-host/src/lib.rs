@@ -20,6 +20,7 @@ mod external_ui;
 mod local_time;
 mod local_url;
 mod managed;
+mod managed_hosts;
 mod managed_ip;
 mod matchers;
 mod memory;
@@ -202,8 +203,8 @@ impl std::fmt::Display for HostError {
 impl std::error::Error for HostError {}
 
 pub use policy::{
-    DomainPayload, HostAddresses, IpListHandle, IpSetConfig, POLICY_BYTES_LIMIT, POLICY_LINE_LIMIT,
-    POLICY_RULE_LIMIT, ResponsePolicy, ResponsePolicyConfig, TtlPolicy,
+    DomainPayload, HostAddresses, HostsPolicyConfig, IpListHandle, IpSetConfig, POLICY_BYTES_LIMIT,
+    POLICY_LINE_LIMIT, POLICY_RULE_LIMIT, ResponsePolicy, ResponsePolicyConfig, TtlPolicy,
 };
 
 pub use rule_sources::{RuleSources, RuleTiming};

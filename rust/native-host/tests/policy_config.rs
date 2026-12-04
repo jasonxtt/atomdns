@@ -68,29 +68,29 @@ fn domain_payload_precedence_replacement_and_startup_snapshot_are_observable() {
         panic!("hosts")
     };
     assert_eq!(
-        rules.lookup("CASE.EXAMPLE.").unwrap().ipv4[0].octets(),
+        rules.get().lookup("CASE.EXAMPLE.").unwrap().ipv4[0].octets(),
         [192, 0, 2, 9]
     );
     assert_eq!(
-        rules.lookup("sub.deep.example").unwrap().ipv4[0].octets(),
+        rules.get().lookup("sub.deep.example").unwrap().ipv4[0].octets(),
         [192, 0, 2, 5]
     );
     assert_eq!(
-        rules.lookup("sub.example").unwrap().ipv4[0].octets(),
+        rules.get().lookup("sub.example").unwrap().ipv4[0].octets(),
         [192, 0, 2, 4]
     );
     assert_eq!(
-        rules.lookup("otherexample").unwrap().ipv4[0].octets(),
+        rules.get().lookup("otherexample").unwrap().ipv4[0].octets(),
         [192, 0, 2, 8]
     );
     assert_eq!(
-        rules.len(),
+        rules.get().len(),
         6,
         "replacement uses normalized identity and does not reorder regex priority"
     );
     dir.write("hosts.txt", "case.example 192.0.2.100\n");
     assert_eq!(
-        rules.lookup("case.example").unwrap().ipv4[0].octets(),
+        rules.get().lookup("case.example").unwrap().ipv4[0].octets(),
         [192, 0, 2, 9],
         "snapshot never rereads a changed file"
     );
@@ -279,8 +279,8 @@ fn empty_policy_defaults_and_mapped_hosts_keep_typed_family() {
     let atomdns_native_host::ResponsePolicy::Hosts(rules) = &cfg.response_policies[0].policy else {
         panic!("hosts")
     };
-    assert!(rules.lookup("x").unwrap().ipv4.is_empty());
-    assert_eq!(rules.lookup("x").unwrap().ipv6.len(), 1);
+    assert!(rules.get().lookup("x").unwrap().ipv4.is_empty());
+    assert_eq!(rules.get().lookup("x").unwrap().ipv6.len(), 1);
     assert!(
         compile_yaml(&config(
             "  - tag: networks\n    type: ip_set\n    args: {ips: ['192.0.2.1 invalid']}",

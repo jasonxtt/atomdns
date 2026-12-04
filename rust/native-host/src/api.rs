@@ -568,10 +568,14 @@ async fn process_connection(
     external_ui: Arc<crate::external_ui::Registry>,
     shutdown: TransportCancellation,
 ) -> io::Result<()> {
+    let read_view = match &control {
+        Some(control) => Some(Rc::clone(&control.view().config)),
+        None => fixed.as_ref().map(|(config, _)| Rc::clone(config)),
+    };
     let request = tokio::select! {
         biased;
         () = shutdown.cancelled() => return Ok(()),
-        request = read_request(&mut stream) => match request {
+        request = read_request(&mut stream, read_view.as_deref()) => match request {
             Ok(Some(request)) => request,
             // The client closed before sending a complete request.
             Ok(None) => return Ok(()),
@@ -848,7 +852,10 @@ where
 
 /// Reads one complete request head and its declared body. Returns `None` when
 /// the peer closed first, and an error when the request is unusable.
-async fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
+async fn read_request(
+    stream: &mut TcpStream,
+    config: Option<&CompiledConfig>,
+) -> io::Result<Option<Request>> {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 1024];
     let header_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -899,16 +906,27 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
         }
         (method.to_owned(), target.to_owned(), content_length)
     };
-    let body_limit = if matches!(
-        route(&target),
+    let body_limit = match route(&target) {
         Route::Plugin {
             action: "load_dump",
             ..
+        } => crate::cache_dump::MAX_COMPRESSED,
+        // Replacing a managed rule list sends the whole list in one body. Only
+        // a managed `hosts` source grows to the editable limit; every other
+        // plugin post keeps the ordinary bound.
+        Route::Plugin {
+            tag,
+            action: "post",
+        } if config.is_some_and(|config| {
+            config
+                .hosts
+                .iter()
+                .any(|policy| policy.tag == tag.as_ref() && policy.management.is_some())
+        }) =>
+        {
+            crate::managed_hosts::MANAGED_HOSTS_MAX_BYTES
         }
-    ) {
-        crate::cache_dump::MAX_COMPRESSED
-    } else {
-        MAX_BODY_BYTES
+        _ => MAX_BODY_BYTES,
     };
     if content_length > body_limit {
         return Err(io::Error::other("request body too large"));
@@ -999,6 +1017,7 @@ enum Route<'a> {
     SpecialGroups {
         slot: Option<&'a str>,
     },
+    RulesHosts,
     Upstream(UpstreamRoute<'a>),
     DiversionCatalog {
         slot: Option<u32>,
@@ -1077,6 +1096,9 @@ fn route(target: &str) -> Route<'_> {
     }
     if path == "/api/v1/capabilities" {
         return Route::Capabilities;
+    }
+    if path == "/api/v1/rules/hosts" {
+        return Route::RulesHosts;
     }
     if path == "/api/v1/special-groups" {
         return Route::SpecialGroups { slot: None };
@@ -1253,6 +1275,65 @@ async fn plugin_response(
                             }
                         }
                     }
+                }
+                (_, "show" | "post") => Response::empty(405),
+                _ => Response::error(404, "404 page not found"),
+            });
+        }
+    }
+    if let Route::Plugin { tag, action } = route(&request.target) {
+        if let Some(set) = config
+            .hosts
+            .iter()
+            .find(|policy| policy.tag == tag.as_ref())
+            .and_then(|policy| policy.management.as_ref())
+        {
+            return Some(match (request.method.as_str(), action) {
+                ("GET", "show") if set.reason.is_none() => Response::text(set.show()),
+                ("POST", "post") if set.reason.is_none() => {
+                    let _readers = config.rule_sources.lock_file_readers().await;
+                    if set
+                        .file
+                        .as_ref()
+                        .is_some_and(|file| config.rule_sources.reads_file(file))
+                    {
+                        return Some(Response::error(
+                            400,
+                            &format!(
+                                "hosts `{tag}` is not manageable: the file is shared with other configuration readers"
+                            ),
+                        ));
+                    }
+                    // Match Go's permissive JSON object (unknown fields ignored).
+                    #[derive(Deserialize)]
+                    struct HostsPost {
+                        #[serde(default)]
+                        values: Option<Vec<String>>,
+                    }
+                    let payload = match serde_json::from_slice::<Option<HostsPost>>(&request.body) {
+                        Ok(payload) => payload
+                            .and_then(|payload| payload.values)
+                            .unwrap_or_default(),
+                        Err(_) => return Some(Response::error(400, "invalid JSON")),
+                    };
+                    match set.replace(payload).await {
+                        Ok(count) => Response::text(format!("hosts replaced with {count} entries")),
+                        Err(crate::managed_hosts::ReplaceError::Limits) => {
+                            Response::error(400, "hosts rule resource limit exceeded")
+                        }
+                        Err(crate::managed_hosts::ReplaceError::Invalid(error)) => {
+                            Response::error(400, &error)
+                        }
+                        Err(crate::managed_hosts::ReplaceError::Failed(error)) => {
+                            Response::error(500, &error)
+                        }
+                    }
+                }
+                // An ineligible tag has no editable list: the route is not
+                // mounted, exactly as before this feature existed. The listing
+                // endpoint carries the reason.
+                (_, "show" | "post") if set.reason.is_some() => {
+                    Response::error(404, "404 page not found")
                 }
                 (_, "show" | "post") => Response::empty(405),
                 _ => Response::error(404, "404 page not found"),
@@ -2994,6 +3075,31 @@ async fn dispatch(
             }
             Response::json(&capabilities(config))
         }
+        Route::RulesHosts => {
+            if request.method != "GET" {
+                return Response::method_not_allowed();
+            }
+            // The UI renders one editor per manageable tag; it cannot guess a
+            // tag that the YAML declares.
+            let hosts: Vec<_> = config
+                .hosts
+                .iter()
+                .map(|policy| {
+                    let management = policy.management.as_ref();
+                    let reason = management.and_then(|set| set.reason.clone());
+                    serde_json::json!({
+                        "tag": policy.tag,
+                        "manageable": reason.is_none(),
+                        "reason": reason,
+                        "entries": management.map_or(0, crate::managed_hosts::ManagedHosts::rule_count),
+                    })
+                })
+                .collect();
+            Response::json(&serde_json::json!({
+                "schema_version": 1,
+                "hosts": hosts,
+            }))
+        }
         Route::CacheInventory => {
             if request.method != "GET" {
                 return Response::method_not_allowed();
@@ -3418,6 +3524,15 @@ fn ui_operations(config: &CompiledConfig) -> serde_json::Value {
         || config.rule_sources.has_postable_light()
         || config.ip_sets.iter().any(|set| {
             set.management.as_ref().is_some_and(|set| {
+                set.reason.is_none()
+                    && set
+                        .file
+                        .as_ref()
+                        .is_some_and(|file| !config.rule_sources.reads_file(file))
+            })
+        })
+        || config.hosts.iter().any(|policy| {
+            policy.management.as_ref().is_some_and(|set| {
                 set.reason.is_none()
                     && set
                         .file
@@ -4325,5 +4440,116 @@ mod tests {
             Some("1970-01-01T00:00:00Z".to_owned())
         );
         assert!(windows.items[0].complete);
+    }
+
+    #[test]
+    fn hosts_are_listed_and_replaced_without_a_restart() {
+        let dir =
+            std::env::temp_dir().join(format!("atomdns-native-hosts-api-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("hosts test root");
+        fs::write(dir.join("hosts.txt"), "a.example 192.0.2.1\n").expect("hosts fixture");
+        let yaml = "log: {level: error}\nplugins:\n  - tag: local\n    type: hosts\n    args:\n      files: ['hosts.txt']\n  - tag: upstream\n    type: forward\n    args:\n      upstreams:\n        - addr: udp://127.0.0.1:19000\n  - tag: main\n    type: sequence\n    args:\n      - exec: $local\n      - exec: $upstream\n  - tag: listener\n    type: udp_server\n    args:\n      entry: main\n      listen: 127.0.0.1:19111\n      enable_audit: false\n";
+        let host = crate::HostAssembly::from_config(
+            crate::compile_yaml_with_base(yaml, &dir).expect("hosts config"),
+        )
+        .expect("assembly");
+        host.block_on(async {
+            let control = host.control();
+            let shutdown = TransportCancellation::new();
+            let server = super::ApiServer::bind(
+                host.config_handle(),
+                host.cache_handle(),
+                host.observer_handle(),
+                None,
+                super::AuditPersistenceFaults::default(),
+                host.options().audit_clock.clone(),
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .await
+            .unwrap()
+            .with_control(control.clone());
+            let address = server.local_addr().unwrap();
+            let serving = tokio::task::spawn_local(server.serve(shutdown.clone()));
+            let lifecycle_shutdown = TransportCancellation::new();
+            let updates = control.start(&lifecycle_shutdown);
+            async fn call(
+                address: std::net::SocketAddr,
+                method: &str,
+                path: &str,
+                body: &str,
+            ) -> (u16, String) {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+                let request = format!(
+                    "{method} {path} HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                client.write_all(request.as_bytes()).await.unwrap();
+                let mut bytes = Vec::new();
+                client.read_to_end(&mut bytes).await.unwrap();
+                let text = String::from_utf8(bytes).unwrap();
+                let (head, body) = text.split_once("\r\n\r\n").unwrap();
+                (
+                    head.split_whitespace().nth(1).unwrap().parse().unwrap(),
+                    body.to_owned(),
+                )
+            }
+            let (status, body) = call(address, "GET", "/api/v1/rules/hosts", "").await;
+            assert_eq!(status, 200, "{body}");
+            let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(listed["schema_version"], 1);
+            assert_eq!(listed["hosts"][0]["tag"], "local");
+            assert_eq!(listed["hosts"][0]["manageable"], true);
+            assert_eq!(listed["hosts"][0]["entries"], 1);
+            let (status, show) = call(address, "GET", "/plugins/local/show", "").await;
+            assert_eq!(status, 200);
+            assert_eq!(show, "a.example 192.0.2.1\n");
+            let (status, message) = call(
+                address,
+                "POST",
+                "/plugins/local/post",
+                "{\"values\":[\"b.example 198.51.100.2\",\"# note\"]}",
+            )
+            .await;
+            assert_eq!(status, 200, "{message}");
+            let (status, show) = call(address, "GET", "/plugins/local/show", "").await;
+            assert_eq!(status, 200);
+            assert_eq!(show, "b.example 198.51.100.2\n# note\n");
+            assert_eq!(
+                fs::read_to_string(dir.join("hosts.txt")).unwrap(),
+                "b.example 198.51.100.2\n# note\n"
+            );
+            let (status, message) = call(
+                address,
+                "POST",
+                "/plugins/local/post",
+                "{\"values\":[\"bad.example 999.1.1.1\"]}",
+            )
+            .await;
+            assert_eq!(status, 400, "{message}");
+            assert!(message.contains("post[1]"), "{message}");
+            assert_eq!(
+                fs::read_to_string(dir.join("hosts.txt")).unwrap(),
+                "b.example 198.51.100.2\n# note\n"
+            );
+            // The 4 MiB body cap belongs to a managed hosts post: a body over
+            // the generic 1 MiB limit is read whole and compiled.
+            let filler = vec!["# note"; 200_000];
+            let body = serde_json::json!({ "values": filler }).to_string();
+            let (status, message) = call(address, "POST", "/plugins/local/post", &body).await;
+            assert_eq!(status, 200, "{message}");
+            assert_eq!(message, "hosts replaced with 0 entries");
+            // Any other plugin post is refused at 1 MiB, before routing.
+            let body = serde_json::json!({ "values": ["x".repeat(2 * 1024 * 1024)] }).to_string();
+            let (status, _) = call(address, "POST", "/plugins/not_a_hosts/post", &body).await;
+            assert_eq!(status, 413);
+            drop(updates);
+            lifecycle_shutdown.cancel();
+            shutdown.cancel();
+            serving.await.unwrap().unwrap();
+            control.close().await.unwrap();
+        });
+        let _ = fs::remove_dir_all(&dir);
     }
 }

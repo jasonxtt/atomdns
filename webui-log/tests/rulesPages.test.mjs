@@ -83,6 +83,24 @@ test('the switches wait for each other while one change is being applied, and re
   assert.doesNotMatch(source, /requery\/trigger|cache_all|flush/)
 })
 
+// ----- hosts rules ----------------------------------------------------------------------
+
+test('the hosts page edits one list per manageable tag and explains the rest', () => {
+  const source = read('../src/pages/rules/RulesHostsPage.vue')
+  assert.match(source, /getJSON\('\/api\/v1\/rules\/hosts'\)/)
+  // The tag comes from the runtime; nothing is hardcoded and one editor is shown per tag.
+  assert.match(source, /v-for="item in manageable"/)
+  assert.match(source, /:tag="item\.tag"/)
+  assert.doesNotMatch(source, /tag="(local|hosts)"/)
+  assert.match(source, /item\.manageable/)
+  assert.match(source, /item\.reason/)
+  assert.match(source, /当前配置没有 hosts 插件/)
+  assert.match(source, /supportsOperation\('rules\.local\.read'\)/)
+  // Tags come and go with configuration saves: the list is read again.
+  assert.match(source, /window\.addEventListener\('atomdns-log-refresh', load\)/)
+  assert.match(source, /removeEventListener\('atomdns-log-refresh', load\)/)
+})
+
 // ----- the shared list editor ----------------------------------------------------------
 
 test('a list longer than the cap is cut and can never be saved', () => {

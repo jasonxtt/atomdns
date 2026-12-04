@@ -6,6 +6,7 @@ export const RULE_SECTIONS = Object.freeze([
   { id: 'mode', label: '运行模式', icon: 'shuffle' },
   { id: 'upstream', label: '上游设置', icon: 'globe' },
   { id: 'routing', label: '分流规则', icon: 'route' },
+  { id: 'hosts', label: '本地解析', icon: 'network' },
   { id: 'blocking', label: '请求屏蔽', icon: 'ban' },
   { id: 'learning', label: '域名学习', icon: 'book' },
   { id: 'cache', label: '缓存设置', icon: 'database' },
