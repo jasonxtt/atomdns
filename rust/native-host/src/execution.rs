@@ -23,8 +23,11 @@ use atomdns_sequence_core::{
 use atomdns_upstream_core::{ExchangeResponse, TransportCancellation, UpstreamError};
 
 use crate::assembly::{ForwardAdapter, ForwardCatalog, HostOptions};
-use crate::cache::{CacheCatalog, PendingStore};
-use crate::config::{CompiledConfig, FallbackConfig, NativeTarget, PreferenceConfig};
+use crate::cache::{
+    CacheCatalog, CacheLookupOrFlight, FlightOutcome, FlightWaiter, NativeCacheAdapter,
+    PendingStore,
+};
+use crate::config::{CacheId, CompiledConfig, FallbackConfig, NativeTarget, PreferenceConfig};
 use crate::observer::{
     AnswerDetailsStatus, AttemptRegistrationHook, AuditResponse, CacheStatus, CompactPayload,
     CompactResponse, DecodeErrorCode, ExecutionCheckpoint, FLAG_AA, FLAG_RA, FLAG_TC,
@@ -41,6 +44,7 @@ use crate::rewrite::{RewriteEnd, RewriteStart, SequenceResolver};
 // front requests get 256; detached refresh retains its independent 64 limit.
 const REQUEST_FUEL: u64 = 256;
 const REFRESH_FUEL: u64 = 64;
+const MAX_CACHE_FLIGHT_WAITS: usize = 2;
 const SERVFAIL: u8 = 2;
 const REFUSED: u8 = 5;
 
@@ -227,6 +231,7 @@ impl RefreshEnvironment {
                 branch_id: None,
                 polls: Rc::default(),
                 capture_trace_id: None,
+                held_cache_owners: Vec::new(),
             };
             let result = drive_branch(machine, context, None).await;
             if result.completed_successfully()
@@ -306,6 +311,7 @@ struct BranchContext<'a, E: ExchangeExecutor + ?Sized> {
     branch_id: Option<usize>,
     polls: Rc<BranchPollQueue<'a>>,
     capture_trace_id: Option<Rc<str>>,
+    held_cache_owners: Vec<usize>,
 }
 
 impl<E: ExchangeExecutor + ?Sized> Clone for BranchContext<'_, E> {
@@ -325,11 +331,34 @@ impl<E: ExchangeExecutor + ?Sized> Clone for BranchContext<'_, E> {
             branch_id: self.branch_id,
             polls: self.polls.clone(),
             capture_trace_id: self.capture_trace_id.clone(),
+            held_cache_owners: self.held_cache_owners.clone(),
         }
     }
 }
 
 impl<E: ExchangeExecutor + ?Sized> BranchContext<'_, E> {
+    fn holds_cache_owner(&self, owner_id: usize) -> bool {
+        self.held_cache_owners.contains(&owner_id)
+    }
+
+    fn with_extra_cache_owner(&self, owner_id: usize) -> Self {
+        let mut next = self.clone();
+        if !next.held_cache_owners.contains(&owner_id) {
+            next.held_cache_owners.push(owner_id);
+        }
+        next
+    }
+
+    fn with_pending_cache_owners(&self, pending: &[PendingFrame]) -> Self {
+        let mut next = self.clone();
+        for frame in pending {
+            let owner_id = frame.store_token.owner_id();
+            if !next.held_cache_owners.contains(&owner_id) {
+                next.held_cache_owners.push(owner_id);
+            }
+        }
+        next
+    }
     fn raw(&self) -> &[u8] {
         self.view.raw.as_slice()
     }
@@ -1719,6 +1748,10 @@ pub(crate) enum AwaitStep {
     QueryPolicy(ScopedQueryPolicy),
     Fallback(usize),
     Preference(usize),
+    CacheFlight {
+        cache_id: CacheId,
+        waiter: FlightWaiter,
+    },
     Exchange,
 }
 
@@ -2134,75 +2167,101 @@ impl<'a> RootRun<'a> {
                         let Some(store) = env.cache.get(cache_id) else {
                             return SyncStop::Done(self.internal_servfail());
                         };
-                        let lookup = store
-                            .lookup_entry_counted(env.raw, true)
-                            .ok()
-                            .flatten()
-                            .filter(|hit| {
-                                hit.state == atomdns_cache_core::LookupState::Fresh
-                                    || env.options.refresh_environment.is_some()
-                            });
-                        if let Some(hit) = lookup {
-                            if hit.state == atomdns_cache_core::LookupState::Lazy {
-                                if let (Some(environment), Ok(recipe)) = (
-                                    &env.options.refresh_environment,
-                                    self.machine.capture_successor(),
-                                ) {
-                                    environment.start(
-                                        cache_id,
-                                        recipe,
-                                        QueryView::new(
-                                            env.raw.to_vec(),
-                                            self.header,
-                                            self.question.clone(),
-                                        ),
-                                    );
-                                }
-                            }
-                            self.facts.cache_status = CacheStatus::Hit;
-                            self.facts.set_response_source(ResponseSource::Cache);
-                            self.facts.failure_provenance = None;
-                            self.machine
-                                .state_mut()
-                                .restore_cached_domain_set(hit.domain_set);
-                            self.machine
-                                .state_mut()
-                                .set_raw_response_with_origin(hit.response, hit.origin);
-                            self.facts.note_cache_response(self.machine.state());
-                            // A hit completes the successor chain that contains the
-                            // cache; the caller's later rules still run. A nested
-                            // cache inside that successor therefore never runs.
-                            step = match self
-                                .machine
-                                .resume(executable, Ok(ExecutorOutcome::Accept))
-                            {
-                                Ok(step) => step,
-                                Err(_) => return SyncStop::Done(self.internal_failure()),
-                            };
-                            continue;
-                        }
-                        self.facts.cache_status = CacheStatus::Miss;
-                        // Arm the boundary and take the publication token before the
-                        // successor runs, so a nested dispatch may arm its own frame
-                        // on top of this one. Duplicate dispatches of the same cache
-                        // are deliberately allowed: each arms its own watch token and
-                        // publishes at its own scope completion, innermost first.
-                        let watch = match self.machine.watch_enclosing_scope(executable) {
-                            Ok(watch) => watch,
-                            Err(_) => return SyncStop::Done(self.internal_servfail()),
-                        };
-                        if let Some(store_token) = store.begin_store(env.raw).ok().flatten() {
-                            self.pending_stores
-                                .push(PendingFrame { watch, store_token });
-                        }
-                        step = match self
-                            .machine
-                            .resume(executable, Ok(ExecutorOutcome::Continue))
+                        let allow_singleflight = !self
+                            .pending_stores
+                            .iter()
+                            .any(|frame| frame.store_token.same_owner(store));
+                        match store
+                            .lookup_or_begin_flight(
+                                env.raw,
+                                true,
+                                env.options.refresh_environment.is_some(),
+                                allow_singleflight,
+                            )
+                            .unwrap_or(CacheLookupOrFlight::Bypass)
                         {
-                            Ok(step) => step,
-                            Err(_) => return SyncStop::Done(self.internal_failure()),
-                        };
-                        continue;
+                            CacheLookupOrFlight::Hit(hit) => {
+                                if hit.state == atomdns_cache_core::LookupState::Lazy {
+                                    if let (Some(environment), Ok(recipe)) = (
+                                        &env.options.refresh_environment,
+                                        self.machine.capture_successor(),
+                                    ) {
+                                        environment.start(
+                                            cache_id,
+                                            recipe,
+                                            QueryView::new(
+                                                env.raw.to_vec(),
+                                                self.header,
+                                                self.question.clone(),
+                                            ),
+                                        );
+                                    }
+                                }
+                                self.facts.cache_status = CacheStatus::Hit;
+                                self.facts.set_response_source(ResponseSource::Cache);
+                                self.facts.failure_provenance = None;
+                                self.machine
+                                    .state_mut()
+                                    .restore_cached_domain_set(hit.domain_set);
+                                self.machine
+                                    .state_mut()
+                                    .set_raw_response_with_origin(hit.response, hit.origin);
+                                self.facts.note_cache_response(self.machine.state());
+                                // A hit completes the successor chain that contains the
+                                // cache; the caller's later rules still run. A nested
+                                // cache inside that successor therefore never runs.
+                                step = match self
+                                    .machine
+                                    .resume(executable, Ok(ExecutorOutcome::Accept))
+                                {
+                                    Ok(step) => step,
+                                    Err(_) => return SyncStop::Done(self.internal_failure()),
+                                };
+                                continue;
+                            }
+                            CacheLookupOrFlight::Follower(waiter) => {
+                                return SyncStop::Await(
+                                    dispatch,
+                                    AwaitStep::CacheFlight { cache_id, waiter },
+                                );
+                            }
+                            CacheLookupOrFlight::Leader(store_token) => {
+                                self.facts.cache_status = CacheStatus::Miss;
+                                // Arm the boundary and take the publication token before the
+                                // successor runs, so a nested dispatch may arm its own frame
+                                // on top of this one. Duplicate dispatches of the same cache
+                                // are deliberately allowed: each arms its own watch token and
+                                // publishes at its own scope completion, innermost first.
+                                let watch = match self.machine.watch_enclosing_scope(executable) {
+                                    Ok(watch) => watch,
+                                    Err(_) => return SyncStop::Done(self.internal_servfail()),
+                                };
+                                self.pending_stores
+                                    .push(PendingFrame { watch, store_token });
+                                step = match self
+                                    .machine
+                                    .resume(executable, Ok(ExecutorOutcome::Continue))
+                                {
+                                    Ok(step) => step,
+                                    Err(_) => return SyncStop::Done(self.internal_failure()),
+                                };
+                                continue;
+                            }
+                            CacheLookupOrFlight::Bypass => {
+                                self.facts.cache_status = CacheStatus::Miss;
+                                if self.machine.watch_enclosing_scope(executable).is_err() {
+                                    return SyncStop::Done(self.internal_servfail());
+                                }
+                                step = match self
+                                    .machine
+                                    .resume(executable, Ok(ExecutorOutcome::Continue))
+                                {
+                                    Ok(step) => step,
+                                    Err(_) => return SyncStop::Done(self.internal_failure()),
+                                };
+                                continue;
+                            }
+                        }
                     }
                     return SyncStop::Await(dispatch, AwaitStep::Exchange);
                 }
@@ -2312,6 +2371,11 @@ impl<'a> RootRun<'a> {
                     branch_id: Some(0),
                     polls: Rc::default(),
                     capture_trace_id: facts.checkpoint.capture_trace_id(),
+                    held_cache_owners: self
+                        .pending_stores
+                        .iter()
+                        .map(|frame| frame.store_token.owner_id())
+                        .collect(),
                 };
                 let successor = match machine.fork_successor(CancellationToken::new()) {
                     Ok(successor) => successor,
@@ -2373,6 +2437,11 @@ impl<'a> RootRun<'a> {
                     branch_id: Some(0),
                     polls: Rc::default(),
                     capture_trace_id: facts.checkpoint.capture_trace_id(),
+                    held_cache_owners: self
+                        .pending_stores
+                        .iter()
+                        .map(|frame| frame.store_token.owner_id())
+                        .collect(),
                 };
                 let successor = match machine.fork_successor(CancellationToken::new()) {
                     Ok(successor) => successor,
@@ -2456,6 +2525,11 @@ impl<'a> RootRun<'a> {
                     branch_id: Some(0),
                     polls: Rc::default(),
                     capture_trace_id: facts.checkpoint.capture_trace_id(),
+                    held_cache_owners: self
+                        .pending_stores
+                        .iter()
+                        .map(|frame| frame.store_token.owner_id())
+                        .collect(),
                 };
                 let successor = match machine.fork_successor(CancellationToken::new()) {
                     Ok(successor) => successor,
@@ -2517,6 +2591,215 @@ impl<'a> RootRun<'a> {
                             LocalFailureKind::InternalExecution,
                         ));
                         Err(result_from_state(machine, &header, question, facts))
+                    }
+                }
+            }
+            AwaitStep::CacheFlight { cache_id, waiter } => {
+                let Some(store) = cache.get(cache_id) else {
+                    set_servfail(machine);
+                    facts.set_response_source(ResponseSource::Local);
+                    return Err(result_from_state(machine, &header, question, facts));
+                };
+                let allow_lazy = options.refresh_environment.is_some();
+                let allow_singleflight = !self
+                    .pending_stores
+                    .iter()
+                    .any(|frame| frame.store_token.same_owner(store));
+                let mut current_waiter = waiter;
+                let mut waits = 1usize;
+                loop {
+                    let outcome = tokio::select! {
+                        biased;
+                        () = request_shutdown.cancelled() => return Err(canceled_execution(facts)),
+                        () = tokio::time::sleep_until(request_deadline.into()) => {
+                            set_servfail(machine);
+                            facts.set_response_source(ResponseSource::Local);
+                            return Err(result_from_state(machine, &header, question, facts));
+                        }
+                        outcome = current_waiter.wait() => outcome,
+                    };
+                    match outcome {
+                        FlightOutcome::Cached(shared) => {
+                            let mut response = shared.wire.clone();
+                            if atomdns_dns_core::patch_response_id_ra_in_place(
+                                &mut response,
+                                header.id,
+                            )
+                            .is_err()
+                            {
+                                set_servfail(machine);
+                                facts.set_response_source(ResponseSource::Local);
+                                return Err(result_from_state(machine, &header, question, facts));
+                            }
+                            store.record_coalesced_hit(false);
+                            facts.cache_status = CacheStatus::Hit;
+                            facts.set_response_source(ResponseSource::Cache);
+                            facts.failure_provenance = None;
+                            machine
+                                .state_mut()
+                                .restore_cached_domain_set(shared.domain_set.clone());
+                            machine
+                                .state_mut()
+                                .set_raw_response_with_origin(response, shared.origin.clone());
+                            facts.note_cache_response(machine.state());
+                            return match machine
+                                .resume(dispatch.executable(), Ok(ExecutorOutcome::Accept))
+                            {
+                                Ok(step) => Ok(step),
+                                Err(_) => {
+                                    facts.set_failure_provenance(FailureProvenance::LocalFailure(
+                                        LocalFailureKind::InternalExecution,
+                                    ));
+                                    Err(result_from_state(machine, &header, question, facts))
+                                }
+                            };
+                        }
+                        FlightOutcome::Abandoned => {
+                            let retry_singleflight =
+                                allow_singleflight && waits < MAX_CACHE_FLIGHT_WAITS;
+                            match store
+                                .lookup_or_begin_flight(raw, false, allow_lazy, retry_singleflight)
+                                .unwrap_or(CacheLookupOrFlight::Bypass)
+                            {
+                                CacheLookupOrFlight::Hit(hit) => {
+                                    let is_lazy =
+                                        hit.state == atomdns_cache_core::LookupState::Lazy;
+                                    if is_lazy {
+                                        if let (Some(environment), Ok(recipe)) = (
+                                            &options.refresh_environment,
+                                            machine.capture_successor(),
+                                        ) {
+                                            environment.start(
+                                                cache_id,
+                                                recipe,
+                                                QueryView::new(
+                                                    raw.to_vec(),
+                                                    header,
+                                                    question.clone(),
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    store.record_coalesced_hit(is_lazy);
+                                    facts.cache_status = CacheStatus::Hit;
+                                    facts.set_response_source(ResponseSource::Cache);
+                                    facts.failure_provenance = None;
+                                    machine
+                                        .state_mut()
+                                        .restore_cached_domain_set(hit.domain_set);
+                                    machine
+                                        .state_mut()
+                                        .set_raw_response_with_origin(hit.response, hit.origin);
+                                    facts.note_cache_response(machine.state());
+                                    return match machine
+                                        .resume(dispatch.executable(), Ok(ExecutorOutcome::Accept))
+                                    {
+                                        Ok(step) => Ok(step),
+                                        Err(_) => {
+                                            facts.set_failure_provenance(
+                                                FailureProvenance::LocalFailure(
+                                                    LocalFailureKind::InternalExecution,
+                                                ),
+                                            );
+                                            Err(result_from_state(
+                                                machine, &header, question, facts,
+                                            ))
+                                        }
+                                    };
+                                }
+                                CacheLookupOrFlight::Follower(next_waiter) => {
+                                    current_waiter = next_waiter;
+                                    waits += 1;
+                                }
+                                CacheLookupOrFlight::Leader(store_token) => {
+                                    facts.cache_status = CacheStatus::Miss;
+                                    let watch =
+                                        match machine.watch_enclosing_scope(dispatch.executable()) {
+                                            Ok(watch) => watch,
+                                            Err(_) => {
+                                                set_servfail(machine);
+                                                facts.set_response_source(ResponseSource::Local);
+                                                return Err(result_from_state(
+                                                    machine, &header, question, facts,
+                                                ));
+                                            }
+                                        };
+                                    self.pending_stores
+                                        .push(PendingFrame { watch, store_token });
+                                    return match machine.resume(
+                                        dispatch.executable(),
+                                        Ok(ExecutorOutcome::Continue),
+                                    ) {
+                                        Ok(step) => Ok(step),
+                                        Err(_) => {
+                                            facts.set_failure_provenance(
+                                                FailureProvenance::LocalFailure(
+                                                    LocalFailureKind::InternalExecution,
+                                                ),
+                                            );
+                                            Err(result_from_state(
+                                                machine, &header, question, facts,
+                                            ))
+                                        }
+                                    };
+                                }
+                                CacheLookupOrFlight::Bypass => {
+                                    facts.cache_status = CacheStatus::Miss;
+                                    if machine.watch_enclosing_scope(dispatch.executable()).is_err()
+                                    {
+                                        set_servfail(machine);
+                                        facts.set_response_source(ResponseSource::Local);
+                                        return Err(result_from_state(
+                                            machine, &header, question, facts,
+                                        ));
+                                    }
+                                    return match machine.resume(
+                                        dispatch.executable(),
+                                        Ok(ExecutorOutcome::Continue),
+                                    ) {
+                                        Ok(step) => Ok(step),
+                                        Err(_) => {
+                                            facts.set_failure_provenance(
+                                                FailureProvenance::LocalFailure(
+                                                    LocalFailureKind::InternalExecution,
+                                                ),
+                                            );
+                                            Err(result_from_state(
+                                                machine, &header, question, facts,
+                                            ))
+                                        }
+                                    };
+                                }
+                            }
+                        }
+                        FlightOutcome::Uncacheable => {
+                            facts.cache_status = CacheStatus::Miss;
+                            let watch = match machine.watch_enclosing_scope(dispatch.executable()) {
+                                Ok(watch) => watch,
+                                Err(_) => {
+                                    set_servfail(machine);
+                                    facts.set_response_source(ResponseSource::Local);
+                                    return Err(result_from_state(
+                                        machine, &header, question, facts,
+                                    ));
+                                }
+                            };
+                            if let Some(store_token) = store.begin_store(raw).ok().flatten() {
+                                self.pending_stores
+                                    .push(PendingFrame { watch, store_token });
+                            }
+                            return match machine
+                                .resume(dispatch.executable(), Ok(ExecutorOutcome::Continue))
+                            {
+                                Ok(step) => Ok(step),
+                                Err(_) => {
+                                    facts.set_failure_provenance(FailureProvenance::LocalFailure(
+                                        LocalFailureKind::InternalExecution,
+                                    ));
+                                    Err(result_from_state(machine, &header, question, facts))
+                                }
+                            };
+                        }
                     }
                 }
             }
@@ -2809,9 +3092,11 @@ fn publish_frame(
     publication_deadline: Option<Instant>,
 ) {
     if canceled {
+        abandon_frame(pending_stores, watch);
         return;
     }
     if publication_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        abandon_frame(pending_stores, watch);
         return;
     }
     // Only the frame armed by this exact watch may be consumed. Matching by
@@ -2844,6 +3129,111 @@ fn publish_frame(
 fn abandon_frame(pending_stores: &mut Vec<PendingFrame>, watch: WatchToken) {
     if let Some(index) = pending_stores.iter().position(|frame| frame.watch == watch) {
         pending_stores.remove(index);
+    }
+}
+
+enum BranchCacheResolved {
+    Hit {
+        response: Vec<u8>,
+        domain_set: String,
+        origin: Option<atomdns_sequence_core::ResponseOrigin>,
+        lazy_refresh: bool,
+    },
+    Miss(Option<PendingStore>),
+}
+
+async fn resolve_branch_cache_flight<E: ExchangeExecutor + ?Sized>(
+    store: &NativeCacheAdapter,
+    context: &BranchContext<'_, E>,
+    allow_singleflight: bool,
+) -> Result<BranchCacheResolved, ExecutionError> {
+    let foreground = context.refresh_environment.is_some();
+    let allow_lazy = foreground;
+    let initial = store
+        .lookup_or_begin_flight(context.raw(), foreground, allow_lazy, allow_singleflight)
+        .unwrap_or(CacheLookupOrFlight::Bypass);
+    let mut waiter = match initial {
+        CacheLookupOrFlight::Hit(hit) => {
+            return Ok(BranchCacheResolved::Hit {
+                response: hit.response,
+                domain_set: hit.domain_set,
+                origin: hit.origin,
+                lazy_refresh: hit.state == atomdns_cache_core::LookupState::Lazy,
+            });
+        }
+        CacheLookupOrFlight::Leader(token) => return Ok(BranchCacheResolved::Miss(Some(token))),
+        CacheLookupOrFlight::Bypass => return Ok(BranchCacheResolved::Miss(None)),
+        CacheLookupOrFlight::Follower(waiter) => waiter,
+    };
+
+    let mut waits = 1usize;
+    loop {
+        let outcome = tokio::select! {
+            biased;
+            () = context.root_cancellation.cancelled() => return Err(ExecutionError::Cancelled),
+            () = context.branch_cancellation.cancelled() => return Err(ExecutionError::Cancelled),
+            () = tokio::time::sleep_until(context.deadline.into()) => {
+                return Err(ExecutionError::BudgetExceeded);
+            }
+            outcome = waiter.wait() => outcome,
+        };
+        match outcome {
+            FlightOutcome::Cached(shared) => {
+                let mut response = shared.wire.clone();
+                if atomdns_dns_core::patch_response_id_ra_in_place(
+                    &mut response,
+                    context.view.header.id,
+                )
+                .is_err()
+                {
+                    return Err(ExecutionError::Executor(ExecutorError::new(
+                        "cached wire patch failed",
+                    )));
+                }
+                if foreground {
+                    store.record_coalesced_hit(false);
+                }
+                return Ok(BranchCacheResolved::Hit {
+                    response,
+                    domain_set: shared.domain_set.clone(),
+                    origin: shared.origin.clone(),
+                    lazy_refresh: false,
+                });
+            }
+            FlightOutcome::Abandoned => {
+                let retry_singleflight = allow_singleflight && waits < MAX_CACHE_FLIGHT_WAITS;
+                match store
+                    .lookup_or_begin_flight(context.raw(), false, allow_lazy, retry_singleflight)
+                    .unwrap_or(CacheLookupOrFlight::Bypass)
+                {
+                    CacheLookupOrFlight::Hit(hit) => {
+                        let is_lazy = hit.state == atomdns_cache_core::LookupState::Lazy;
+                        if foreground {
+                            store.record_coalesced_hit(is_lazy);
+                        }
+                        return Ok(BranchCacheResolved::Hit {
+                            response: hit.response,
+                            domain_set: hit.domain_set,
+                            origin: hit.origin,
+                            lazy_refresh: is_lazy,
+                        });
+                    }
+                    CacheLookupOrFlight::Follower(next_waiter) => {
+                        waiter = next_waiter;
+                        waits += 1;
+                    }
+                    CacheLookupOrFlight::Leader(token) => {
+                        return Ok(BranchCacheResolved::Miss(Some(token)));
+                    }
+                    CacheLookupOrFlight::Bypass => return Ok(BranchCacheResolved::Miss(None)),
+                }
+            }
+            FlightOutcome::Uncacheable => {
+                return Ok(BranchCacheResolved::Miss(
+                    store.begin_store(context.raw()).ok().flatten(),
+                ));
+            }
+        }
     }
 }
 
@@ -3212,8 +3602,13 @@ async fn drive_branch_inner<'a, E: ExchangeExecutor + ?Sized>(
                                 return BranchOutcome::failure(machine.state().clone(), error);
                             }
                         };
-                        let outcome =
-                            run_query_policy(successor, context.clone(), source, target).await;
+                        let outcome = run_query_policy(
+                            successor,
+                            context.with_pending_cache_owners(&pending_stores),
+                            source,
+                            target,
+                        )
+                        .await;
                         *machine.state_mut() = outcome.state;
                         if let Some(error) = outcome.error {
                             return BranchOutcome::failure(machine.state().clone(), error);
@@ -3266,9 +3661,13 @@ async fn drive_branch_inner<'a, E: ExchangeExecutor + ?Sized>(
                             return BranchOutcome::failure(machine.state().clone(), error);
                         }
                     };
-                    let outcome =
-                        run_fallback(policy.clone(), successor, context.clone(), source.clone())
-                            .await;
+                    let outcome = run_fallback(
+                        policy.clone(),
+                        successor,
+                        context.with_pending_cache_owners(&pending_stores),
+                        source.clone(),
+                    )
+                    .await;
                     if let Some(error) = outcome.error {
                         *machine.state_mut() = outcome.state;
                         let core_error = match policy_failure_for_core(&error) {
@@ -3319,7 +3718,7 @@ async fn drive_branch_inner<'a, E: ExchangeExecutor + ?Sized>(
                     let outcome = run_preference(
                         preference.clone(),
                         successor,
-                        context.clone(),
+                        context.with_pending_cache_owners(&pending_stores),
                         source.clone(),
                     )
                     .await;
@@ -3369,58 +3768,68 @@ async fn drive_branch_inner<'a, E: ExchangeExecutor + ?Sized>(
                             )),
                         );
                     };
-                    if let Some(hit) = store
-                        .lookup_entry_counted(context.raw(), context.refresh_environment.is_some())
-                        .ok()
-                        .flatten()
-                        .filter(|hit| {
-                            hit.state == atomdns_cache_core::LookupState::Fresh
-                                || context.refresh_environment.is_some()
-                        })
-                    {
-                        if hit.state == atomdns_cache_core::LookupState::Lazy {
-                            if let (Some(environment), Ok(recipe)) =
-                                (&context.refresh_environment, machine.capture_successor())
+                    let allow_singleflight = !context.holds_cache_owner(store.owner_id())
+                        && !pending_stores
+                            .iter()
+                            .any(|frame| frame.store_token.same_owner(store));
+                    match resolve_branch_cache_flight(store, &context, allow_singleflight).await {
+                        Ok(BranchCacheResolved::Hit {
+                            response,
+                            domain_set,
+                            origin,
+                            lazy_refresh,
+                        }) => {
+                            if lazy_refresh {
+                                if let (Some(environment), Ok(recipe)) =
+                                    (&context.refresh_environment, machine.capture_successor())
+                                {
+                                    environment.start(
+                                        cache_config.id,
+                                        recipe,
+                                        context.view.clone(),
+                                    );
+                                }
+                            }
+                            machine.state_mut().restore_cached_domain_set(domain_set);
+                            machine
+                                .state_mut()
+                                .set_raw_response_with_origin(response, origin);
+                            source = Some(ResponseSource::Cache);
+                            step = match machine
+                                .resume(dispatch.executable(), Ok(ExecutorOutcome::Accept))
                             {
-                                environment.start(cache_config.id, recipe, context.view.clone());
-                            }
+                                Ok(step) => step,
+                                Err(error) => {
+                                    return BranchOutcome::failure(machine.state().clone(), error);
+                                }
+                            };
+                            continue;
                         }
-                        machine
-                            .state_mut()
-                            .restore_cached_domain_set(hit.domain_set);
-                        machine
-                            .state_mut()
-                            .set_raw_response_with_origin(hit.response, hit.origin);
-                        source = Some(ResponseSource::Cache);
-                        step = match machine
-                            .resume(dispatch.executable(), Ok(ExecutorOutcome::Accept))
-                        {
-                            Ok(step) => step,
-                            Err(error) => {
-                                return BranchOutcome::failure(machine.state().clone(), error);
+                        Ok(BranchCacheResolved::Miss(store_token)) => {
+                            publication_deadline = Some(context.deadline);
+                            let watch = match machine.watch_enclosing_scope(dispatch.executable()) {
+                                Ok(watch) => watch,
+                                Err(error) => {
+                                    return BranchOutcome::failure(machine.state().clone(), error);
+                                }
+                            };
+                            if let Some(store_token) = store_token {
+                                pending_stores.push(PendingFrame { watch, store_token });
                             }
-                        };
-                        continue;
-                    }
-                    publication_deadline = Some(context.deadline);
-                    let watch = match machine.watch_enclosing_scope(dispatch.executable()) {
-                        Ok(watch) => watch,
+                            step = match machine
+                                .resume(dispatch.executable(), Ok(ExecutorOutcome::Continue))
+                            {
+                                Ok(step) => step,
+                                Err(error) => {
+                                    return BranchOutcome::failure(machine.state().clone(), error);
+                                }
+                            };
+                            continue;
+                        }
                         Err(error) => {
                             return BranchOutcome::failure(machine.state().clone(), error);
                         }
-                    };
-                    if let Some(store_token) = store.begin_store(context.raw()).ok().flatten() {
-                        pending_stores.push(PendingFrame { watch, store_token });
                     }
-                    step = match machine
-                        .resume(dispatch.executable(), Ok(ExecutorOutcome::Continue))
-                    {
-                        Ok(step) => step,
-                        Err(error) => {
-                            return BranchOutcome::failure(machine.state().clone(), error);
-                        }
-                    };
-                    continue;
                 }
                 if context.root_cancellation.is_cancelled() {
                     return BranchOutcome::failure(
@@ -3765,36 +4174,52 @@ fn run_target<'a, E: ExchangeExecutor + ?Sized>(
                             )),
                         );
                     };
-                    if let Some(hit) = store
-                        .lookup_entry_counted(context.raw(), context.refresh_environment.is_some())
-                        .ok()
-                        .flatten()
-                        .filter(|hit| {
-                            hit.state == atomdns_cache_core::LookupState::Fresh
-                                || context.refresh_environment.is_some()
-                        })
+                    let allow_singleflight = !context.holds_cache_owner(store.owner_id());
+                    let pending_store = match resolve_branch_cache_flight(
+                        store,
+                        &context,
+                        allow_singleflight,
+                    )
+                    .await
                     {
-                        if hit.state == atomdns_cache_core::LookupState::Lazy {
-                            if let (Some(environment), Ok(recipe)) = (
-                                &context.refresh_environment,
-                                successor.capture_branch_successor(),
-                            ) {
-                                environment.start(cache_config.id, recipe, context.view.clone());
+                        Ok(BranchCacheResolved::Hit {
+                            response,
+                            domain_set,
+                            origin,
+                            lazy_refresh,
+                        }) => {
+                            if lazy_refresh {
+                                if let (Some(environment), Ok(recipe)) = (
+                                    &context.refresh_environment,
+                                    successor.capture_branch_successor(),
+                                ) {
+                                    environment.start(
+                                        cache_config.id,
+                                        recipe,
+                                        context.view.clone(),
+                                    );
+                                }
                             }
+                            successor.state_mut().restore_cached_domain_set(domain_set);
+                            successor
+                                .state_mut()
+                                .set_raw_response_with_origin(response, origin);
+                            return BranchOutcome::success(
+                                successor.state().clone(),
+                                Some(ResponseSource::Cache),
+                            );
                         }
-                        successor
-                            .state_mut()
-                            .restore_cached_domain_set(hit.domain_set);
-                        successor
-                            .state_mut()
-                            .set_raw_response_with_origin(hit.response, hit.origin);
-                        return BranchOutcome::success(
-                            successor.state().clone(),
-                            Some(ResponseSource::Cache),
-                        );
-                    }
-                    let pending_store = store.begin_store(context.raw()).ok().flatten();
-                    let result = drive_branch(successor, context.clone(), source).await;
+                        Ok(BranchCacheResolved::Miss(store_token)) => store_token,
+                        Err(error) => {
+                            return BranchOutcome::failure(successor.state().clone(), error);
+                        }
+                    };
+                    let child_context = if pending_store.is_some() {
+                        context.with_extra_cache_owner(store.owner_id())
+                    } else {
+                        context.clone()
+                    };
+                    let result = drive_branch(successor, child_context, source).await;
                     // Use the same successful boundary rule as watched caches,
                     // including `exit`, with cancellation/deadline safeguards.
                     if result.is_success()
@@ -9962,6 +10387,7 @@ plugins:
             branch_id: None,
             polls: Rc::default(),
             capture_trace_id: None,
+            held_cache_owners: Vec::new(),
         };
         let outcome = fallback_failure(&context, ExecutionState::new(header, question));
 
@@ -10042,6 +10468,7 @@ plugins:
                 branch_id: None,
                 polls: Rc::default(),
                 capture_trace_id: None,
+                held_cache_owners: Vec::new(),
             };
             let result = futures_like_block_on(super::run_query_policy(
                 successor,
@@ -10427,5 +10854,427 @@ plugins:
         let input_dup = SharedStr::from(format!(" custom_1 | {joined} | custom_20 "));
         let out_dup = compute_effective_tag(&input_dup, None, None, None);
         assert_eq!(out_dup, joined);
+    }
+
+    struct BarrierExchange {
+        started: Rc<Cell<usize>>,
+        completed: Rc<Cell<usize>>,
+        gate: Rc<tokio::sync::Notify>,
+        entered: Rc<tokio::sync::Notify>,
+    }
+
+    impl ExchangeExecutor for BarrierExchange {
+        fn exchange<'a>(
+            &'a self,
+            _executable: ExecutableId,
+            query: &'a [u8],
+            _deadline: Instant,
+            cancellation: TransportCancellation,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<ExchangeResponse, super::ExchangeError>> + 'a>,
+        > {
+            let reply = response(query);
+            let id = u16::from_be_bytes([query[0], query[1]]);
+            self.started.set(self.started.get() + 1);
+            self.entered.notify_waiters();
+            let gate = self.gate.clone();
+            let completed = self.completed.clone();
+            Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => {
+                        Err(super::ExchangeError::Upstream(UpstreamError::Cancelled(
+                            SideEffectState::Sent,
+                        )))
+                    }
+                    () = gate.notified() => {
+                        completed.set(completed.get() + 1);
+                        Ok(ExchangeResponse::new(
+                            reply,
+                            id,
+                            id,
+                            atomdns_upstream_core::Transport::Udp,
+                            false,
+                        ))
+                    }
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn concurrent_cold_misses_coalesce_to_single_upstream_exchange_and_preserve_ids() {
+        let yaml = r#"
+log: {level: error}
+plugins:
+  - tag: cache_all
+    type: cache
+    args: {size: 128}
+  - tag: upstream
+    type: forward
+    args: {upstreams: [{addr: "udp://127.0.0.1:19000"}]}
+  - tag: main
+    type: sequence
+    args:
+      - exec: $cache_all
+      - exec: $upstream
+  - tag: listener
+    type: udp_server
+    args: {entry: main, listen: "127.0.0.1:19100", enable_audit: false}
+"#;
+        let config = Rc::new(compile_yaml(yaml).unwrap());
+        let cache = NativeCacheAdapter::for_test(CacheTestClock::new(1000)).unwrap();
+        let catalog = Rc::new(cache.catalog());
+        let options = Rc::new(HostOptions::default());
+        let exchange = Rc::new(BarrierExchange {
+            started: Rc::new(Cell::new(0)),
+            completed: Rc::new(Cell::new(0)),
+            gate: Rc::new(tokio::sync::Notify::new()),
+            entered: Rc::new(tokio::sync::Notify::new()),
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let mut tasks = Vec::new();
+            for index in 0u16..32 {
+                let id = 0x1001 + index;
+                let raw = query_name(id, "herd.example");
+                let config = config.clone();
+                let catalog = catalog.clone();
+                let options = options.clone();
+                let exchange = exchange.clone();
+                tasks.push((
+                    id,
+                    tokio::task::spawn_local(async move {
+                        let (header, question) = parse_query(&raw).unwrap();
+                        execute_request_with_observation(
+                            ExecutionRequest {
+                                client: Default::default(),
+                                config: &config,
+                                cache: &catalog,
+                                options: &options,
+                                raw: &raw,
+                                header,
+                                question,
+                            },
+                            exchange.as_ref(),
+                            TransportCancellation::new(),
+                            &mut ExecutionCheckpoint::new(true),
+                        )
+                        .await
+                    }),
+                ));
+            }
+            // Yield until every task has either reached the upstream barrier
+            // (1 leader) or parked on the singleflight waiter (31 followers).
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(exchange.started.get(), 1, "only one leader hits upstream");
+            assert_eq!(cache.inflight_len(), 1);
+            exchange.gate.notify_waiters();
+
+            let mut misses = 0usize;
+            let mut hits = 0usize;
+            for (expected_id, task) in tasks {
+                let result = task.await.unwrap();
+                assert_eq!(result.failure_provenance, None);
+                assert_eq!(
+                    u16::from_be_bytes([result.response_wire[0], result.response_wire[1]]),
+                    expected_id,
+                    "each coalesced caller gets its own DNS ID"
+                );
+                match result.cache_status {
+                    CacheStatus::Miss => misses += 1,
+                    CacheStatus::Hit => hits += 1,
+                    other => panic!("unexpected cache status: {other:?}"),
+                }
+            }
+            assert_eq!(exchange.started.get(), 1);
+            assert_eq!(exchange.completed.get(), 1);
+            assert_eq!(misses, 1);
+            assert_eq!(hits, 31);
+            assert_eq!(cache.inflight_len(), 0);
+        });
+    }
+
+    #[test]
+    fn leader_cancellation_hands_off_to_single_new_leader_without_herd() {
+        let yaml = r#"
+log: {level: error}
+plugins:
+  - tag: cache_all
+    type: cache
+    args: {size: 128}
+  - tag: upstream
+    type: forward
+    args: {upstreams: [{addr: "udp://127.0.0.1:19000"}]}
+  - tag: main
+    type: sequence
+    args:
+      - exec: $cache_all
+      - exec: $upstream
+  - tag: listener
+    type: udp_server
+    args: {entry: main, listen: "127.0.0.1:19100", enable_audit: false}
+"#;
+        let config = Rc::new(compile_yaml(yaml).unwrap());
+        let cache = NativeCacheAdapter::for_test(CacheTestClock::new(1000)).unwrap();
+        let catalog = Rc::new(cache.catalog());
+        let options = Rc::new(HostOptions::default());
+        let exchange = Rc::new(BarrierExchange {
+            started: Rc::new(Cell::new(0)),
+            completed: Rc::new(Cell::new(0)),
+            gate: Rc::new(tokio::sync::Notify::new()),
+            entered: Rc::new(tokio::sync::Notify::new()),
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let leader_cancel = TransportCancellation::new();
+            let mut tasks = Vec::new();
+            for index in 0u16..16 {
+                let id = 0x2001 + index;
+                let raw = query_name(id, "handoff.example");
+                let config = config.clone();
+                let catalog = catalog.clone();
+                let options = options.clone();
+                let exchange = exchange.clone();
+                let cancel = if index == 0 {
+                    leader_cancel.clone()
+                } else {
+                    TransportCancellation::new()
+                };
+                tasks.push((
+                    index,
+                    id,
+                    tokio::task::spawn_local(async move {
+                        let (header, question) = parse_query(&raw).unwrap();
+                        execute_request_with_observation(
+                            ExecutionRequest {
+                                client: Default::default(),
+                                config: &config,
+                                cache: &catalog,
+                                options: &options,
+                                raw: &raw,
+                                header,
+                                question,
+                            },
+                            exchange.as_ref(),
+                            cancel,
+                            &mut ExecutionCheckpoint::new(true),
+                        )
+                        .await
+                    }),
+                ));
+            }
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(exchange.started.get(), 1);
+
+            // Cancel leader #0; exactly one follower should take over.
+            leader_cancel.cancel();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                exchange.started.get(),
+                2,
+                "cancelling leader hands off to exactly one new leader"
+            );
+            exchange.gate.notify_waiters();
+
+            for (index, expected_id, task) in tasks {
+                let result = task.await.unwrap();
+                if index == 0 {
+                    assert_eq!(result.response, ResponseState::NoResponse);
+                    assert!(result.response_wire.is_empty());
+                } else {
+                    assert_eq!(result.failure_provenance, None);
+                    assert_eq!(
+                        u16::from_be_bytes([result.response_wire[0], result.response_wire[1]]),
+                        expected_id
+                    );
+                }
+            }
+            assert_eq!(exchange.started.get(), 2);
+            assert_eq!(exchange.completed.get(), 1);
+            assert_eq!(cache.inflight_len(), 0);
+        });
+    }
+
+    #[test]
+    fn follower_cancellation_does_not_affect_leader_or_other_followers() {
+        let yaml = r#"
+log: {level: error}
+plugins:
+  - tag: cache_all
+    type: cache
+    args: {size: 128}
+  - tag: upstream
+    type: forward
+    args: {upstreams: [{addr: "udp://127.0.0.1:19000"}]}
+  - tag: main
+    type: sequence
+    args:
+      - exec: $cache_all
+      - exec: $upstream
+  - tag: listener
+    type: udp_server
+    args: {entry: main, listen: "127.0.0.1:19100", enable_audit: false}
+"#;
+        let config = Rc::new(compile_yaml(yaml).unwrap());
+        let cache = NativeCacheAdapter::for_test(CacheTestClock::new(1000)).unwrap();
+        let catalog = Rc::new(cache.catalog());
+        let options = Rc::new(HostOptions::default());
+        let exchange = Rc::new(BarrierExchange {
+            started: Rc::new(Cell::new(0)),
+            completed: Rc::new(Cell::new(0)),
+            gate: Rc::new(tokio::sync::Notify::new()),
+            entered: Rc::new(tokio::sync::Notify::new()),
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let cancel_two = TransportCancellation::new();
+            let cancel_three = TransportCancellation::new();
+            let mut tasks = Vec::new();
+            for index in 0u16..8 {
+                let id = 0x3001 + index;
+                let raw = query_name(id, "follower-cancel.example");
+                let config = config.clone();
+                let catalog = catalog.clone();
+                let options = options.clone();
+                let exchange = exchange.clone();
+                let cancel = match index {
+                    2 => cancel_two.clone(),
+                    3 => cancel_three.clone(),
+                    _ => TransportCancellation::new(),
+                };
+                tasks.push((
+                    index,
+                    id,
+                    tokio::task::spawn_local(async move {
+                        let (header, question) = parse_query(&raw).unwrap();
+                        execute_request_with_observation(
+                            ExecutionRequest {
+                                client: Default::default(),
+                                config: &config,
+                                cache: &catalog,
+                                options: &options,
+                                raw: &raw,
+                                header,
+                                question,
+                            },
+                            exchange.as_ref(),
+                            cancel,
+                            &mut ExecutionCheckpoint::new(true),
+                        )
+                        .await
+                    }),
+                ));
+            }
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            cancel_two.cancel();
+            cancel_three.cancel();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            exchange.gate.notify_waiters();
+
+            for (index, expected_id, task) in tasks {
+                let result = task.await.unwrap();
+                if index == 2 || index == 3 {
+                    assert_eq!(result.response, ResponseState::NoResponse);
+                    assert!(result.response_wire.is_empty());
+                } else {
+                    assert_eq!(result.failure_provenance, None);
+                    assert_eq!(
+                        u16::from_be_bytes([result.response_wire[0], result.response_wire[1]]),
+                        expected_id
+                    );
+                }
+            }
+            assert_eq!(exchange.started.get(), 1);
+            assert_eq!(exchange.completed.get(), 1);
+            assert_eq!(cache.inflight_len(), 0);
+        });
+    }
+
+    #[test]
+    fn duplicate_same_cache_dispatch_in_one_request_does_not_self_deadlock() {
+        let yaml = r#"
+log: {level: error}
+plugins:
+  - tag: cache_all
+    type: cache
+    args: {size: 128}
+  - tag: upstream
+    type: forward
+    args: {upstreams: [{addr: "udp://127.0.0.1:19000"}]}
+  - tag: inner
+    type: sequence
+    args:
+      - exec: $cache_all
+      - exec: $upstream
+  - tag: main
+    type: sequence
+    args:
+      - exec: $cache_all
+      - exec: $inner
+  - tag: listener
+    type: udp_server
+    args: {entry: main, listen: "127.0.0.1:19100", enable_audit: false}
+"#;
+        let config = compile_yaml(yaml).unwrap();
+        let cache = NativeCacheAdapter::for_test(CacheTestClock::new(1000)).unwrap();
+        let catalog = cache.catalog();
+        let raw = query_name(0x4001, "reentrant.example");
+        let exchange = MockExchange {
+            calls: Rc::new(Cell::new(0)),
+            response: response(&raw),
+            fail: false,
+        };
+        let (header, question) = parse_query(&raw).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = tokio::task::LocalSet::new().block_on(&runtime, async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                execute_request_with_observation(
+                    ExecutionRequest {
+                        client: Default::default(),
+                        config: &config,
+                        cache: &catalog,
+                        options: &HostOptions::default(),
+                        raw: &raw,
+                        header,
+                        question,
+                    },
+                    &exchange,
+                    TransportCancellation::new(),
+                    &mut ExecutionCheckpoint::new(true),
+                ),
+            )
+            .await
+            .expect("nested same-cache dispatch must not self-deadlock")
+        });
+        assert_eq!(result.failure_provenance, None);
+        assert_eq!(exchange.calls.get(), 1);
+        assert_eq!(cache.inflight_len(), 0);
     }
 }
