@@ -661,6 +661,7 @@ impl NativeCacheAdapter {
                 if self.dump_file.is_some() {
                     self.owner.clean_revision.set(revision);
                 }
+                crate::memory::release_free_memory();
             }
             ManagementOperation::Save => {
                 let path = self
