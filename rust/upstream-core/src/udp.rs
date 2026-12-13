@@ -5,9 +5,11 @@
 //! ephemeral port in the endpoint's address family. An exchange leases one
 //! socket chosen at random, draws a fresh random DNS ID that has never been
 //! issued on that socket before, sends a copy of the caller's query carrying
-//! that ID exactly once, and waits for its datagram. The caller's query bytes
-//! are never modified, and the accepted response is returned with the caller's
-//! original ID restored, so the upstream-visible ID never leaves this module.
+//! that ID, and waits for its datagram with bounded adaptive retransmission
+//! over the same lease and wire ID before the caller's absolute deadline. The
+//! caller's query bytes are never modified, and the accepted response is
+//! returned with the caller's original ID restored, so the upstream-visible ID
+//! never leaves this module.
 //!
 //! Each pooled socket has one small receive task, held by the pool, that reads
 //! the socket and hands a datagram to the exchange whose ID it carries. A
@@ -23,9 +25,11 @@
 //! is returned as an owned observation for the composite policy; this module
 //! never starts TCP. Question-section checks stay with the caller.
 
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -59,6 +63,44 @@ pub(crate) const SOCKET_LIFETIME: Duration = Duration::from_secs(2);
 
 /// Random ID draws before a socket that keeps colliding is retired.
 const ID_DRAWS: usize = 8;
+
+/// Minimum delay before the first UDP retransmission once RTT is known.
+const RETRANSMIT_MIN_DELAY: Duration = Duration::from_millis(100);
+
+/// Initial delay before the first UDP retransmission when no healthy RTT
+/// sample has been observed for this upstream yet.
+const RETRANSMIT_DEFAULT_DELAY: Duration = Duration::from_millis(250);
+
+/// Upper bound on the first UDP retransmission delay on high-RTT links.
+const RETRANSMIT_MAX_INITIAL_DELAY: Duration = Duration::from_millis(600);
+
+/// Upper bound on each exponential-backoff step between subsequent retries.
+const RETRANSMIT_MAX_STEP: Duration = Duration::from_millis(800);
+
+/// Maximum retransmissions after the initial UDP datagram send (up to 4 sends
+/// total, bounded by the caller's absolute exchange deadline).
+const MAX_RETRANSMITS: usize = 3;
+
+/// Upper clamp for one RTT sample (in microseconds) so a single OS stall
+/// cannot pin the EWMA indefinitely.
+const RETRANSMIT_MAX_RTT_SAMPLE_US: u64 = 2_000_000;
+
+/// Consecutive retransmitted replies needed to adapt EWMA upward when real
+/// upstream RTT shifts above the current first-retry threshold (Karn's
+/// algorithm backoff recovery).
+const RETRANSMIT_STREAK_BUMP: u32 = 4;
+
+fn initial_retransmit_delay(ewma_rtt_us: u64) -> Duration {
+    if ewma_rtt_us == 0 {
+        return RETRANSMIT_DEFAULT_DELAY;
+    }
+    // 3 * EWMA_RTT + 50ms safety margin, clamped to [100ms, 600ms].
+    let delay_ms = ewma_rtt_us
+        .saturating_mul(3)
+        .saturating_div(1_000)
+        .saturating_add(50);
+    Duration::from_millis(delay_ms).clamp(RETRANSMIT_MIN_DELAY, RETRANSMIT_MAX_INITIAL_DELAY)
+}
 
 /// Classifies an ordinary local socket bind/setup failure.
 ///
@@ -133,6 +175,12 @@ impl RandomBytes {
 /// a pointer-sized empty slot.
 pub(crate) struct Pool {
     inner: Mutex<Option<Box<PoolInner>>>,
+    /// Exponential moving average of healthy first-attempt RTT in
+    /// microseconds; `0` means no sample has been recorded yet.
+    ewma_rtt_us: AtomicU64,
+    /// Consecutive exchanges that required retransmission before receiving a
+    /// valid answer. Resets on any healthy first-attempt reply.
+    consecutive_retransmits: AtomicU32,
 }
 
 struct PoolInner {
@@ -143,6 +191,9 @@ struct PoolInner {
     /// Sockets opened over the pool's life, for rotation tests.
     #[cfg(test)]
     opened: usize,
+    /// Optional `(initial_delay, max_retries)` override for deterministic tests.
+    #[cfg(test)]
+    retransmit_override: Option<(Duration, usize)>,
 }
 
 /// The pool's view of one socket. Only the receive task and the leases of
@@ -167,6 +218,8 @@ impl Pool {
     pub(crate) const fn new() -> Self {
         Self {
             inner: Mutex::new(None),
+            ewma_rtt_us: AtomicU64::new(0),
+            consecutive_retransmits: AtomicU32::new(0),
         }
     }
 
@@ -181,9 +234,79 @@ impl Pool {
                 lifetime: SOCKET_LIFETIME,
                 #[cfg(test)]
                 opened: 0,
+                #[cfg(test)]
+                retransmit_override: None,
             })
         });
         f(inner)
+    }
+
+    /// Returns `(initial_delay, max_retries)` for the next UDP exchange.
+    #[cfg(not(test))]
+    fn retransmit_policy(&self) -> (Duration, usize) {
+        (
+            initial_retransmit_delay(self.ewma_rtt_us.load(Ordering::Relaxed)),
+            MAX_RETRANSMITS,
+        )
+    }
+
+    /// Returns `(initial_delay, max_retries)` for the next UDP exchange,
+    /// honouring any test-only override.
+    #[cfg(test)]
+    fn retransmit_policy(&self) -> (Duration, usize) {
+        let override_policy = self.with(|inner| inner.retransmit_override);
+        override_policy.unwrap_or_else(|| {
+            (
+                initial_retransmit_delay(self.ewma_rtt_us.load(Ordering::Relaxed)),
+                MAX_RETRANSMITS,
+            )
+        })
+    }
+
+    /// Updates the upstream's RTT estimator on a validated response.
+    ///
+    /// Follows Karn's algorithm: healthy first-attempt replies (`retransmits ==
+    /// 0`) feed the 7/8 EWMA directly; isolated retransmitted replies are
+    /// ignored so packet loss does not inflate RTT. If [`RETRANSMIT_STREAK_BUMP`]
+    /// replies in a row all needed retransmission, EWMA is nudged upward so a
+    /// genuine RTT shift cannot remain stuck below the true path delay.
+    fn record_rtt(&self, elapsed: Duration, retransmits: usize) {
+        let sample_us = u64::try_from(elapsed.as_micros())
+            .unwrap_or(RETRANSMIT_MAX_RTT_SAMPLE_US)
+            .clamp(1, RETRANSMIT_MAX_RTT_SAMPLE_US);
+        if retransmits == 0 {
+            if self.consecutive_retransmits.load(Ordering::Relaxed) != 0 {
+                self.consecutive_retransmits.store(0, Ordering::Relaxed);
+            }
+            let prev = self.ewma_rtt_us.load(Ordering::Relaxed);
+            let next = if prev == 0 {
+                sample_us
+            } else {
+                let weighted = (u128::from(prev) * 7 + u128::from(sample_us)) / 8;
+                u64::try_from(weighted)
+                    .unwrap_or(RETRANSMIT_MAX_RTT_SAMPLE_US)
+                    .max(1)
+            };
+            if next != prev {
+                self.ewma_rtt_us.store(next, Ordering::Relaxed);
+            }
+        } else {
+            let streak = self
+                .consecutive_retransmits
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            if streak >= RETRANSMIT_STREAK_BUMP {
+                self.consecutive_retransmits.store(0, Ordering::Relaxed);
+                let prev = self.ewma_rtt_us.load(Ordering::Relaxed);
+                let bumped = prev
+                    .saturating_mul(2)
+                    .max(sample_us)
+                    .min(RETRANSMIT_MAX_RTT_SAMPLE_US);
+                if bumped > prev {
+                    self.ewma_rtt_us.store(bumped, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     /// Leases a socket and a fresh ID for one exchange.
@@ -206,6 +329,8 @@ impl Pool {
             lifetime,
             #[cfg(test)]
             opened,
+            #[cfg(test)]
+            retransmit_override: _,
         } = inner;
         // Receive tasks that ended (retired and drained, owner closed, or a
         // runtime that shut down) leave the pool.
@@ -285,6 +410,20 @@ impl Pool {
             inner.active = active;
             inner.lifetime = lifetime;
         });
+    }
+
+    /// Overrides the retransmission schedule for deterministic unit tests.
+    #[cfg(test)]
+    pub(crate) fn configure_retransmit(&self, initial_delay: Duration, max_retries: usize) {
+        self.with(|inner| {
+            inner.retransmit_override = Some((initial_delay, max_retries));
+        });
+    }
+
+    /// Current EWMA RTT estimate in microseconds (`0` if unmeasured).
+    #[cfg(test)]
+    pub(crate) fn ewma_rtt_us(&self) -> u64 {
+        self.ewma_rtt_us.load(Ordering::Relaxed)
     }
 
     /// Sockets opened over the pool's life.
@@ -615,6 +754,200 @@ impl Drop for Lease {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RetrySchedule {
+    deadline_at: Instant,
+    initial_sent_at: Instant,
+    initial_delay: Duration,
+    max_retries: usize,
+}
+
+enum RetryOutcome {
+    Closed,
+    Cancelled,
+    Deadline,
+    Delivery(Delivery),
+    Sent(bool),
+}
+
+async fn send_initial_datagram<F1, F2>(
+    socket: &UdpSocket,
+    outbound: &[u8],
+    endpoint: SocketAddr,
+    deadline_at: Instant,
+    mut owner_cancelled: Pin<&mut F1>,
+    mut caller_cancelled: Pin<&mut F2>,
+) -> Result<usize, UpstreamError>
+where
+    F1: Future<Output = ()>,
+    F2: Future<Output = ()>,
+{
+    match socket.try_send_to(outbound, endpoint) {
+        Ok(sent) => Ok(sent),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline_at));
+            tokio::pin!(deadline);
+            tokio::select! {
+                biased;
+                () = &mut owner_cancelled => Err(UpstreamError::Closed(SideEffectState::NotSent)),
+                () = &mut caller_cancelled => Err(UpstreamError::Cancelled(SideEffectState::NotSent)),
+                () = &mut deadline => Err(UpstreamError::DeadlineExceeded(SideEffectState::NotSent)),
+                result = socket.send_to(outbound, endpoint) => {
+                    result.map_err(|_| UpstreamError::Send(SideEffectState::MaybeSent))
+                }
+            }
+        }
+        Err(_) => Err(UpstreamError::Send(SideEffectState::MaybeSent)),
+    }
+}
+
+async fn retransmit_datagram<F1, F2>(
+    lease: &Lease,
+    outbound: &[u8],
+    endpoint: SocketAddr,
+    deadline_tokio: tokio::time::Instant,
+    mut timer: Pin<&mut tokio::time::Sleep>,
+    mut owner_cancelled: Pin<&mut F1>,
+    mut caller_cancelled: Pin<&mut F2>,
+) -> RetryOutcome
+where
+    F1: Future<Output = ()>,
+    F2: Future<Output = ()>,
+{
+    match lease.shared.socket.try_send_to(outbound, endpoint) {
+        Ok(sent) => RetryOutcome::Sent(sent == outbound.len()),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            timer.as_mut().reset(deadline_tokio);
+            tokio::select! {
+                biased;
+                () = &mut owner_cancelled => RetryOutcome::Closed,
+                () = &mut caller_cancelled => RetryOutcome::Cancelled,
+                () = &mut timer => RetryOutcome::Deadline,
+                delivery = poll_fn(|cx| lease.poll_delivery(cx)) => RetryOutcome::Delivery(delivery),
+                result = lease.shared.socket.send_to(outbound, endpoint) => {
+                    RetryOutcome::Sent(matches!(result, Ok(sent) if sent == outbound.len()))
+                }
+            }
+        }
+        Err(_) => RetryOutcome::Sent(false),
+    }
+}
+
+async fn wait_for_delivery<F1, F2>(
+    lease: &Lease,
+    outbound: &[u8],
+    endpoint: SocketAddr,
+    schedule: RetrySchedule,
+    mut owner_cancelled: Pin<&mut F1>,
+    mut caller_cancelled: Pin<&mut F2>,
+) -> Result<(Delivery, usize), UpstreamError>
+where
+    F1: Future<Output = ()>,
+    F2: Future<Output = ()>,
+{
+    enum WaitEvent {
+        Closed,
+        Cancelled,
+        Timer,
+        Delivery(Delivery),
+    }
+
+    let deadline_tokio = tokio::time::Instant::from_std(schedule.deadline_at);
+    let max_step = RETRANSMIT_MAX_STEP.max(schedule.initial_delay);
+    let mut step = schedule.initial_delay;
+    let mut retransmits: usize = 0;
+    let mut next_retry_at = (schedule.max_retries > 0)
+        .then(|| schedule.initial_sent_at.checked_add(step))
+        .flatten()
+        .filter(|&at| at < schedule.deadline_at);
+    let timer = tokio::time::sleep_until(tokio::time::Instant::from_std(
+        next_retry_at.unwrap_or(schedule.deadline_at),
+    ));
+    tokio::pin!(timer);
+
+    loop {
+        let event = tokio::select! {
+            biased;
+            () = &mut owner_cancelled => WaitEvent::Closed,
+            () = &mut caller_cancelled => WaitEvent::Cancelled,
+            () = &mut timer => WaitEvent::Timer,
+            delivery = poll_fn(|cx| lease.poll_delivery(cx)) => WaitEvent::Delivery(delivery),
+        };
+        match event {
+            WaitEvent::Closed => {
+                return Err(diagnosed(
+                    UpstreamError::Closed(SideEffectState::Sent),
+                    lease.ignored(),
+                ));
+            }
+            WaitEvent::Cancelled => {
+                return Err(diagnosed(
+                    UpstreamError::Cancelled(SideEffectState::Sent),
+                    lease.ignored(),
+                ));
+            }
+            WaitEvent::Delivery(delivery) => return Ok((delivery, retransmits)),
+            WaitEvent::Timer => {
+                if next_retry_at.is_none() || Instant::now() >= schedule.deadline_at {
+                    return Err(diagnosed(
+                        UpstreamError::DeadlineExceeded(SideEffectState::Sent),
+                        lease.ignored(),
+                    ));
+                }
+                match retransmit_datagram(
+                    lease,
+                    outbound,
+                    endpoint,
+                    deadline_tokio,
+                    timer.as_mut(),
+                    owner_cancelled.as_mut(),
+                    caller_cancelled.as_mut(),
+                )
+                .await
+                {
+                    RetryOutcome::Closed => {
+                        return Err(diagnosed(
+                            UpstreamError::Closed(SideEffectState::Sent),
+                            lease.ignored(),
+                        ));
+                    }
+                    RetryOutcome::Cancelled => {
+                        return Err(diagnosed(
+                            UpstreamError::Cancelled(SideEffectState::Sent),
+                            lease.ignored(),
+                        ));
+                    }
+                    RetryOutcome::Deadline => {
+                        return Err(diagnosed(
+                            UpstreamError::DeadlineExceeded(SideEffectState::Sent),
+                            lease.ignored(),
+                        ));
+                    }
+                    RetryOutcome::Delivery(delivery) => return Ok((delivery, retransmits)),
+                    RetryOutcome::Sent(true) => {
+                        retransmits += 1;
+                        step = step.saturating_mul(2).min(max_step);
+                        let sent_at = Instant::now();
+                        next_retry_at = (retransmits < schedule.max_retries)
+                            .then(|| sent_at.checked_add(step))
+                            .flatten()
+                            .filter(|&at| at < schedule.deadline_at);
+                    }
+                    RetryOutcome::Sent(false) => {
+                        // Never fail an already-`Sent` exchange on a retry
+                        // send error; stop scheduling retries and wait out the
+                        // remaining deadline for any in-flight reply.
+                        next_retry_at = None;
+                    }
+                }
+                timer.as_mut().reset(tokio::time::Instant::from_std(
+                    next_retry_at.unwrap_or(schedule.deadline_at),
+                ));
+            }
+        }
+    }
+}
+
 /// Runs one UDP exchange for a prepared exchange over the upstream's pool.
 ///
 /// The caller has already validated the request, transport, and owner
@@ -649,58 +982,54 @@ pub(crate) async fn exchange(
     tokio::pin!(owner_cancelled);
     tokio::pin!(caller_cancelled);
 
-    // One absolute deadline, created once and reused by every select below.
-    let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(
-        prepared.context().deadline(),
-    ));
-    tokio::pin!(deadline);
-
+    let deadline_at = prepared.context().deadline();
     let request_id = prepared.request().request_id();
     let query = prepared.request().query();
     // Only the owned outbound copy carries the upstream ID.
     let mut outbound = query.to_vec();
     outbound[..2].copy_from_slice(&lease.id.to_be_bytes());
 
-    // Before send: re-apply the control, then send the query exactly once,
-    // racing owner close, caller cancellation, and the deadline.
+    // Before send: re-apply the control, then send the query, racing owner
+    // close, caller cancellation, and the deadline if the socket blocks.
     prepared.check_at(Instant::now(), SideEffectState::NotSent)?;
-    let sent = tokio::select! {
-        biased;
-        () = &mut owner_cancelled => Err(UpstreamError::Closed(SideEffectState::NotSent)),
-        () = &mut caller_cancelled => Err(UpstreamError::Cancelled(SideEffectState::NotSent)),
-        () = &mut deadline => Err(UpstreamError::DeadlineExceeded(SideEffectState::NotSent)),
-        result = lease.shared.socket.send_to(&outbound, endpoint) => {
-            result.map_err(|_| UpstreamError::Send(SideEffectState::MaybeSent))
-        }
-    }?;
+    let sent = send_initial_datagram(
+        &lease.shared.socket,
+        &outbound,
+        endpoint,
+        deadline_at,
+        owner_cancelled.as_mut(),
+        caller_cancelled.as_mut(),
+    )
+    .await?;
     // Only a complete datagram send is `Sent`; a short send is uncertain.
     if sent != outbound.len() {
         return Err(UpstreamError::Send(SideEffectState::MaybeSent));
     }
+    let initial_sent_at = Instant::now();
 
     // Re-apply owner close, caller cancellation, and the shared absolute
     // deadline before waiting. Ignored datagrams never wake this exchange:
     // the receive task records them as diagnostics on the lease, and they are
     // attached only to the terminal error.
     prepared
-        .check_at(Instant::now(), SideEffectState::Sent)
+        .check_at(initial_sent_at, SideEffectState::Sent)
         .map_err(|error| diagnosed(error, lease.ignored()))?;
-    let delivery = tokio::select! {
-        biased;
-        () = &mut owner_cancelled => {
-            return Err(diagnosed(UpstreamError::Closed(SideEffectState::Sent), lease.ignored()))
-        }
-        () = &mut caller_cancelled => {
-            return Err(diagnosed(UpstreamError::Cancelled(SideEffectState::Sent), lease.ignored()))
-        }
-        () = &mut deadline => {
-            return Err(diagnosed(
-                UpstreamError::DeadlineExceeded(SideEffectState::Sent),
-                lease.ignored(),
-            ))
-        }
-        delivery = poll_fn(|cx| lease.poll_delivery(cx)) => delivery,
+    let (initial_delay, max_retries) = pool.retransmit_policy();
+    let schedule = RetrySchedule {
+        deadline_at,
+        initial_sent_at,
+        initial_delay,
+        max_retries,
     };
+    let (delivery, retransmits) = wait_for_delivery(
+        &lease,
+        &outbound,
+        endpoint,
+        schedule,
+        owner_cancelled,
+        caller_cancelled,
+    )
+    .await?;
     let mut datagram = match delivery {
         Delivery::Datagram(datagram) => datagram,
         Delivery::ReceiveFailed => {
@@ -723,6 +1052,7 @@ pub(crate) async fn exchange(
     // A valid matching TC header is a successful UDP observation owned by the
     // response; the composite policy decides on TCP from it.
     if header.truncated {
+        pool.record_rtt(initial_sent_at.elapsed(), retransmits);
         // The commit gate is the final decision before the owned observation.
         commit.before_commit().await;
         commit
@@ -741,6 +1071,7 @@ pub(crate) async fn exchange(
     if validate_response(&datagram).is_err() {
         return Err(UpstreamError::MalformedResponse);
     }
+    pool.record_rtt(initial_sent_at.elapsed(), retransmits);
     // Validation is complete; the commit gate is the single linearization
     // point against owner close, immediately before the owned response.
     commit.before_commit().await;
@@ -1554,6 +1885,396 @@ mod tests {
             assert_eq!(response.wire(), with_id(truncated_response_wire(0), 0x0f0f));
             assert_eq!(response.request_id(), 0x0f0f);
             assert_eq!(response.response_id(), 0x0f0f);
+        });
+    }
+
+    #[test]
+    fn initial_retransmit_delay_adapts_and_clamps() {
+        assert_eq!(
+            super::initial_retransmit_delay(0),
+            super::RETRANSMIT_DEFAULT_DELAY
+        );
+        assert_eq!(
+            super::initial_retransmit_delay(1_000),
+            super::RETRANSMIT_MIN_DELAY
+        );
+        assert_eq!(
+            super::initial_retransmit_delay(15_000),
+            super::RETRANSMIT_MIN_DELAY
+        );
+        assert_eq!(
+            super::initial_retransmit_delay(50_000),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            super::initial_retransmit_delay(150_000),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            super::initial_retransmit_delay(300_000),
+            super::RETRANSMIT_MAX_INITIAL_DELAY
+        );
+    }
+
+    #[test]
+    fn dropped_first_datagram_recovers_on_same_lease_and_wire_id() {
+        block_on(async {
+            let (server, address) = bind_ipv4();
+            let server = Arc::new(server);
+            let upstream = single_socket_upstream(address);
+            upstream
+                .udp_pool
+                .configure_retransmit(Duration::from_millis(25), 3);
+
+            let received = receive_queries(Arc::clone(&server), 2);
+            let task = spawn_exchange(&upstream, query_wire(0x4141));
+            let attempts = timeout(TEST_TIMEOUT, received)
+                .await
+                .expect("two attempts arrive")
+                .expect("server joined");
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(
+                attempts[0].1, attempts[1].1,
+                "retransmission stays on the same leased socket"
+            );
+            assert_eq!(
+                attempts[0].0, attempts[1].0,
+                "retransmission preserves the exact upstream wire ID and payload"
+            );
+            let (wire, peer) = &attempts[1];
+            server
+                .send_to(&response_wire(wire_id(wire), 42), *peer)
+                .expect("send reply to retry");
+
+            let response = timeout(TEST_TIMEOUT, task)
+                .await
+                .expect("bounded")
+                .expect("joined")
+                .expect("exchange recovers via retransmission");
+            assert_eq!(response.request_id(), 0x4141);
+            assert_eq!(response.response_id(), 0x4141);
+            assert_eq!(response.wire(), response_wire(0x4141, 42).as_slice());
+            assert_eq!(upstream.udp_pool.live_leases(), 0);
+        });
+    }
+
+    #[test]
+    fn multiple_drops_recover_with_backoff_and_ignore_late_duplicate() {
+        block_on(async {
+            let (server, address) = bind_ipv4();
+            let server = Arc::new(server);
+            let upstream = single_socket_upstream(address);
+            upstream
+                .udp_pool
+                .configure_retransmit(Duration::from_millis(25), 3);
+
+            let server_task = spawn_blocking({
+                let server = Arc::clone(&server);
+                move || {
+                    let mut buffer = vec![0u8; LEGAL_UDP_PAYLOAD];
+                    let mut stamps = Vec::with_capacity(3);
+                    let mut last_wire = Vec::new();
+                    let mut last_peer = None;
+                    for _ in 0..3 {
+                        let (read, peer) = server.recv_from(&mut buffer).expect("receive attempt");
+                        stamps.push(Instant::now());
+                        last_wire = buffer[..read].to_vec();
+                        last_peer = Some(peer);
+                    }
+                    let peer = last_peer.expect("peer present");
+                    let upstream_id = wire_id(&last_wire);
+                    server
+                        .send_to(&response_wire(upstream_id, 77), peer)
+                        .expect("send winning reply");
+                    // Late duplicate from an earlier attempt must be ignored.
+                    server
+                        .send_to(&response_wire(upstream_id, 99), peer)
+                        .expect("send late duplicate");
+                    stamps
+                }
+            });
+
+            let task = spawn_exchange(&upstream, query_wire(0x4242));
+            let stamps = timeout(TEST_TIMEOUT, server_task)
+                .await
+                .expect("three attempts arrive")
+                .expect("server joined");
+            let gap1 = stamps[1].saturating_duration_since(stamps[0]);
+            let gap2 = stamps[2].saturating_duration_since(stamps[1]);
+            assert!(
+                gap1 >= Duration::from_millis(15),
+                "first retry waits initial delay (got {gap1:?})"
+            );
+            assert!(
+                gap2 >= Duration::from_millis(35),
+                "second retry backs off exponentially (got {gap2:?})"
+            );
+
+            let response = timeout(TEST_TIMEOUT, task)
+                .await
+                .expect("bounded")
+                .expect("joined")
+                .expect("exchange recovers on third send");
+            assert_eq!(response.response_id(), 0x4242);
+            assert_eq!(response.wire(), response_wire(0x4242, 77).as_slice());
+            assert_eq!(upstream.udp_pool.live_leases(), 0);
+        });
+    }
+
+    #[test]
+    fn karn_algorithm_skips_retransmitted_rtt_and_adapts_on_sustained_shift() {
+        block_on(async {
+            let (server, address) = bind_ipv4();
+            let server = Arc::new(server);
+            let upstream = single_socket_upstream(address);
+            upstream
+                .udp_pool
+                .configure_retransmit(Duration::from_millis(25), 3);
+
+            assert_eq!(upstream.udp_pool.ewma_rtt_us(), 0);
+            // Warm up with a healthy first-attempt reply.
+            let received = receive_queries(Arc::clone(&server), 1);
+            let task = spawn_exchange(&upstream, query_wire(0x4301));
+            let (wire, peer) = received.await.expect("server joined").remove(0);
+            server
+                .send_to(&response_wire(wire_id(&wire), 1), peer)
+                .expect("send fast reply");
+            timeout(TEST_TIMEOUT, task)
+                .await
+                .expect("bounded")
+                .expect("joined")
+                .expect("fast reply succeeds");
+            let ewma_after_fast = upstream.udp_pool.ewma_rtt_us();
+            assert!(ewma_after_fast > 0, "healthy reply initializes EWMA RTT");
+
+            // One isolated packet loss (retransmits == 1) must NOT inflate EWMA.
+            let received = receive_queries(Arc::clone(&server), 2);
+            let task = spawn_exchange(&upstream, query_wire(0x4302));
+            let attempts = timeout(TEST_TIMEOUT, received)
+                .await
+                .expect("retry arrives")
+                .expect("server joined");
+            let (wire, peer) = &attempts[1];
+            server
+                .send_to(&response_wire(wire_id(wire), 2), *peer)
+                .expect("send reply after single drop");
+            timeout(TEST_TIMEOUT, task)
+                .await
+                .expect("bounded")
+                .expect("joined")
+                .expect("retry succeeds");
+            assert_eq!(
+                upstream.udp_pool.ewma_rtt_us(),
+                ewma_after_fast,
+                "Karn's algorithm ignores isolated retransmitted RTT"
+            );
+
+            // Sustained retransmitted replies reaching the streak threshold
+            // bump EWMA upward so a real RTT shift cannot stay stuck.
+            for index in 1..super::RETRANSMIT_STREAK_BUMP {
+                let received = receive_queries(Arc::clone(&server), 2);
+                let task = spawn_exchange(
+                    &upstream,
+                    query_wire(0x4310 + u16::try_from(index).expect("small index")),
+                );
+                let attempts = timeout(TEST_TIMEOUT, received)
+                    .await
+                    .expect("retry arrives")
+                    .expect("server joined");
+                let (wire, peer) = &attempts[1];
+                server
+                    .send_to(&response_wire(wire_id(wire), 3), *peer)
+                    .expect("send reply after drop");
+                timeout(TEST_TIMEOUT, task)
+                    .await
+                    .expect("bounded")
+                    .expect("joined")
+                    .expect("retry succeeds");
+            }
+            assert!(
+                upstream.udp_pool.ewma_rtt_us() > ewma_after_fast,
+                "sustained retransmissions nudge EWMA upward"
+            );
+        });
+    }
+
+    #[test]
+    fn packet_loss_burst_recovers_with_zero_failures_and_zero_leaks() {
+        struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        block_on(async {
+            let (server, address) = bind_ipv4();
+            let server = Arc::new(server);
+            server
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .expect("set read timeout");
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _stop_guard = StopOnDrop(Arc::clone(&stop));
+            let server_task = spawn_blocking({
+                let server = Arc::clone(&server);
+                let stop = Arc::clone(&stop);
+                move || {
+                    let mut buffer = vec![0u8; LEGAL_UDP_PAYLOAD];
+                    let mut attempts_by_tag = [0usize; 256];
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        match server.recv_from(&mut buffer) {
+                            Ok((read, peer)) => {
+                                let query = &buffer[..read];
+                                let tag = query[query.len() - 3];
+                                let seen = &mut attempts_by_tag[usize::from(tag)];
+                                *seen += 1;
+                                // Deterministically drop 1 attempt for ~1/3 of
+                                // queries and 2 attempts for ~1/7 of queries.
+                                let drops_needed = if tag.is_multiple_of(7) {
+                                    2
+                                } else if tag.is_multiple_of(3) {
+                                    1
+                                } else {
+                                    0
+                                };
+                                if *seen <= drops_needed {
+                                    continue;
+                                }
+                                server
+                                    .send_to(&answer_to(query, tag), peer)
+                                    .expect("send answer");
+                            }
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) => {}
+                            Err(err) => panic!("mock server recv failed: {err}"),
+                        }
+                    }
+                }
+            });
+
+            let upstream = Arc::new(Upstream::new(udp_endpoint(address)));
+            upstream
+                .udp_pool
+                .configure_retransmit(Duration::from_millis(20), 3);
+
+            let count = 80u8;
+            let tasks: Vec<_> = (1..=count)
+                .map(|tag| spawn_exchange(&upstream, tagged_query(0x6000 + u16::from(tag), tag)))
+                .collect();
+            for (tag, task) in (1..=count).zip(tasks) {
+                let response = timeout(TEST_TIMEOUT, task)
+                    .await
+                    .expect("bounded")
+                    .expect("joined")
+                    .unwrap_or_else(|error| panic!("query {tag} failed under loss: {error}"));
+                let wire = response.wire();
+                assert_eq!(wire_id(wire), 0x6000 + u16::from(tag));
+                assert_eq!(wire[wire.len() - 1], tag);
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            server_task.await.expect("server joined");
+            assert_eq!(upstream.udp_pool.live_leases(), 0);
+        });
+    }
+
+    #[test]
+    fn cancellation_during_retransmit_wait_preserves_sent_and_diagnostics() {
+        block_on(async {
+            let (server, address) = bind_ipv4();
+            let server = Arc::new(server);
+            let upstream = single_socket_upstream(address);
+            upstream
+                .udp_pool
+                .configure_retransmit(Duration::from_millis(25), 3);
+
+            let cancellation = TransportCancellation::new();
+            let context = ExchangeContext::new(
+                Instant::now() + Duration::from_secs(30),
+                cancellation.clone(),
+            );
+            let received = receive_queries(Arc::clone(&server), 2);
+            let task = spawn_with_context(&upstream, query_wire(0x4545), context);
+            let attempts = timeout(TEST_TIMEOUT, received)
+                .await
+                .expect("initial and retry arrive")
+                .expect("server joined");
+            let stray_id = unissued_id(&[wire_id(&attempts[0].0)]);
+            server
+                .send_to(&response_wire(stray_id, 1), attempts[0].1)
+                .expect("send stray id");
+            // Give the receive task a turn to record the mismatch before cancel.
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            cancellation.cancel();
+
+            let error = timeout(TEST_TIMEOUT, task)
+                .await
+                .expect("bounded")
+                .expect("joined")
+                .err()
+                .expect("cancelled");
+            assert_eq!(
+                error.terminal_cause(),
+                Some(TerminalError::Cancelled(SideEffectState::Sent))
+            );
+            assert!(error.ignored_datagrams().response_id_mismatch());
+            assert_eq!(upstream.udp_pool.live_leases(), 0);
+        });
+    }
+
+    #[test]
+    fn deadline_bounds_retransmissions_without_overshooting() {
+        block_on(async {
+            let (server, address) = bind_ipv4();
+            let server = Arc::new(server);
+            server
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .expect("set read timeout");
+            let upstream = single_socket_upstream(address);
+            upstream
+                .udp_pool
+                .configure_retransmit(Duration::from_millis(25), 3);
+
+            let counter_task = spawn_blocking({
+                let server = Arc::clone(&server);
+                move || {
+                    let mut buffer = vec![0u8; LEGAL_UDP_PAYLOAD];
+                    let mut count = 0usize;
+                    while server.recv_from(&mut buffer).is_ok() {
+                        count += 1;
+                    }
+                    count
+                }
+            });
+
+            let started = Instant::now();
+            let task = spawn_with_context(&upstream, query_wire(0x4646), short_context(90));
+            let error = timeout(TEST_TIMEOUT, task)
+                .await
+                .expect("bounded")
+                .expect("joined")
+                .err()
+                .expect("deadline exceeded");
+            let elapsed = started.elapsed();
+            assert_eq!(
+                error,
+                UpstreamError::DeadlineExceeded(SideEffectState::Sent)
+            );
+            assert!(
+                elapsed < Duration::from_millis(300),
+                "deadline did not overshoot (elapsed {elapsed:?})"
+            );
+            let received_count = timeout(TEST_TIMEOUT, counter_task)
+                .await
+                .expect("counter bounded")
+                .expect("counter joined");
+            assert!(
+                (2..=4).contains(&received_count),
+                "expected initial + bounded retries before deadline, got {received_count}"
+            );
+            assert_eq!(upstream.udp_pool.live_leases(), 0);
         });
     }
 }
