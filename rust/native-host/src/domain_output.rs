@@ -453,7 +453,10 @@ impl DomainOutput {
             };
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let date_idx = state.today_index();
-            match state.stats.record_key(key, date_idx, self.settings.max_keys) {
+            match state
+                .stats
+                .record_key(key, date_idx, self.settings.max_keys)
+            {
                 RecordOutcome::Updated | RecordOutcome::Inserted => {
                     state.since_write += 1;
                     self.settings.max_entries > 0 && state.since_write >= self.settings.max_entries
@@ -531,9 +534,8 @@ impl DomainOutput {
     pub(crate) async fn close(&self) {
         let was = Phase::from_u8(self.phase.swap(Phase::Closed as u8, Ordering::AcqRel));
         self.cancel.cancel();
-        let mut jobs = std::mem::take(
-            &mut *self.jobs.lock().unwrap_or_else(PoisonError::into_inner),
-        );
+        let mut jobs =
+            std::mem::take(&mut *self.jobs.lock().unwrap_or_else(PoisonError::into_inner));
         while jobs.join_next().await.is_some() {}
         if was == Phase::Running && self.started.load(Ordering::Acquire) {
             let snapshot = self.snapshot();
@@ -796,7 +798,11 @@ impl DomainOutput {
                     continue;
                 }
                 total += 1;
-                rows.push((slot.count, Arc::clone(state.stats.date(slot)), key.to_owned()));
+                rows.push((
+                    slot.count,
+                    Arc::clone(state.stats.date(slot)),
+                    key.to_owned(),
+                ));
             }
         }
         let order = |a: &(u64, Arc<str>, String), b: &(u64, Arc<str>, String)| {

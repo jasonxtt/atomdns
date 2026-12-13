@@ -266,7 +266,10 @@ fn goto_replaces_root_continuation_and_jump_resumes_it() {
         &mut jump_control,
     )
     .expect("jump execution");
-    assert_eq!(&calls.lock().unwrap()[before_jump..], &["target", "after-jump"]);
+    assert_eq!(
+        &calls.lock().unwrap()[before_jump..],
+        &["target", "after-jump"]
+    );
 }
 
 #[test]
@@ -679,7 +682,10 @@ fn inline_try_normal_and_exit_continue_to_the_next_inline_item_and_outer_rule() 
         &mut normal_control,
     )
     .expect("inline normal try execution");
-    assert_eq!(&*calls.lock().unwrap(), &["exec1", "target", "exec3", "outer"]);
+    assert_eq!(
+        &*calls.lock().unwrap(),
+        &["exec1", "target", "exec3", "outer"]
+    );
 
     let exit_calls = Arc::new(Mutex::new(Vec::new()));
     let exit_program = ProgramSpec::new(

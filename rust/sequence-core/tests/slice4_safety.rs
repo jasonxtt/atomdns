@@ -779,9 +779,7 @@ fn execution_priority_is_cancelled_then_budget_then_ordinary_error_then_exit() {
     assert_eq!(&*calls.lock().unwrap(), &["error", "exit"]);
 }
 
-fn error_program(
-    calls: &Arc<Mutex<Vec<&'static str>>>,
-) -> atomdns_sequence_core::ValidatedProgram {
+fn error_program(calls: &Arc<Mutex<Vec<&'static str>>>) -> atomdns_sequence_core::ValidatedProgram {
     ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",

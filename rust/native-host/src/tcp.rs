@@ -296,7 +296,11 @@ fn compact_read_buf(buf: &mut Vec<u8>, pos: &mut usize) {
     }
 }
 
-async fn read_more(stream: &mut TcpStream, buf: &mut Vec<u8>, pos: &mut usize) -> io::Result<usize> {
+async fn read_more(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    pos: &mut usize,
+) -> io::Result<usize> {
     compact_read_buf(buf, pos);
     let mut chunk = [0_u8; 4096];
     let n = stream.read(&mut chunk).await?;
@@ -622,8 +626,7 @@ async fn process_connection(task: ConnectionTask) {
                                 break;
                             }
                         };
-                        let admission_deadline =
-                            Instant::now() + snapshot.options.request_deadline;
+                        let admission_deadline = Instant::now() + snapshot.options.request_deadline;
                         let env = RootEnv {
                             config: &snapshot.config,
                             cache: &snapshot.cache,
@@ -1141,26 +1144,22 @@ plugins:
                 .expect("write pipelined pair");
 
             // Fast reply MUST arrive immediately even while slow upstream is blocked!
-            let first_reply = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                read_frame(&mut client),
-            )
-            .await
-            .expect("fast pipelined reply must not be head-of-line blocked")
-            .expect("read fast reply")
-            .expect("fast reply body");
+            let first_reply =
+                tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
+                    .await
+                    .expect("fast pipelined reply must not be head-of-line blocked")
+                    .expect("read fast reply")
+                    .expect("fast reply body");
             assert_eq!(&first_reply[..2], &[0x70, 0x02]);
 
             // Now release the blocked upstream and receive the slow reply.
             release_tx.send(()).expect("release slow upstream");
-            let second_reply = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                read_frame(&mut client),
-            )
-            .await
-            .expect("slow pipelined reply timeout")
-            .expect("read slow reply")
-            .expect("slow reply body");
+            let second_reply =
+                tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
+                    .await
+                    .expect("slow pipelined reply timeout")
+                    .expect("read slow reply")
+                    .expect("slow reply body");
             assert_eq!(&second_reply[..2], &[0x70, 0x01]);
 
             shutdown.cancel();

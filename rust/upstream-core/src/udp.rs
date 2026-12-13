@@ -447,7 +447,7 @@ impl Pool {
             #[cfg(test)]
             opened,
             #[cfg(test)]
-            retransmit_override: _,
+                retransmit_override: _,
         } = inner;
         // Receive tasks that ended (retired and drained, owner closed, or a
         // runtime that shut down) leave the pool.
@@ -1983,10 +1983,17 @@ mod tests {
                     first_id = Some(id);
                     socket_peer = Some(peer);
                 } else {
-                    assert_eq!(socket_peer, Some(peer), "all 256 exchanges reuse one socket");
+                    assert_eq!(
+                        socket_peer,
+                        Some(peer),
+                        "all 256 exchanges reuse one socket"
+                    );
                 }
                 server
-                    .send_to(&response_wire(id, u8::try_from(index & 0xff).expect("byte")), peer)
+                    .send_to(
+                        &response_wire(id, u8::try_from(index & 0xff).expect("byte")),
+                        peer,
+                    )
                     .expect("send reply");
                 timeout(TEST_TIMEOUT, task)
                     .await

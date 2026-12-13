@@ -1571,7 +1571,13 @@ async fn run_forward_leg(
                 tracker.finish(peer, transport, UpstreamAttemptOutcome::Failed);
                 return (entry_index, peer, Err(UpstreamError::MalformedResponse));
             };
-            capture_attempt(req.trace_id, &owner.target, entry_index, req.question, Ok(&wire));
+            capture_attempt(
+                req.trace_id,
+                &owner.target,
+                entry_index,
+                req.question,
+                Ok(&wire),
+            );
             tracker.finish(peer, transport, UpstreamAttemptOutcome::Response);
             Ok((
                 ExchangeResponse::new(
@@ -1600,7 +1606,10 @@ async fn run_forward_leg(
 }
 
 impl ForwardCatalog {
-    fn slot(&self, executable: atomdns_sequence_core::ExecutableId) -> Option<&ForwardInvocationSlot> {
+    fn slot(
+        &self,
+        executable: atomdns_sequence_core::ExecutableId,
+    ) -> Option<&ForwardInvocationSlot> {
         self.slots.get(executable.index()).and_then(Option::as_ref)
     }
 
@@ -1850,10 +1859,7 @@ impl ExchangeExecutor for ForwardCatalog {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ExchangeResponse, ExchangeError>> + 'a>,
     > {
-        let Some(owner) = self
-            .slot(executable)
-            .and_then(|slot| slot.owners.first())
-        else {
+        let Some(owner) = self.slot(executable).and_then(|slot| slot.owners.first()) else {
             return Box::pin(async move { Err(ExchangeError::UnknownExecutable(executable)) });
         };
         Box::pin(async move {
@@ -1977,8 +1983,12 @@ impl ExchangeExecutor for ForwardCatalog {
                     }
                 };
 
-                let mut winner: Option<(usize, Option<std::net::SocketAddr>, ExchangeResponse, u8)> =
-                    None;
+                let mut winner: Option<(
+                    usize,
+                    Option<std::net::SocketAddr>,
+                    ExchangeResponse,
+                    u8,
+                )> = None;
                 let mut last_error = None;
                 for (entry_index, peer, res) in [first, second] {
                     match res {
@@ -2738,11 +2748,10 @@ plugins:
                 let req = query(0x5000 + i);
                 sock.send_to(&req, udp_target).await.unwrap();
                 let mut buf = [0_u8; 512];
-                let (n, _) =
-                    tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
-                        .await
-                        .expect("udp reply timeout")
-                        .expect("udp recv");
+                let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
+                    .await
+                    .expect("udp reply timeout")
+                    .expect("udp recv");
                 assert_eq!(&buf[..2], &(0x5000 + i).to_be_bytes());
                 assert!(n >= 12);
             }

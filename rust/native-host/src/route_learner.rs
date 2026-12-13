@@ -97,8 +97,7 @@ impl SharedHandle {
     }
 
     fn sync_empty_flag(&self, state: &Shared) {
-        self.has_entries
-            .store(state.total() > 0, Ordering::Release);
+        self.has_entries.store(state.total() > 0, Ordering::Release);
     }
 }
 
@@ -584,9 +583,8 @@ impl RouteLearner {
     pub(crate) async fn close(&self) {
         let was = Phase::from_u8(self.phase.swap(Phase::Closed as u8, Ordering::AcqRel));
         self.cancel.cancel();
-        let mut jobs = std::mem::take(
-            &mut *self.jobs.lock().unwrap_or_else(PoisonError::into_inner),
-        );
+        let mut jobs =
+            std::mem::take(&mut *self.jobs.lock().unwrap_or_else(PoisonError::into_inner));
         while jobs.join_next().await.is_some() {}
         if was == Phase::Running && self.started.load(Ordering::Acquire) {
             let wanted = self.shared.with(|shared| {

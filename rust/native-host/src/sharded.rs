@@ -85,10 +85,7 @@ impl<T> ShardedArc<T> {
     }
 
     pub(crate) fn replace(&self, next: Arc<T>) -> Arc<T> {
-        let _write = self
-            .write_mu
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _write = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
         let mut previous = None;
         for slot in self.slots.iter() {
             let mut guard = slot.0.write().unwrap_or_else(PoisonError::into_inner);

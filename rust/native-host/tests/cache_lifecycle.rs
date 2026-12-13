@@ -91,7 +91,8 @@ fn ecs_malformed_options_and_unsupported_versions_bypass_without_key_aliasing() 
 fn lazy_retention_is_from_storage_and_excluded_answers_do_not_replace_entries() {
     let clock = CacheTestClock::new(100);
     let cache =
-        NativeCacheAdapter::with_options_and_clock(8, 20, std::sync::Arc::new(clock.clone())).unwrap();
+        NativeCacheAdapter::with_options_and_clock(8, 20, std::sync::Arc::new(clock.clone()))
+            .unwrap();
     let q = query(&[1, b'a', 0]);
     assert!(
         cache
@@ -366,9 +367,12 @@ fn dump_roundtrip_restores_original_age_lazy_and_domain_with_all_or_nothing_vali
         let bytes = source.dump().unwrap();
         let restart = CacheTestClock::new(2);
         restart.set_wall(1040);
-        let target =
-            NativeCacheAdapter::with_options_and_clock(64, 90, std::sync::Arc::new(restart.clone()))
-                .unwrap();
+        let target = NativeCacheAdapter::with_options_and_clock(
+            64,
+            90,
+            std::sync::Arc::new(restart.clone()),
+        )
+        .unwrap();
         target.import_dump(bytes.clone()).await.unwrap();
         let hit = target.lookup_entry(&q).unwrap().unwrap();
         assert_eq!(hit.state, atomdns_cache_core::LookupState::Lazy);
@@ -403,7 +407,8 @@ fn dump_roundtrip_restores_original_age_lazy_and_domain_with_all_or_nothing_vali
         assert!(no_lazy.lookup(&q).unwrap().is_none());
         restart.set_wall(1090);
         let expired =
-            NativeCacheAdapter::with_options_and_clock(64, 90, std::sync::Arc::new(restart)).unwrap();
+            NativeCacheAdapter::with_options_and_clock(64, 90, std::sync::Arc::new(restart))
+                .unwrap();
         expired.import_dump(bytes).await.unwrap();
         assert!(expired.lookup(&q).unwrap().is_none());
     });

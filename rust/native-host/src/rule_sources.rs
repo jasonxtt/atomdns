@@ -214,7 +214,8 @@ impl Provider {
             .chain(
                 owner
                     .sources
-                    .lock().unwrap_or_else(PoisonError::into_inner)
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
                     .iter()
                     .filter(|source| {
                         owner.spec.schema == Schema::Adguard || !source.files.is_empty()
@@ -239,7 +240,8 @@ impl Provider {
     fn find(&self, key: &str) -> Option<SourceEntry> {
         self.owner()
             .sources
-            .lock().unwrap_or_else(PoisonError::into_inner)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|entry| self.key(entry) == key)
             .cloned()
@@ -248,9 +250,14 @@ impl Provider {
     fn load_plan(&self) -> Plan {
         match (&self.light, &self.manifest) {
             (Some(spec), _) => Plan::Light(spec.clone()),
-            (None, Some(owner)) => {
-                Plan::Manifest(owner.spec.clone(), owner.sources.lock().unwrap_or_else(PoisonError::into_inner).clone())
-            }
+            (None, Some(owner)) => Plan::Manifest(
+                owner.spec.clone(),
+                owner
+                    .sources
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            ),
             (None, None) => unreachable!("a provider is a list or a manifest"),
         }
     }
@@ -409,11 +416,19 @@ impl RuleSources {
     }
 
     pub(crate) fn timing(&self) -> RuleTiming {
-        self.env.lock().unwrap_or_else(PoisonError::into_inner).timing.clone()
+        self.env
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .timing
+            .clone()
     }
 
     pub(crate) fn roots(&self) -> Option<Arc<rustls::RootCertStore>> {
-        self.env.lock().unwrap_or_else(PoisonError::into_inner).roots.clone()
+        self.env
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .roots
+            .clone()
     }
 
     pub(crate) fn provider(&self, tag: &str) -> Option<Arc<Provider>> {
@@ -469,7 +484,8 @@ impl RuleSources {
             files.extend(
                 owner
                     .sources
-                    .lock().unwrap_or_else(PoisonError::into_inner)
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
                     .iter()
                     .filter(|entry| provider.kind == Kind::Adguard || !entry.files.is_empty())
                     .map(|entry| owner.spec.source_file(entry)),
@@ -486,7 +502,11 @@ impl RuleSources {
         Ctx {
             inner: Arc::clone(&self.inner),
             cancel: self.cancel.clone(),
-            env: self.env.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+            env: self
+                .env
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
         }
     }
 
@@ -512,7 +532,8 @@ impl RuleSources {
     pub(crate) async fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.cancel.cancel();
-        let mut jobs = std::mem::take(&mut *self.jobs.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut jobs =
+            std::mem::take(&mut *self.jobs.lock().unwrap_or_else(PoisonError::into_inner));
         while jobs.join_next().await.is_some() {}
     }
 
@@ -532,7 +553,13 @@ impl RuleSources {
         let ctx = self.ctx();
         self.spawn(async move {
             for provider in providers {
-                let counts = std::mem::take(&mut *provider.owner().loaded_counts.lock().unwrap_or_else(PoisonError::into_inner));
+                let counts = std::mem::take(
+                    &mut *provider
+                        .owner()
+                        .loaded_counts
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner),
+                );
                 apply_counts(&ctx, &provider, counts).await;
                 if provider.kind != Kind::Adguard {
                     continue;
@@ -540,7 +567,8 @@ impl RuleSources {
                 let owner = provider.owner();
                 let candidates: Vec<(String, PathBuf)> = owner
                     .sources
-                    .lock().unwrap_or_else(PoisonError::into_inner)
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
                     .iter()
                     .filter(|entry| entry.enabled)
                     .map(|entry| (entry.id.clone(), owner.spec.source_file(entry)))
@@ -571,7 +599,8 @@ impl RuleSources {
             let due: Vec<String> = provider
                 .owner()
                 .sources
-                .lock().unwrap_or_else(PoisonError::into_inner)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
                 .iter()
                 .filter(|entry| is_due(entry, now))
                 .map(|entry| provider.key(entry))
@@ -592,7 +621,11 @@ impl RuleSources {
     /// Arms a test-only gate that parks every rebuild on the blocking pool.
     #[doc(hidden)]
     pub fn inject_build_gate(&self, gate: PersistGate) {
-        *self.inner.build_gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(gate);
+        *self
+            .inner
+            .build_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(gate);
     }
 
     /// The number of mapper/provider builds completed so far (tests).
@@ -807,7 +840,12 @@ impl RuleSources {
     // ----- sd_set_light / si_set / adguard_rule -----------------------------
 
     fn list(&self, provider: &Provider) -> Reply {
-        let mut sources = provider.owner().sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut sources = provider
+            .owner()
+            .sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         sources.sort_by(|a, b| a.name.cmp(&b.name));
         if provider.kind == Kind::Adguard {
             let views: Vec<_> = sources.iter().map(|e| rule_view(e, false)).collect();
@@ -856,7 +894,12 @@ impl RuleSources {
             }
         }
         let guard = provider.mutate.lock().await;
-        let mut sources = provider.owner().sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut sources = provider
+            .owner()
+            .sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let (stored, status) = match sources.iter_mut().find(|e| e.name == name) {
             Some(existing) => {
                 existing.kind = request.kind;
@@ -903,7 +946,12 @@ impl RuleSources {
     async fn delete_source(&self, provider: &Arc<Provider>, key: &str) -> Reply {
         let adguard = provider.kind == Kind::Adguard;
         let guard = provider.mutate.lock().await;
-        let mut sources = provider.owner().sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut sources = provider
+            .owner()
+            .sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let Some(index) = sources.iter().position(|e| provider.key(e) == key) else {
             return if adguard {
                 Reply::json_error(404, "Rule not found")
@@ -997,7 +1045,12 @@ impl RuleSources {
         };
         rule.last_updated = None;
         let guard = provider.mutate.lock().await;
-        let mut sources = provider.owner().sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut sources = provider
+            .owner()
+            .sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         sources.push(rule.clone());
         if let Err(reply) = save_manifest(provider, sources, "Failed to save config").await {
             return reply;
@@ -1023,7 +1076,12 @@ impl RuleSources {
             Err(reply) => return reply,
         };
         let guard = provider.mutate.lock().await;
-        let mut sources = provider.owner().sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut sources = provider
+            .owner()
+            .sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let Some(rule) = sources.iter_mut().find(|e| e.id == id) else {
             return Reply::json_error(404, "Rule not found");
         };
@@ -1049,7 +1107,8 @@ impl RuleSources {
         let ids: Vec<String> = provider
             .owner()
             .sources
-            .lock().unwrap_or_else(PoisonError::into_inner)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|e| e.enabled)
             .map(|e| e.id.clone())
@@ -1228,7 +1287,12 @@ async fn apply_counts(ctx: &Ctx, provider: &Provider, counts: Counts) {
     if ctx.cancel.is_cancelled() {
         return;
     }
-    let mut sources = provider.owner().sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let mut sources = provider
+        .owner()
+        .sources
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let mut changed = false;
     for (key, count) in counts {
         if let Some(entry) = sources.iter_mut().find(|e| provider.key(e) == key)
@@ -1239,7 +1303,11 @@ async fn apply_counts(ctx: &Ctx, provider: &Provider, counts: Counts) {
         }
     }
     if changed && save_manifest(provider, sources.clone(), "").await.is_err() {
-        *provider.owner().sources.lock().unwrap_or_else(PoisonError::into_inner) = sources;
+        *provider
+            .owner()
+            .sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = sources;
     }
 }
 
@@ -1269,7 +1337,12 @@ struct Flight<'a> {
 
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
-        self.provider.owner().flights.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.key);
+        self.provider
+            .owner()
+            .flights
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
     }
 }
 
@@ -1277,7 +1350,11 @@ impl Drop for Flight<'_> {
 /// already downloading makes that download run once more and returns false.
 async fn download_source(ctx: &Ctx, provider: &Provider, key: String) -> bool {
     {
-        let mut flights = provider.owner().flights.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut flights = provider
+            .owner()
+            .flights
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(again) = flights.get_mut(&key) {
             *again = true;
             return false;
@@ -1302,7 +1379,8 @@ async fn download_source(ctx: &Ctx, provider: &Provider, key: String) -> bool {
         let again = provider
             .owner()
             .flights
-            .lock().unwrap_or_else(PoisonError::into_inner)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .get_mut(&key)
             .map(std::mem::take)
             .unwrap_or(false);
@@ -1365,7 +1443,11 @@ async fn attempt(ctx: &Ctx, provider: &Provider, key: &str) -> Result<(), String
     })
     .await
     .map_err(|error| error.to_string())??;
-    let mut sources = owner.sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let mut sources = owner
+        .sources
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     if let Some(entry) = sources.iter_mut().find(|e| provider.key(e) == key) {
         if let Some(count) = count {
             entry.rule_count = count;
@@ -1657,7 +1739,11 @@ async fn drop_off_thread<T: Send + Sync + 'static>(replaced: Arc<T>) {
 }
 
 fn gate(ctx: &Ctx) -> Option<PersistGate> {
-    ctx.inner.build_gate.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    ctx.inner
+        .build_gate
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 enum Reloaded {
@@ -1671,9 +1757,17 @@ async fn reload_provider(ctx: &Ctx, provider: &Arc<Provider>) {
         return;
     };
     let spec = owner.spec.clone();
-    let sources = owner.sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let sources = owner
+        .sources
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let kind = provider.kind;
-    let direct = provider.filtered.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+    let direct = provider
+        .filtered
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some();
     let gate = gate(ctx);
     let result = on_build_thread(move || {
         if let Some(gate) = gate {
@@ -1707,7 +1801,11 @@ async fn reload_provider(ctx: &Ctx, provider: &Arc<Provider>) {
             counts
         }
         Ok(Reloaded::Adguard(filtered, counts)) => {
-            let live = provider.filtered.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let live = provider
+                .filtered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
             if let Some(live) = live {
                 match filtered {
                     Ok(filtered) => drop_off_thread(live.replace(Arc::new(*filtered))).await,

@@ -436,9 +436,7 @@ impl RuntimeControl {
     }
 
     pub(crate) fn set_worker_count(&self, workers: usize) {
-        self.0
-            .worker_count
-            .store(workers.max(1), Ordering::Release);
+        self.0.worker_count.store(workers.max(1), Ordering::Release);
     }
 
     pub(crate) fn worker_count(&self) -> usize {
@@ -1380,8 +1378,7 @@ impl RuntimeControl {
 
     #[inline]
     fn dns_open(&self) -> bool {
-        (self.0.admitting.load(Ordering::Acquire)
-            || self.0.management_only.load(Ordering::Acquire))
+        (self.0.admitting.load(Ordering::Acquire) || self.0.management_only.load(Ordering::Acquire))
             && !self.0.closed.load(Ordering::Acquire)
             && !self.0.recovery_required.load(Ordering::Acquire)
     }
@@ -1428,9 +1425,12 @@ impl RuntimeControl {
         kind: ListenerKind,
         address: std::net::SocketAddr,
     ) -> Option<AdmittedSnapshot> {
-        self.with_admitted(tag, kind, address, |snapshot, entry_sequence, enable_audit| {
-            snapshot.admit(entry_sequence, enable_audit)
-        })
+        self.with_admitted(
+            tag,
+            kind,
+            address,
+            |snapshot, entry_sequence, enable_audit| snapshot.admit(entry_sequence, enable_audit),
+        )
     }
 
     /// Admits a query the host asks of itself: it runs the sequence `name` of
@@ -1465,7 +1465,9 @@ impl RuntimeControl {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(shutdown.clone());
         self.0.started.store(true, Ordering::Release);
-        self.0.current.with(|snap| snap.cache.start_periodic(shutdown));
+        self.0
+            .current
+            .with(|snap| snap.cache.start_periodic(shutdown));
         self.0.updates.open.store(true, Ordering::Release);
         ListenerUpdates(self.0.updates.clone())
     }

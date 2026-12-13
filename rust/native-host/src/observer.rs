@@ -2609,7 +2609,8 @@ impl QueryObserver {
             if spins < 32 {
                 std::hint::spin_loop();
             } else {
-                let limit = *deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(5));
+                let limit =
+                    *deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(5));
                 if Instant::now() >= limit {
                     return;
                 }
@@ -4030,7 +4031,11 @@ mod tests {
                 std::thread::spawn(move || {
                     for index in 0..200_u64 {
                         observer.admit_query();
-                        let rcode = if index % 50 == 0 { 23 } else { (index % 4) as u16 };
+                        let rcode = if index % 50 == 0 {
+                            23
+                        } else {
+                            (index % 4) as u16
+                        };
                         let mut event = observation(Duration::from_micros(100 + index));
                         event.response = ResponseState::Dns {
                             rcode,

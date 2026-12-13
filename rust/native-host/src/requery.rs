@@ -517,9 +517,8 @@ impl Requery {
     pub(crate) async fn close(&self) {
         self.phase.store(Phase::Closed as u8, Ordering::Release);
         self.cancel.cancel();
-        let mut jobs = std::mem::take(
-            &mut *self.jobs.lock().unwrap_or_else(PoisonError::into_inner),
-        );
+        let mut jobs =
+            std::mem::take(&mut *self.jobs.lock().unwrap_or_else(PoisonError::into_inner));
         while jobs.join_next().await.is_some() {}
     }
 

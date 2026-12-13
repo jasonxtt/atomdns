@@ -5948,7 +5948,9 @@ fn compile_response_ip(
         },
     )?;
     prefixes.rebuild();
-    lists.push(Arc::new(crate::policy::IpListHandle::new(Arc::new(prefixes))));
+    lists.push(Arc::new(crate::policy::IpListHandle::new(Arc::new(
+        prefixes,
+    ))));
     Ok(lists)
 }
 

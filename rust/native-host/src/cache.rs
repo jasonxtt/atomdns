@@ -94,7 +94,8 @@ impl CacheTestClock {
 
 impl CacheClock for CacheTestClock {
     fn wall_seconds(&self) -> Result<i64, CacheAdapterError> {
-        i64::try_from(self.wall.load(Ordering::Relaxed)).map_err(|_| CacheAdapterError::ClockOverflow)
+        i64::try_from(self.wall.load(Ordering::Relaxed))
+            .map_err(|_| CacheAdapterError::ClockOverflow)
     }
     fn now_seconds(&self) -> Result<i64, CacheAdapterError> {
         i64::try_from(self.seconds.load(Ordering::Relaxed))
@@ -985,7 +986,9 @@ struct InflightTable {
 impl InflightTable {
     fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| std::sync::Mutex::new(std::collections::HashMap::new())),
+            shards: std::array::from_fn(
+                |_| std::sync::Mutex::new(std::collections::HashMap::new()),
+            ),
             next_id: std::sync::atomic::AtomicU64::new(1),
         }
     }
@@ -1029,7 +1032,10 @@ impl InflightTable {
         let mut shard = self.shards[idx]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if shard.get(key).is_some_and(|entry| entry.flight_id == flight_id) {
+        if shard
+            .get(key)
+            .is_some_and(|entry| entry.flight_id == flight_id)
+        {
             shard.remove(key).and_then(|entry| entry.tx)
         } else {
             None
@@ -1934,8 +1940,9 @@ mod persistence_tests {
             .unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, async {
             let clock = CacheTestClock::new(1000);
-            let cache = NativeCacheAdapter::with_options_and_clock(8, 3600, Arc::new(clock.clone()))
-                .unwrap();
+            let cache =
+                NativeCacheAdapter::with_options_and_clock(8, 3600, Arc::new(clock.clone()))
+                    .unwrap();
             let (query, response) = query_response();
             let entry = atomdns_cache_core::NativeSnapshotEntry {
                 attachment: None,
@@ -1968,7 +1975,8 @@ mod persistence_tests {
                     .start_refresh(&query, move |pending, _, _| async move {
                         let _ = started.send(());
                         let _ = release_rx.await;
-                        publish_result.store(pending.publish(&fresh_response).unwrap(), Ordering::SeqCst);
+                        publish_result
+                            .store(pending.publish(&fresh_response).unwrap(), Ordering::SeqCst);
                     })
                     .unwrap()
             );
@@ -2288,18 +2296,18 @@ mod persistence_tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .spawn_local(async move {
-                let _fatal = CommitGuard {
-                    owner: owner.owner.clone(),
-                };
-                owner
-                    .persist(
-                        owner.dump_file.clone().unwrap(),
-                        crate::cache_dump::encode(&[]).unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                panic!("injected post-commit invariant failure");
-            });
+                    let _fatal = CommitGuard {
+                        owner: owner.owner.clone(),
+                    };
+                    owner
+                        .persist(
+                            owner.dump_file.clone().unwrap(),
+                            crate::cache_dump::encode(&[]).unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    panic!("injected post-commit invariant failure");
+                });
             tokio::time::timeout(std::time::Duration::from_secs(2), shutdown.cancelled())
                 .await
                 .unwrap();
@@ -2413,11 +2421,7 @@ mod persistence_tests {
                 }
             }
             assert_eq!(cache.inflight_len(), 1);
-            assert!(
-                leader
-                    .publish_with_domain(&response, "cn-direct")
-                    .unwrap()
-            );
+            assert!(leader.publish_with_domain(&response, "cn-direct").unwrap());
             assert_eq!(cache.inflight_len(), 0);
 
             for mut waiter in waiters {
