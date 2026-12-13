@@ -2,7 +2,6 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -25,7 +24,7 @@ use crate::execution::{
 use crate::observer::{
     AdmittedQueryGuard, QueryObserver, QueryTerminalOutcome, QueryTransport, TerminalObservation,
 };
-use crate::runtime_snapshot::AdmittedSnapshot;
+use crate::runtime_snapshot::{AdmittedSnapshot, RuntimeSnapshot};
 
 #[cfg(any(not(target_os = "linux"), test))]
 const MAX_UDP_PACKET: usize = 65535;
@@ -35,6 +34,11 @@ const MAX_UDP_PACKET: usize = 65535;
 /// about 17 µs, so other tasks wait at most about half a millisecond; one
 /// yield costs about a microsecond, spread over 32 datagrams.
 const INLINE_BURST: usize = 32;
+/// Bounded per-worker in-flight async UDP request limit. Prevents unbounded
+/// task queue growth (and OOM on constrained routers) when upstream links stall
+/// or saturate under open-loop floods while still allowing >100k QPS at high
+/// upstream RTT across multi-core workers.
+const MAX_INFLIGHT_TASKS_PER_WORKER: usize = 4_096;
 #[cfg(test)]
 const REFUSED: u8 = 5;
 
@@ -46,12 +50,16 @@ pub struct UdpServer {
     /// stops. A supervised listener holds none: its requests use the admitted
     /// snapshot and the supervisor closes every generation, so holding them
     /// here would keep a replaced generation alive.
-    owners: Option<(Rc<ForwardCatalog>, Rc<CacheCatalog>)>,
+    owners: Option<(Arc<ForwardCatalog>, Arc<CacheCatalog>)>,
     socket: Arc<UdpSocket>,
     observer: Arc<QueryObserver>,
     control: crate::runtime_snapshot::RuntimeControl,
     listener_tag: String,
     listener_addr: SocketAddr,
+    /// True on the primary listener (Worker 0 / standalone); sibling
+    /// `SO_REUSEPORT` workers leave the health-endpoint buffer entry owned by
+    /// Worker 0 so their drop never races with or removes it.
+    owns_buffer_stat: bool,
     #[cfg(test)]
     mode: DispatchMode,
 }
@@ -76,7 +84,9 @@ impl Drop for UdpServer {
     /// A listener that served to the end, or was staged for a configuration
     /// apply that never published it, no longer appears in the health document.
     fn drop(&mut self) {
-        self.control.forget_udp_receive_buffer(&self.binding_key());
+        if self.owns_buffer_stat {
+            self.control.forget_udp_receive_buffer(&self.binding_key());
+        }
     }
 }
 
@@ -94,10 +104,20 @@ impl UdpServer {
         listen: SocketAddr,
         supervised: bool,
     ) -> Result<Self, UdpServerError> {
+        Self::bind_listener_with_reuseport(assembly, declared, listen, supervised, false).await
+    }
+
+    pub(crate) async fn bind_listener_with_reuseport(
+        assembly: &HostAssembly,
+        declared: &crate::config::ListenerConfig,
+        listen: SocketAddr,
+        supervised: bool,
+        reuse_port: bool,
+    ) -> Result<Self, UdpServerError> {
         if declared.kind != ListenerKind::Udp {
             return Err(UdpServerError::WrongListener(declared.kind));
         }
-        let socket = crate::bind::udp(listen)
+        let socket = crate::bind::udp_with_reuseport(listen, reuse_port)
             .await
             .map_err(UdpServerError::Bind)?;
         let server = Self {
@@ -107,11 +127,35 @@ impl UdpServer {
             control: assembly.control(),
             listener_tag: declared.tag.clone(),
             listener_addr: declared.listen,
+            owns_buffer_stat: true,
             #[cfg(test)]
             mode: DispatchMode::Inline,
         };
         server.publish_receive_buffer();
         Ok(server)
+    }
+
+    /// Wraps a pre-bound `std::net::UdpSocket` inside a sibling worker's own
+    /// Tokio runtime so the socket registers on that worker's epoll reactor.
+    pub(crate) fn from_std_socket(
+        socket: std::net::UdpSocket,
+        control: crate::runtime_snapshot::RuntimeControl,
+        observer: Arc<QueryObserver>,
+        listener_tag: String,
+        listener_addr: SocketAddr,
+    ) -> Result<Self, UdpServerError> {
+        let socket = UdpSocket::from_std(socket).map_err(UdpServerError::Bind)?;
+        Ok(Self {
+            owners: None,
+            socket: Arc::new(socket),
+            observer,
+            control,
+            listener_tag,
+            listener_addr,
+            owns_buffer_stat: false,
+            #[cfg(test)]
+            mode: DispatchMode::Inline,
+        })
     }
 
     #[cfg(test)]
@@ -128,12 +172,13 @@ impl UdpServer {
         );
     }
 
-    pub(crate) async fn bind_snapshot(
+    pub(crate) async fn bind_snapshot_with_reuseport(
         control: crate::runtime_snapshot::RuntimeControl,
         observer: Arc<QueryObserver>,
         declared: &crate::config::ListenerConfig,
+        reuse_port: bool,
     ) -> Result<Self, UdpServerError> {
-        let bound = crate::bind::udp(declared.listen)
+        let bound = crate::bind::udp_with_reuseport(declared.listen, reuse_port)
             .await
             .map_err(UdpServerError::Bind)?;
         let server = Self {
@@ -143,6 +188,7 @@ impl UdpServer {
             control,
             listener_tag: declared.tag.clone(),
             listener_addr: declared.listen,
+            owns_buffer_stat: true,
             #[cfg(test)]
             mode: DispatchMode::Inline,
         };
@@ -200,70 +246,98 @@ impl UdpServer {
         let mut receive_error = None;
         let mut task_error = None;
         let mut handled_since_yield = 0_usize;
+        // Private per-worker child token so per-datagram clones never bounce
+        // the supervisor's shared `shutdown` token across cores.
+        let worker_shutdown = shutdown.child_token();
 
         loop {
             let has_tasks = !tasks.is_empty();
+            let can_accept = tasks.len() < MAX_INFLIGHT_TASKS_PER_WORKER;
             let max_count = INLINE_BURST - handled_since_yield;
             tokio::select! {
                 biased;
-                () = shutdown.cancelled() => break,
+                () = worker_shutdown.cancelled() => break,
                 joined = reap_one_task(&mut tasks, &mut task_error), if has_tasks => {
                     if joined && task_error.is_some() {
                         shutdown.cancel();
                     }
                 }
-                received = recv_batch.recv(&self.socket, max_count) => {
+                received = recv_batch.recv(&self.socket, max_count), if can_accept => {
                     match received {
                         Ok(count) => {
-                            for index in 0..count {
-                                if shutdown.is_cancelled() {
-                                    break;
-                                }
-                                let Some((raw, peer)) = recv_batch.packet(index) else {
-                                    handled_since_yield += 1;
-                                    continue;
-                                };
-                                // A panic while handling one datagram ends the
-                                // listener exactly as a panicking request task does.
-                                let handled = self.handle_caught_batched(
-                                    &mut tasks,
-                                    raw,
-                                    peer,
-                                    &shutdown,
-                                    &mut pending,
-                                );
-                                if let Err(message) = handled {
-                                    if task_error.is_none() {
-                                        task_error = Some(message);
+                            let mut panicked = None;
+                            self.control.with_admitted(
+                                &self.listener_tag,
+                                ListenerKind::Udp,
+                                self.listener_addr,
+                                |snapshot, entry_sequence, enable_audit| {
+                                    for index in 0..count {
+                                        if worker_shutdown.is_cancelled() {
+                                            break;
+                                        }
+                                        let Some((raw, peer)) = recv_batch.packet(index) else {
+                                            handled_since_yield += 1;
+                                            continue;
+                                        };
+                                        // A panic while handling one datagram ends the
+                                        // listener exactly as a panicking request task does.
+                                        let handled = self.handle_caught_batched(
+                                            &mut tasks,
+                                            snapshot,
+                                            entry_sequence,
+                                            enable_audit,
+                                            raw,
+                                            peer,
+                                            &worker_shutdown,
+                                            &mut pending,
+                                        );
+                                        if let Err(message) = handled {
+                                            panicked = Some(message);
+                                            // Flush replies already computed earlier in
+                                            // this batch before cancelling shutdown so
+                                            // their outcomes match per-datagram order.
+                                            self.flush_pending(
+                                                &mut tasks,
+                                                snapshot,
+                                                entry_sequence,
+                                                enable_audit,
+                                                &mut send_scratch,
+                                                &mut pending,
+                                                &worker_shutdown,
+                                            );
+                                            break;
+                                        }
+                                        handled_since_yield += 1;
+                                        if pending.len() >= INLINE_BURST {
+                                            self.flush_pending(
+                                                &mut tasks,
+                                                snapshot,
+                                                entry_sequence,
+                                                enable_audit,
+                                                &mut send_scratch,
+                                                &mut pending,
+                                                &worker_shutdown,
+                                            );
+                                        }
                                     }
-                                    // Flush replies already computed earlier in
-                                    // this batch before cancelling shutdown so
-                                    // their outcomes match per-datagram order.
                                     self.flush_pending(
                                         &mut tasks,
+                                        snapshot,
+                                        entry_sequence,
+                                        enable_audit,
                                         &mut send_scratch,
                                         &mut pending,
-                                        &shutdown,
+                                        &worker_shutdown,
                                     );
-                                    shutdown.cancel();
-                                    break;
-                                }
-                                handled_since_yield += 1;
-                                if pending.len() >= INLINE_BURST {
-                                    self.flush_pending(
-                                        &mut tasks,
-                                        &mut send_scratch,
-                                        &mut pending,
-                                        &shutdown,
-                                    );
-                                }
-                            }
-                            self.flush_pending(
-                                &mut tasks,
-                                &mut send_scratch,
-                                &mut pending,
-                                &shutdown,
+                                },
                             );
+                            if let Some(message) = panicked {
+                                if task_error.is_none() {
+                                    task_error = Some(message);
+                                }
+                                shutdown.cancel();
+                                break;
+                            }
                         }
                         Err(error) => {
                             receive_error = Some(error);
@@ -293,28 +367,30 @@ impl UdpServer {
         let mut receive_error = None;
         let mut task_error = None;
         let mut handled_since_yield = 0_usize;
+        let worker_shutdown = shutdown.child_token();
 
         loop {
             let has_tasks = !tasks.is_empty();
+            let can_accept = tasks.len() < MAX_INFLIGHT_TASKS_PER_WORKER;
             tokio::select! {
                 biased;
-                () = shutdown.cancelled() => break,
+                () = worker_shutdown.cancelled() => break,
                 joined = reap_one_task(&mut tasks, &mut task_error), if has_tasks => {
                     if joined && task_error.is_some() {
                         shutdown.cancel();
                     }
                 }
-                received = self.socket.recv_from(&mut packet) => {
+                received = self.socket.recv_from(&mut packet), if can_accept => {
                     match received {
                         Ok((length, peer)) => {
                             #[cfg(test)]
                             if self.mode == DispatchMode::Legacy {
-                                self.spawn_legacy(&mut tasks, &packet[..length], peer, &shutdown);
+                                self.spawn_legacy(&mut tasks, &packet[..length], peer, &worker_shutdown);
                                 continue;
                             }
                             // A panic while handling one datagram ends the
                             // listener exactly as a panicking request task does.
-                            let handled = self.handle_caught(&mut tasks, &packet[..length], peer, &shutdown);
+                            let handled = self.handle_caught(&mut tasks, &packet[..length], peer, &worker_shutdown);
                             if let Err(message) = handled {
                                 if task_error.is_none() {
                                     task_error = Some(message);
@@ -387,26 +463,32 @@ impl UdpServer {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     fn handle_caught_batched(
         &self,
         tasks: &mut JoinSet<()>,
+        snapshot: &Arc<RuntimeSnapshot>,
+        entry_sequence: atomdns_sequence_core::SequenceId,
+        enable_audit: bool,
         raw: &[u8],
         peer: SocketAddr,
         shutdown: &TransportCancellation,
         pending: &mut Vec<PendingSend>,
     ) -> Result<(), String> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.handle_inline_with(
+            self.handle_inline_in_snapshot(
                 tasks,
+                snapshot,
+                entry_sequence,
+                enable_audit,
                 raw,
                 peer,
                 shutdown,
-                |_tasks, wire, peer, admitted, admission| {
+                |_tasks, wire, peer, admitted| {
                     pending.push(PendingSend {
                         wire,
                         peer,
                         admitted,
-                        admission: Some(admission),
                     });
                 },
             );
@@ -425,34 +507,59 @@ impl UdpServer {
         peer: SocketAddr,
         shutdown: &TransportCancellation,
     ) {
-        self.handle_inline_with(
-            tasks,
-            raw,
-            peer,
-            shutdown,
-            |tasks, wire, peer, admitted, admission| {
-                self.send_single(tasks, wire, peer, admitted, Some(admission), shutdown);
+        self.control.with_admitted(
+            &self.listener_tag,
+            ListenerKind::Udp,
+            self.listener_addr,
+            |snapshot, entry_sequence, enable_audit| {
+                self.handle_inline_in_snapshot(
+                    tasks,
+                    snapshot,
+                    entry_sequence,
+                    enable_audit,
+                    raw,
+                    peer,
+                    shutdown,
+                    |tasks, wire, peer, admitted| {
+                        self.send_single(
+                            tasks,
+                            snapshot,
+                            entry_sequence,
+                            enable_audit,
+                            wire,
+                            peer,
+                            admitted,
+                            shutdown,
+                        );
+                    },
+                );
             },
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_single(
         &self,
         tasks: &mut JoinSet<()>,
+        snapshot: &Arc<RuntimeSnapshot>,
+        entry_sequence: atomdns_sequence_core::SequenceId,
+        enable_audit: bool,
         wire: Vec<u8>,
         peer: SocketAddr,
         admitted: Option<AdmittedQueryGuard>,
-        admission: Option<AdmittedSnapshot>,
         shutdown: &TransportCancellation,
     ) {
+        let send_guard = self.observer.begin_send_commit();
         match try_send(&self.socket, &wire, peer, shutdown) {
             TrySend::Done(outcome) => {
                 if let Some(admitted) = admitted {
                     admitted.finish(outcome);
                 }
-                drop(admission);
+                drop(send_guard);
             }
             TrySend::WouldBlock => {
+                drop(send_guard);
+                let admission = snapshot.admit(entry_sequence, enable_audit);
                 let socket = Arc::clone(&self.socket);
                 let shutdown = shutdown.clone();
                 tasks.spawn_local(async move {
@@ -467,9 +574,13 @@ impl UdpServer {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     fn flush_pending(
         &self,
         tasks: &mut JoinSet<()>,
+        snapshot: &Arc<RuntimeSnapshot>,
+        entry_sequence: atomdns_sequence_core::SequenceId,
+        enable_audit: bool,
         send_scratch: &mut crate::udp_batch::SendScratch,
         pending: &mut Vec<PendingSend>,
         shutdown: &TransportCancellation,
@@ -483,10 +594,12 @@ impl UdpServer {
             let mut item = pending.pop().expect("pending has one entry");
             self.send_single(
                 tasks,
+                snapshot,
+                entry_sequence,
+                enable_audit,
                 item.wire,
                 item.peer,
                 item.admitted.take(),
-                item.admission.take(),
                 shutdown,
             );
             return;
@@ -498,11 +611,11 @@ impl UdpServer {
                     if let Some(admitted) = item.admitted.take() {
                         admitted.finish(QueryTerminalOutcome::Canceled);
                     }
-                    drop(item.admission.take());
                 }
                 pending.clear();
                 return;
             }
+            let send_guard = self.observer.begin_send_commit();
             let result =
                 try_send_batch_slice(&self.socket, send_scratch, &pending[cursor..], shutdown);
             match result {
@@ -512,18 +625,19 @@ impl UdpServer {
                         if let Some(admitted) = item.admitted.take() {
                             admitted.finish(QueryTerminalOutcome::SendSucceeded);
                         }
-                        drop(item.admission.take());
                     }
+                    drop(send_guard);
                     cursor += sent;
                 }
                 Ok(_) => {
+                    drop(send_guard);
                     for mut item in pending.drain(cursor..) {
+                        let admission = snapshot.admit(entry_sequence, enable_audit);
                         let socket = Arc::clone(&self.socket);
                         let shutdown = shutdown.clone();
                         let wire = item.wire;
                         let peer = item.peer;
                         let admitted = item.admitted.take();
-                        let admission = item.admission.take();
                         tasks.spawn_local(async move {
                             let outcome =
                                 send_with_control(&shutdown, socket.send_to(&wire, peer)).await;
@@ -537,13 +651,14 @@ impl UdpServer {
                     return;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    drop(send_guard);
                     for mut item in pending.drain(cursor..) {
+                        let admission = snapshot.admit(entry_sequence, enable_audit);
                         let socket = Arc::clone(&self.socket);
                         let shutdown = shutdown.clone();
                         let wire = item.wire;
                         let peer = item.peer;
                         let admitted = item.admitted.take();
-                        let admission = item.admission.take();
                         tasks.spawn_local(async move {
                             let outcome =
                                 send_with_control(&shutdown, socket.send_to(&wire, peer)).await;
@@ -563,7 +678,7 @@ impl UdpServer {
                     if let Some(admitted) = pending[cursor].admitted.take() {
                         admitted.finish(QueryTerminalOutcome::SendFailed);
                     }
-                    drop(pending[cursor].admission.take());
+                    drop(send_guard);
                     cursor += 1;
                 }
             }
@@ -571,21 +686,20 @@ impl UdpServer {
         pending.clear();
     }
 
-    /// Runs the synchronous prefix of one datagram and hands any framed reply
-    /// (with the raw `peer`) to `on_send`, or completes/hands off in place.
-    fn handle_inline_with(
+    /// Runs the synchronous prefix of one datagram inside an already-borrowed
+    /// snapshot shard and hands any framed reply (with the raw `peer`) to
+    /// `on_send`, or completes/hands off in place.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_inline_in_snapshot(
         &self,
         tasks: &mut JoinSet<()>,
+        snapshot: &Arc<RuntimeSnapshot>,
+        entry_sequence: atomdns_sequence_core::SequenceId,
+        enable_audit: bool,
         raw: &[u8],
         peer: SocketAddr,
         shutdown: &TransportCancellation,
-        on_send: impl FnOnce(
-            &mut JoinSet<()>,
-            Vec<u8>,
-            SocketAddr,
-            Option<AdmittedQueryGuard>,
-            AdmittedSnapshot,
-        ),
+        on_send: impl FnOnce(&mut JoinSet<()>, Vec<u8>, SocketAddr, Option<AdmittedQueryGuard>),
     ) {
         #[cfg(test)]
         if PANIC_NEXT.with(|flag| flag.replace(false)) {
@@ -605,15 +719,7 @@ impl UdpServer {
         }) {
             panic!("injected request panic");
         }
-        let Some(mut admission) =
-            self.control
-                .capture(&self.listener_tag, ListenerKind::Udp, self.listener_addr)
-        else {
-            return;
-        };
-        // `capture` cloned these options for this request alone.
-        admission.options.admission_deadline =
-            Some(Instant::now() + admission.options.request_deadline);
+        let admission_deadline = Instant::now() + snapshot.options.request_deadline;
         let (header, question) = match atomdns_dns_core::parse_query(raw) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -623,7 +729,7 @@ impl UdpServer {
                 self.observer.record_malformed();
                 if let Some(reply) = atomdns_dns_core::query_error_reply(raw, error) {
                     if !shutdown.is_cancelled() {
-                        on_send(tasks, reply, peer, None, admission);
+                        on_send(tasks, reply, peer, None);
                     }
                 }
                 return;
@@ -637,7 +743,7 @@ impl UdpServer {
         // The listener's own token: this query needs a token of its own only if
         // it moves to a task, where branch tokens are derived from it.
         let mut admitted = match self.observer.try_admit_on_listener(
-            admission.enable_audit,
+            enable_audit,
             client_addr,
             QueryTransport::Udp,
             &question,
@@ -651,11 +757,10 @@ impl UdpServer {
         };
         let udp_limit = crate::udp_response::payload_limit(raw);
         let capture_audit_details = admitted.execution_checkpoint().capture_audit_details();
-        let snapshot = &admission.snapshot;
         let env = RootEnv {
             config: &snapshot.config,
             cache: &snapshot.cache,
-            options: &admission.options,
+            options: &snapshot.options,
             executor: snapshot.forwards.as_ref(),
             raw,
             request_shutdown: shutdown,
@@ -674,7 +779,13 @@ impl UdpServer {
         };
         // Runs until the query ends or has to wait; either way the borrows of
         // the admission and its checkpoint end here.
-        let inline = match RootRun::start(request, admitted.execution_checkpoint(), shutdown) {
+        let inline = match RootRun::start_with_overrides(
+            request,
+            Some(entry_sequence),
+            Some(admission_deadline),
+            admitted.execution_checkpoint(),
+            shutdown,
+        ) {
             Err(result) => Ok(result),
             Ok((mut run, step)) => match run.run_sync(&env, step) {
                 SyncStop::Done(result) => Ok(result),
@@ -684,9 +795,11 @@ impl UdpServer {
         let execution = match inline {
             Ok(result) => result,
             Err(suspended) => {
+                let admission = snapshot.admit(entry_sequence, enable_audit);
                 tasks.spawn_local(resume_request(HandedOff {
                     suspended: Some(Box::new(suspended)),
                     socket: Arc::clone(&self.socket),
+                    observer: Arc::clone(&self.observer),
                     admitted: Some(admitted),
                     admission,
                     raw: raw.to_vec(),
@@ -709,15 +822,13 @@ impl UdpServer {
         match settled {
             Settled::Terminal(outcome) => {
                 admitted.finish(outcome);
-                drop(admission);
             }
             Settled::Send(framed) => {
                 if shutdown.is_cancelled() {
                     admitted.finish(QueryTerminalOutcome::Canceled);
-                    drop(admission);
                     return;
                 }
-                on_send(tasks, framed, peer, Some(admitted), admission);
+                on_send(tasks, framed, peer, Some(admitted));
             }
         }
     }
@@ -742,7 +853,8 @@ impl UdpServer {
         let forwards = admission.snapshot.forwards.clone();
         let cache = admission.snapshot.cache.clone();
         let observer = Arc::clone(&self.observer);
-        let mut options = admission.options.clone();
+        let mut options = admission.snapshot.options.clone();
+        options.entry_sequence = Some(admission.entry_sequence);
         options.admission_deadline = Some(Instant::now() + options.request_deadline);
         let request_shutdown = shutdown.child_token();
         let enable_audit = admission.enable_audit;
@@ -769,10 +881,7 @@ impl UdpServer {
 struct PendingSend {
     wire: Vec<u8>,
     peer: SocketAddr,
-    // Declared before `admission`: the query is recorded before its admitted
-    // snapshot is released, as when a request task ends.
     admitted: Option<AdmittedQueryGuard>,
-    admission: Option<AdmittedSnapshot>,
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
@@ -871,6 +980,7 @@ struct HandedOff {
     /// otherwise carry it beside the execution it becomes.
     suspended: Option<Box<SuspendedRoot>>,
     socket: Arc<UdpSocket>,
+    observer: Arc<QueryObserver>,
     // Declared before `admission`: the query is recorded before its admitted
     // snapshot is released, as when a request task ends.
     admitted: Option<AdmittedQueryGuard>,
@@ -911,7 +1021,7 @@ async fn resume_request(mut handed: HandedOff) {
     let env = RootEnv {
         config: &snapshot.config,
         cache: &snapshot.cache,
-        options: &handed.admission.options,
+        options: &snapshot.options,
         executor: snapshot.forwards.as_ref(),
         raw: &handed.raw,
         request_shutdown: &request_shutdown,
@@ -931,20 +1041,36 @@ async fn resume_request(mut handed: HandedOff) {
         request_shutdown.is_cancelled(),
     );
     admitted.capture_execution(observation);
-    let outcome = match settled {
-        Settled::Terminal(outcome) => outcome,
-        Settled::Send(framed) => {
-            send_response(
-                Arc::clone(&handed.socket),
-                framed,
-                handed.peer,
-                request_shutdown,
-            )
-            .await
+    match settled {
+        Settled::Terminal(outcome) => {
+            if let Some(admitted) = handed.admitted.take() {
+                admitted.finish(outcome);
+            }
         }
-    };
-    if let Some(admitted) = handed.admitted.take() {
-        admitted.finish(outcome);
+        Settled::Send(framed) => {
+            let send_guard = handed.observer.begin_send_commit();
+            match try_send(&handed.socket, &framed, handed.peer, &request_shutdown) {
+                TrySend::Done(outcome) => {
+                    if let Some(admitted) = handed.admitted.take() {
+                        admitted.finish(outcome);
+                    }
+                    drop(send_guard);
+                }
+                TrySend::WouldBlock => {
+                    drop(send_guard);
+                    let outcome = send_response(
+                        Arc::clone(&handed.socket),
+                        framed,
+                        handed.peer,
+                        request_shutdown,
+                    )
+                    .await;
+                    if let Some(admitted) = handed.admitted.take() {
+                        admitted.finish(outcome);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1075,9 +1201,9 @@ fn try_send(
 #[cfg(test)]
 struct RequestTask {
     socket: Arc<UdpSocket>,
-    config: Rc<CompiledConfig>,
-    forwards: Rc<ForwardCatalog>,
-    cache: Rc<CacheCatalog>,
+    config: Arc<CompiledConfig>,
+    forwards: Arc<ForwardCatalog>,
+    cache: Arc<CacheCatalog>,
     observer: Arc<QueryObserver>,
     options: HostOptions,
     raw: Vec<u8>,
@@ -1776,7 +1902,7 @@ mod tests {
         let clock = CacheTestClock::new(1000);
         let assembly = HostAssembly::with_options(
             compile_yaml(&twin_yaml(upstream_addr, rules)).expect("twin config"),
-            HostOptions::default().with_cache_clock(Rc::new(clock.clone())),
+            HostOptions::default().with_cache_clock(Arc::new(clock.clone())),
         )
         .expect("twin host");
         let upstream = upstream.try_clone().expect("upstream clone");
@@ -2210,7 +2336,7 @@ mod tests {
             let clock = CacheTestClock::new(1000);
             let assembly = HostAssembly::with_options(
                 compile_yaml(&twin_yaml(upstream_addr, &twins.rules)).expect("twin config"),
-                HostOptions::default().with_cache_clock(Rc::new(clock)),
+                HostOptions::default().with_cache_clock(Arc::new(clock)),
             )
             .expect("twin host");
             let upstream = twins.upstream.try_clone().expect("upstream clone");

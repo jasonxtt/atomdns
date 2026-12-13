@@ -1389,6 +1389,12 @@ struct MetricShard {
     cache_misses_total: AtomicU64,
     cache_not_applicable_total: AtomicU64,
     cache_undetermined_total: AtomicU64,
+    /// Number of queries currently in the microsecond synchronous window
+    /// between starting a non-blocking socket send (`sendto`/`sendmmsg`/`try_write`)
+    /// and committing `admitted.finish(...)`. Read only on audit/metric sync so
+    /// multi-worker read-your-own-writes is strictly linearizable without any
+    /// cross-core hot-path contention.
+    sending: AtomicUsize,
     rcode_totals: [AtomicU64; RCODE_INLINE_SLOTS],
     duration_buckets: [AtomicU64; DURATION_HISTOGRAM_BUCKET_COUNT],
     duration_count: AtomicU64,
@@ -1411,6 +1417,7 @@ impl Default for MetricShard {
             cache_misses_total: AtomicU64::new(0),
             cache_not_applicable_total: AtomicU64::new(0),
             cache_undetermined_total: AtomicU64::new(0),
+            sending: AtomicUsize::new(0),
             rcode_totals: std::array::from_fn(|_| AtomicU64::new(0)),
             duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             duration_count: AtomicU64::new(0),
@@ -1418,6 +1425,22 @@ impl Default for MetricShard {
             duration_sum_micros_hi: AtomicU64::new(0),
             pending_upstreams: Mutex::new(Vec::new()),
         }
+    }
+}
+
+/// Scoped guard bracketing a non-blocking reply send and its immediate
+/// `admitted.finish(...)` commit on the calling worker's cache-line-padded shard.
+pub(crate) struct SendCommitGuard<'a> {
+    observer: &'a QueryObserver,
+    shard: usize,
+}
+
+impl Drop for SendCommitGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.observer.shards[self.shard]
+            .sending
+            .fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -1549,6 +1572,7 @@ impl PendingQname {
 }
 
 struct PendingAuditEvent {
+    order_at: Instant,
     record: AuditRecord,
     qname: PendingQname,
     response: AuditResponse,
@@ -1802,30 +1826,58 @@ impl AuditPipeline {
         }
     }
 
-    fn drain_shards_on_worker(&self, batch: &mut Vec<PendingAuditEvent>) -> bool {
-        let mut drained_any = false;
+    fn drain_shards_on_worker(
+        &self,
+        batch: &mut Vec<PendingAuditEvent>,
+        scratch: &mut Vec<PendingAuditEvent>,
+    ) -> bool {
+        let mut non_empty_shards = 0_usize;
         for shard in self.shards.iter() {
             if !shard.has_data.load(Ordering::Acquire) {
                 continue;
             }
+            let target_is_batch = batch.is_empty();
             {
                 let mut queue = shard.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                std::mem::swap(&mut *queue, batch);
+                if target_is_batch {
+                    std::mem::swap(&mut *queue, batch);
+                } else {
+                    std::mem::swap(&mut *queue, scratch);
+                }
                 shard.has_data.store(false, Ordering::Relaxed);
             }
-            if !batch.is_empty() {
-                drained_any = true;
-                self.retain_batch_on_worker(batch);
-            }
-            if batch.capacity() > MAX_RETAINED_SCRATCH_CAP {
-                *batch = Vec::new();
+            if target_is_batch {
+                if !batch.is_empty() {
+                    non_empty_shards += 1;
+                }
+            } else if !scratch.is_empty() {
+                non_empty_shards += 1;
+                batch.append(scratch);
+                if scratch.capacity() > MAX_RETAINED_SCRATCH_CAP {
+                    *scratch = Vec::new();
+                }
             }
         }
-        drained_any
+        if non_empty_shards == 0 {
+            return false;
+        }
+        if non_empty_shards >= 2 {
+            // Across multi-core SO_REUSEPORT workers, sequential requests can
+            // land on different shards within one coalescing window. Sort by
+            // monotonic admission time so the retained ring preserves real
+            // chronological order regardless of shard index.
+            batch.sort_by_key(|event| event.order_at);
+        }
+        self.retain_batch_on_worker(batch);
+        if batch.capacity() > MAX_RETAINED_SCRATCH_CAP {
+            *batch = Vec::new();
+        }
+        true
     }
 
     fn run_worker_loop(&self) {
         let mut batch = Vec::new();
+        let mut scratch = Vec::new();
         let mut saw_work = false;
         loop {
             let (shutdown, target_sync, op) = {
@@ -1852,7 +1904,7 @@ impl AuditPipeline {
                 self.caller_cv.notify_all();
                 continue;
             }
-            if self.drain_shards_on_worker(&mut batch) {
+            if self.drain_shards_on_worker(&mut batch, &mut scratch) {
                 saw_work = true;
             }
             if target_sync > 0 {
@@ -2265,6 +2317,7 @@ impl QueryObserver {
             let (mut record, response) = make_audit_record(observation);
             let qname = PendingQname::Rendered(std::mem::take(&mut record.qname));
             PendingAuditEvent {
+                order_at: Instant::now(),
                 record,
                 qname,
                 response,
@@ -2531,7 +2584,42 @@ impl QueryObserver {
         self.push_pending_upstreams(shard, &items);
     }
 
+    #[inline]
+    pub(crate) fn begin_send_commit(&self) -> SendCommitGuard<'_> {
+        let shard = current_shard_index();
+        self.shards[shard].sending.fetch_add(1, Ordering::AcqRel);
+        SendCommitGuard {
+            observer: self,
+            shard,
+        }
+    }
+
+    fn wait_send_commits(&self) {
+        let mut spins = 0_u32;
+        let mut deadline: Option<Instant> = None;
+        loop {
+            let mut active = 0_usize;
+            for shard in self.shards.iter() {
+                active += shard.sending.load(Ordering::Acquire);
+            }
+            if active == 0 {
+                return;
+            }
+            spins += 1;
+            if spins < 32 {
+                std::hint::spin_loop();
+            } else {
+                let limit = *deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(5));
+                if Instant::now() >= limit {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+
     pub(crate) fn metrics_snapshot(&self) -> MetricsSnapshot {
+        self.wait_send_commits();
         // Read completed_total (Acquire) before admitted_total (Acquire) so
         // cross-shard admission -> completion never underflows in_flight, and
         // detail counters + pending upstream batches written before Release
@@ -2633,6 +2721,7 @@ impl QueryObserver {
     }
 
     pub(crate) fn audit_snapshot(&self) -> AuditSnapshot {
+        self.wait_send_commits();
         self.audit.sync();
         let store = self.audit.lock_store();
         AuditSnapshot {
@@ -2646,6 +2735,7 @@ impl QueryObserver {
     }
 
     pub(crate) fn audit_read_snapshot(&self) -> Result<AuditReadSnapshot, ()> {
+        self.wait_send_commits();
         self.audit.sync();
         let store = self.audit.lock_store();
         let mut records = Vec::new();
@@ -2662,6 +2752,7 @@ impl QueryObserver {
     }
 
     pub(crate) fn audit_stats_snapshot(&self) -> AuditStatsSnapshot {
+        self.wait_send_commits();
         self.audit.sync();
         let store = self.audit.lock_store();
         AuditStatsSnapshot {
@@ -2671,6 +2762,7 @@ impl QueryObserver {
     }
 
     pub(crate) fn audit_timing_snapshot(&self) -> Vec<AuditTimingSnapshot> {
+        self.wait_send_commits();
         self.audit.sync();
         // One coherent ring generation. Timings are a read-side projection,
         // rather than a second permanently retained copy of every row.
@@ -2752,6 +2844,7 @@ impl AdmittedQueryGuard {
             capture_query_line(context, &observation);
         }
         let enabled = self.audit;
+        let order_at = self.admitted_at;
         self.observer
             .record_terminal_pending(observation, enabled, |observation| {
                 let context = audit_context.expect("audit context exists when capture is enabled");
@@ -2765,6 +2858,7 @@ impl AdmittedQueryGuard {
                 let final_upstream = observation.final_upstream.or(derived_final_upstream);
                 let response = observation.response_details;
                 PendingAuditEvent {
+                    order_at,
                     record: AuditRecord {
                         timestamp: context.timestamp,
                         client_addr: context.client_addr,

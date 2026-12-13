@@ -345,8 +345,8 @@ mod slice2_program_tests {
 
 #[cfg(test)]
 mod slice2_dispatch_tests {
-    use std::cell::{Cell, RefCell};
-    use std::rc::Rc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use atomdns_dns_core::{QueryHeader, QuestionInfo};
 
@@ -382,12 +382,12 @@ mod slice2_dispatch_tests {
         matched: bool,
         mutation: Option<StateMutation>,
         error: Option<MatcherError>,
-        calls: Rc<Cell<u32>>,
+        calls: Arc<AtomicU32>,
     }
 
     impl Matcher for FixedMatcher {
         fn evaluate(&self, _state: &ExecutionState) -> Result<MatchOutcome, MatcherError> {
-            self.calls.set(self.calls.get() + 1);
+            self.calls.fetch_add(1, Ordering::Relaxed);
             if let Some(error) = &self.error {
                 return Err(error.clone());
             }
@@ -397,14 +397,14 @@ mod slice2_dispatch_tests {
 
     struct RecordingExecutor {
         label: &'static str,
-        calls: Rc<RefCell<Vec<&'static str>>>,
+        calls: Arc<Mutex<Vec<&'static str>>>,
         outcome: ExecutorOutcome,
         error: Option<ExecutorError>,
     }
 
     impl Executor for RecordingExecutor {
         fn execute(&self, _state: &mut ExecutionState) -> Result<ExecutorOutcome, ExecutorError> {
-            self.calls.borrow_mut().push(self.label);
+            self.calls.lock().unwrap().push(self.label);
             if let Some(error) = &self.error {
                 return Err(error.clone());
             }
@@ -415,14 +415,14 @@ mod slice2_dispatch_tests {
     fn fixture(
         name: &str,
         label: &'static str,
-        calls: &Rc<RefCell<Vec<&'static str>>>,
+        calls: &Arc<Mutex<Vec<&'static str>>>,
         outcome: ExecutorOutcome,
     ) -> FixtureSpec {
         FixtureSpec::new(
             name,
             Box::new(RecordingExecutor {
                 label,
-                calls: Rc::clone(calls),
+                calls: Arc::clone(calls),
                 outcome,
                 error: None,
             }),
@@ -435,9 +435,9 @@ mod slice2_dispatch_tests {
 
     #[test]
     fn matcher_mutations_are_ordered_and_errors_short_circuit_execution() {
-        let first_calls = Rc::new(Cell::new(0));
-        let second_calls = Rc::new(Cell::new(0));
-        let fixture_calls = Rc::new(RefCell::new(Vec::new()));
+        let first_calls = Arc::new(AtomicU32::new(0));
+        let second_calls = Arc::new(AtomicU32::new(0));
+        let fixture_calls = Arc::new(Mutex::new(Vec::new()));
         let spec = ProgramSpec::new(
             vec![SequenceSpec::new(
                 "main",
@@ -448,7 +448,7 @@ mod slice2_dispatch_tests {
                                 matched: true,
                                 mutation: Some(StateMutation::AddMark(7)),
                                 error: None,
-                                calls: Rc::clone(&first_calls),
+                                calls: Arc::clone(&first_calls),
                             }),
                             false,
                             DispatchMetadata::None,
@@ -458,7 +458,7 @@ mod slice2_dispatch_tests {
                                 matched: true,
                                 mutation: Some(StateMutation::AddMark(49)),
                                 error: Some(MatcherError::new("second matcher failed")),
-                                calls: Rc::clone(&second_calls),
+                                calls: Arc::clone(&second_calls),
                             }),
                             false,
                             DispatchMetadata::None,
@@ -482,17 +482,17 @@ mod slice2_dispatch_tests {
         let result = execute(&program, entry(&program), &mut main_state, &mut control);
 
         assert!(matches!(result, Err(ExecutionError::Matcher(_))));
-        assert_eq!(first_calls.get(), 1);
-        assert_eq!(second_calls.get(), 1);
+        assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(second_calls.load(Ordering::Relaxed), 1);
         assert!(main_state.marks.contains(&7));
         assert!(!main_state.marks.contains(&49));
-        assert!(fixture_calls.borrow().is_empty());
+        assert!(fixture_calls.lock().unwrap().is_empty());
     }
 
     #[test]
     fn false_matcher_skips_later_matchers_and_executable() {
-        let skipped_calls = Rc::new(Cell::new(0));
-        let fixture_calls = Rc::new(RefCell::new(Vec::new()));
+        let skipped_calls = Arc::new(AtomicU32::new(0));
+        let fixture_calls = Arc::new(Mutex::new(Vec::new()));
         let spec = ProgramSpec::new(
             vec![SequenceSpec::new(
                 "main",
@@ -503,7 +503,7 @@ mod slice2_dispatch_tests {
                                 matched: false,
                                 mutation: None,
                                 error: None,
-                                calls: Rc::new(Cell::new(0)),
+                                calls: Arc::new(AtomicU32::new(0)),
                             }),
                             false,
                             DispatchMetadata::None,
@@ -513,7 +513,7 @@ mod slice2_dispatch_tests {
                                 matched: true,
                                 mutation: Some(StateMutation::AddMark(99)),
                                 error: None,
-                                calls: Rc::clone(&skipped_calls),
+                                calls: Arc::clone(&skipped_calls),
                             }),
                             false,
                             DispatchMetadata::None,
@@ -538,14 +538,14 @@ mod slice2_dispatch_tests {
             execute(&program, entry(&program), &mut state, &mut control),
             Ok(ExecutionCompletion::Completed)
         );
-        assert_eq!(skipped_calls.get(), 0);
+        assert_eq!(skipped_calls.load(Ordering::Relaxed), 0);
         assert!(!state.marks.contains(&99));
-        assert!(fixture_calls.borrow().is_empty());
+        assert!(fixture_calls.lock().unwrap().is_empty());
     }
 
     #[test]
     fn positive_metadata_is_write_once_and_reverse_never_claims_label() {
-        let fixture_calls = Rc::new(RefCell::new(Vec::new()));
+        let fixture_calls = Arc::new(Mutex::new(Vec::new()));
         let spec = ProgramSpec::new(
             vec![SequenceSpec::new(
                 "main",
@@ -556,7 +556,7 @@ mod slice2_dispatch_tests {
                                 matched: true,
                                 mutation: None,
                                 error: None,
-                                calls: Rc::new(Cell::new(0)),
+                                calls: Arc::new(AtomicU32::new(0)),
                             }),
                             false,
                             DispatchMetadata::AnonymousQname {
@@ -573,7 +573,7 @@ mod slice2_dispatch_tests {
                                 matched: true,
                                 mutation: None,
                                 error: None,
-                                calls: Rc::new(Cell::new(0)),
+                                calls: Arc::new(AtomicU32::new(0)),
                             }),
                             false,
                             DispatchMetadata::AnonymousQname {
@@ -609,7 +609,7 @@ mod slice2_dispatch_tests {
                                 value: Some("negated:qname".into()),
                             }),
                             error: None,
-                            calls: Rc::new(Cell::new(0)),
+                            calls: Arc::new(AtomicU32::new(0)),
                         }),
                         true,
                         DispatchMetadata::AnonymousQname {
@@ -662,7 +662,7 @@ mod slice2_dispatch_tests {
                                 matched: true,
                                 mutation: None,
                                 error: None,
-                                calls: Rc::new(Cell::new(0)),
+                                calls: Arc::new(AtomicU32::new(0)),
                             }),
                             false,
                             metadata,
@@ -682,7 +682,7 @@ mod slice2_dispatch_tests {
 
     #[test]
     fn jump_and_goto_use_explicit_continuations() {
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let spec = ProgramSpec::new(
             vec![
                 SequenceSpec::new(
@@ -724,7 +724,7 @@ mod slice2_dispatch_tests {
         let mut main_state = state(1);
         let mut control = ExecutionControl::with_fuel(30);
         execute(&program, entry(&program), &mut main_state, &mut control).expect("jump execution");
-        assert_eq!(&*calls.borrow(), &["sub-work", "after-jump"]);
+        assert_eq!(&*calls.lock().unwrap(), &["sub-work", "after-jump"]);
 
         let goto_spec = ProgramSpec::new(
             vec![
@@ -754,7 +754,7 @@ mod slice2_dispatch_tests {
             ],
         );
         let goto_program = goto_spec.validate().expect("valid goto program");
-        let before = calls.borrow().len();
+        let before = calls.lock().unwrap().len();
         let mut goto_state = state(1);
         let mut goto_control = ExecutionControl::with_fuel(20);
         execute(
@@ -764,12 +764,12 @@ mod slice2_dispatch_tests {
             &mut goto_control,
         )
         .expect("goto execution");
-        assert_eq!(&calls.borrow()[before..], &["sub-work"]);
+        assert_eq!(&calls.lock().unwrap()[before..], &["sub-work"]);
     }
 
     #[test]
     fn try_catches_only_exit_and_continues_the_parent() {
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let spec = ProgramSpec::new(
             vec![
                 SequenceSpec::new(
@@ -799,14 +799,13 @@ mod slice2_dispatch_tests {
             execute(&program, entry(&program), &mut state, &mut control),
             Ok(ExecutionCompletion::Completed)
         );
-        assert_eq!(&*calls.borrow(), &["after"]);
+        assert_eq!(&*calls.lock().unwrap(), &["after"]);
     }
 }
 
 #[cfg(test)]
 mod slice3_control_tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
 
     use atomdns_dns_core::{QueryHeader, QuestionInfo};
 
@@ -840,14 +839,14 @@ mod slice3_control_tests {
 
     struct RecordingExecutor {
         label: &'static str,
-        calls: Rc<RefCell<Vec<&'static str>>>,
+        calls: Arc<Mutex<Vec<&'static str>>>,
         outcome: ExecutorOutcome,
         error: Option<ExecutorError>,
     }
 
     impl Executor for RecordingExecutor {
         fn execute(&self, _state: &mut ExecutionState) -> Result<ExecutorOutcome, ExecutorError> {
-            self.calls.borrow_mut().push(self.label);
+            self.calls.lock().unwrap().push(self.label);
             if let Some(error) = &self.error {
                 return Err(error.clone());
             }
@@ -858,14 +857,14 @@ mod slice3_control_tests {
     fn fixture(
         name: &str,
         label: &'static str,
-        calls: &Rc<RefCell<Vec<&'static str>>>,
+        calls: &Arc<Mutex<Vec<&'static str>>>,
         outcome: ExecutorOutcome,
     ) -> FixtureSpec {
         FixtureSpec::new(
             name,
             Box::new(RecordingExecutor {
                 label,
-                calls: Rc::clone(calls),
+                calls: Arc::clone(calls),
                 outcome,
                 error: None,
             }),
@@ -884,7 +883,7 @@ mod slice3_control_tests {
 
     #[test]
     fn terminal_builtins_have_typed_scope_results_and_reject_state() {
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let spec = ProgramSpec::new(
             vec![SequenceSpec::new(
                 "main",
@@ -906,7 +905,7 @@ mod slice3_control_tests {
             execute(&program, entry(&program), &mut accept_state, &mut control),
             Ok(ExecutionCompletion::Completed)
         );
-        assert_eq!(&*calls.borrow(), &["before"]);
+        assert_eq!(&*calls.lock().unwrap(), &["before"]);
         assert_eq!(accept_state.response.synthesized_rcode(), None);
 
         let reject_spec = ProgramSpec::new(
@@ -959,7 +958,7 @@ mod slice3_control_tests {
 
     #[test]
     fn top_level_return_completes_and_jump_at_end_falls_back_to_parent_end() {
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let return_spec = ProgramSpec::new(
             vec![SequenceSpec::new(
                 "main",
@@ -987,7 +986,7 @@ mod slice3_control_tests {
             ),
             Ok(ExecutionCompletion::Completed)
         );
-        assert!(calls.borrow().is_empty());
+        assert!(calls.lock().unwrap().is_empty());
 
         let jump_spec = ProgramSpec::new(
             vec![
@@ -1019,12 +1018,12 @@ mod slice3_control_tests {
             &mut jump_control,
         )
         .expect("jump-at-end execution");
-        assert_eq!(&*calls.borrow(), &["target"]);
+        assert_eq!(&*calls.lock().unwrap(), &["target"]);
     }
 
     #[test]
     fn inline_scope_resumes_outer_rules_after_return_accept_or_goto() {
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let return_spec = ProgramSpec::new(
             vec![SequenceSpec::new(
                 "main",
@@ -1058,7 +1057,7 @@ mod slice3_control_tests {
             &mut return_control,
         )
         .expect("inline return execution");
-        assert_eq!(&*calls.borrow(), &["inline-a", "outer"]);
+        assert_eq!(&*calls.lock().unwrap(), &["inline-a", "outer"]);
 
         let goto_spec = ProgramSpec::new(
             vec![
@@ -1098,7 +1097,7 @@ mod slice3_control_tests {
             ],
         );
         let goto_program = goto_spec.validate().expect("valid inline goto");
-        let before = calls.borrow().len();
+        let before = calls.lock().unwrap().len();
         let mut goto_state = state();
         let mut goto_control = ExecutionControl::with_fuel(30);
         execute(
@@ -1108,12 +1107,12 @@ mod slice3_control_tests {
             &mut goto_control,
         )
         .expect("inline goto execution");
-        assert_eq!(&calls.borrow()[before..], &["target-work", "outer"]);
+        assert_eq!(&calls.lock().unwrap()[before..], &["target-work", "outer"]);
     }
 
     #[test]
     fn inline_exit_propagates_but_nested_try_catches_exit_and_continues() {
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let propagate_spec = ProgramSpec::new(
             vec![SequenceSpec::new(
                 "main",
@@ -1136,7 +1135,7 @@ mod slice3_control_tests {
             ),
             Ok(ExecutionCompletion::Exited)
         );
-        assert!(calls.borrow().is_empty());
+        assert!(calls.lock().unwrap().is_empty());
 
         let nested_spec = ProgramSpec::new(
             vec![
@@ -1175,7 +1174,7 @@ mod slice3_control_tests {
             ],
         );
         let nested_program = nested_spec.validate().expect("valid nested try");
-        let before = calls.borrow().len();
+        let before = calls.lock().unwrap().len();
         let mut nested_state = state();
         let mut nested_control = ExecutionControl::with_fuel(30);
         execute(
@@ -1186,19 +1185,19 @@ mod slice3_control_tests {
         )
         .expect("nested try execution");
         assert_eq!(
-            &calls.borrow()[before..],
+            &calls.lock().unwrap()[before..],
             &["inline-before", "inline-after", "outer"]
         );
     }
 
     #[test]
     fn try_propagates_ordinary_fixture_errors() {
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let error_fixture = FixtureSpec::new(
             "error",
             Box::new(RecordingExecutor {
                 label: "error",
-                calls: Rc::clone(&calls),
+                calls: Arc::clone(&calls),
                 outcome: ExecutorOutcome::Continue,
                 error: Some(ExecutorError::new("fixture failed")),
             }),
@@ -1225,12 +1224,12 @@ mod slice3_control_tests {
             execute(&program, entry(&program), &mut state, &mut control),
             Err(ExecutionError::Executor(_))
         ));
-        assert_eq!(&*calls.borrow(), &["error"]);
+        assert_eq!(&*calls.lock().unwrap(), &["error"]);
     }
 
     #[test]
     fn try_catches_exit_from_a_fixture_target() {
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let spec = ProgramSpec::new(
             vec![SequenceSpec::new(
                 "main",
@@ -1256,7 +1255,7 @@ mod slice3_control_tests {
         let mut control = ExecutionControl::with_fuel(20);
         execute(&program, entry(&program), &mut state, &mut control)
             .expect("fixture exit must be caught");
-        assert_eq!(&*calls.borrow(), &["exit-fixture", "after"]);
+        assert_eq!(&*calls.lock().unwrap(), &["exit-fixture", "after"]);
     }
 
     #[test]
@@ -1280,7 +1279,7 @@ mod slice3_control_tests {
                 vec!["after"],
             ),
         ] {
-            let calls = Rc::new(RefCell::new(Vec::new()));
+            let calls = Arc::new(Mutex::new(Vec::new()));
             let program = ProgramSpec::new(
                 vec![
                     SequenceSpec::new(
@@ -1305,13 +1304,13 @@ mod slice3_control_tests {
             let mut control = ExecutionControl::with_fuel(20);
             execute(&program, entry(&program), &mut state, &mut control)
                 .unwrap_or_else(|error| panic!("{name} must return to the caller: {error:?}"));
-            assert_eq!(&*calls.borrow(), &expected[..], "{name}");
+            assert_eq!(&*calls.lock().unwrap(), &expected[..], "{name}");
         }
     }
 
     #[test]
     fn a_direct_call_exit_propagates_past_the_caller_and_try_still_catches_it() {
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let spec = ProgramSpec::new(
             vec![
                 SequenceSpec::new(
@@ -1338,11 +1337,11 @@ mod slice3_control_tests {
             Ok(ExecutionCompletion::Exited)
         );
         assert!(
-            calls.borrow().is_empty(),
+            calls.lock().unwrap().is_empty(),
             "exit must skip the caller's next rule"
         );
 
-        let caught_calls = Rc::new(RefCell::new(Vec::new()));
+        let caught_calls = Arc::new(Mutex::new(Vec::new()));
         let caught = ProgramSpec::new(
             vec![
                 SequenceSpec::new(
@@ -1383,12 +1382,12 @@ mod slice3_control_tests {
             &mut caught_control,
         )
         .expect("try must still catch a nested direct-call exit");
-        assert_eq!(&*caught_calls.borrow(), &["after"]);
+        assert_eq!(&*caught_calls.lock().unwrap(), &["after"]);
     }
 
     #[test]
     fn a_watch_reports_the_real_enclosing_scope_completion_and_the_named_origin() {
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let program = ProgramSpec::new(
             vec![
                 SequenceSpec::new(
@@ -1443,14 +1442,14 @@ mod slice3_control_tests {
         };
         assert_eq!(completion.executable(), dispatch.executable());
         assert!(
-            calls.borrow().is_empty(),
+            calls.lock().unwrap().is_empty(),
             "the caller's next rule must not run before the owner resumes"
         );
         let step = machine
             .resume_scope_completion(completion.token())
             .expect("scope resume");
         assert!(matches!(step, MachineStep::Complete(_)));
-        assert_eq!(&*calls.borrow(), &["after"]);
+        assert_eq!(&*calls.lock().unwrap(), &["after"]);
         assert_eq!(
             machine
                 .last_origin()
@@ -1462,7 +1461,7 @@ mod slice3_control_tests {
 
     #[test]
     fn a_watch_never_reports_a_synthetic_inline_scope_as_an_origin() {
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let program = ProgramSpec::new(
             vec![SequenceSpec::new(
                 "main",
@@ -2028,8 +2027,7 @@ mod slice3_control_tests {
 
 #[cfg(test)]
 mod slice4_safety_tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
 
     use atomdns_dns_core::{QueryHeader, QuestionInfo};
 
@@ -2061,7 +2059,7 @@ mod slice4_safety_tests {
     }
 
     struct CountingExecutor {
-        calls: Rc<RefCell<u32>>,
+        calls: Arc<Mutex<u32>>,
     }
 
     impl Executor for CountingExecutor {
@@ -2069,16 +2067,16 @@ mod slice4_safety_tests {
             &self,
             _state: &mut ExecutionState,
         ) -> Result<ExecutorOutcome, crate::ExecutorError> {
-            *self.calls.borrow_mut() += 1;
+            *self.calls.lock().unwrap() += 1;
             Ok(ExecutorOutcome::Continue)
         }
     }
 
-    fn fixture(name: &str, calls: &Rc<RefCell<u32>>) -> FixtureSpec {
+    fn fixture(name: &str, calls: &Arc<Mutex<u32>>) -> FixtureSpec {
         FixtureSpec::new(
             name,
             Box::new(CountingExecutor {
-                calls: Rc::clone(calls),
+                calls: Arc::clone(calls),
             }),
         )
     }
@@ -2110,7 +2108,7 @@ mod slice4_safety_tests {
 
     #[test]
     fn cancellation_has_priority_at_the_next_dispatch_boundary() {
-        let calls = Rc::new(RefCell::new(0));
+        let calls = Arc::new(Mutex::new(0));
         let spec = ProgramSpec::new(
             vec![SequenceSpec::new(
                 "main",
@@ -2130,12 +2128,12 @@ mod slice4_safety_tests {
             execute(&program, entry(&program), &mut state, &mut control),
             Err(ExecutionError::Cancelled)
         );
-        assert_eq!(*calls.borrow(), 0);
+        assert_eq!(*calls.lock().unwrap(), 0);
     }
 
     #[test]
     fn budget_is_checked_before_fixture_error_or_exit() {
-        let calls = Rc::new(RefCell::new(0));
+        let calls = Arc::new(Mutex::new(0));
         let spec = ProgramSpec::new(
             vec![SequenceSpec::new(
                 "main",
@@ -2187,7 +2185,7 @@ mod slice4_safety_tests {
             Err(ExecutionError::BudgetExceeded)
         );
         assert_eq!(nested_control.remaining_fuel, 0);
-        assert_eq!(*calls.borrow(), 0);
+        assert_eq!(*calls.lock().unwrap(), 0);
     }
 
     #[test]

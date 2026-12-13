@@ -5,7 +5,8 @@
 
 use quick_cache::sync::Cache as QuickCache;
 use std::cell::Cell;
-use std::sync::{Arc, PoisonError, RwLock, Weak};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 mod wire;
 
@@ -51,19 +52,36 @@ impl std::error::Error for CacheError {}
 
 type CacheStore = QuickCache<Box<[u8]>, Arc<CacheEntry>>;
 
+const STORE_SHARDS: usize = 16;
+static NEXT_STORE_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+fn current_store_shard() -> usize {
+    thread_local! {
+        static SHARD: usize =
+            NEXT_STORE_SHARD.fetch_add(1, Ordering::Relaxed) & (STORE_SHARDS - 1);
+    }
+    SHARD.with(|&slot| slot)
+}
+
+#[repr(align(64))]
+struct PaddedStoreSlot(RwLock<Arc<CacheStore>>);
+
 struct CacheState {
     config: CacheConfig,
     capacity: usize,
+    /// Serializes `flush()` swaps so all shards always converge to the same
+    /// backing `CacheStore` generation.
+    flush_mu: Mutex<()>,
     /// A sharded CLOCK-PRO store (`quick_cache`): about 70-90 B of bookkeeping
     /// per entry, against about 250 B for the former moka store
     /// (docs/rust/validation-records/11-24-quick-cache.md). Expiry is ours:
     /// lookups drop dead entries, the store only bounds the entry count.
     ///
-    /// Wrapped in `RwLock<Arc<_>>` so `flush()` atomically swaps in a fresh
-    /// empty table and drops the old table outside the lock, actually freeing
-    /// `quick_cache`'s internal slot arrays and hash buckets back to the
-    /// allocator rather than retaining peak capacity via `.clear()`.
-    entries: RwLock<Arc<CacheStore>>,
+    /// Replicated across 16 cache-line-padded `RwLock<Arc<_>>` slots so
+    /// concurrent multi-core reads never bounce a single `RwLock` word across
+    /// cores while `flush()` still atomically swaps in a fresh empty table and
+    /// drops the old table immediately outside all locks.
+    entries: Box<[PaddedStoreSlot; STORE_SHARDS]>,
 }
 
 /// An owned, safe cache instance for Rust-native callers.
@@ -302,9 +320,8 @@ fn lookup_data(
     now_unix: i64,
 ) -> Result<Option<NativeLookup>, CacheError> {
     let entry = {
-        let guard = cache
-            .state
-            .entries
+        let guard = cache.state.entries[current_store_shard()]
+            .0
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         guard.get(key)
@@ -351,20 +368,24 @@ impl NativeCache {
             return Err(CacheError::InvalidConfig);
         }
         let capacity = usize::try_from(config.capacity).unwrap_or(usize::MAX);
+        let store = Arc::new(QuickCache::new(capacity));
+        let entries = Box::new(std::array::from_fn(|_| {
+            PaddedStoreSlot(RwLock::new(Arc::clone(&store)))
+        }));
         Ok(Self {
             state: CacheState {
                 config,
                 capacity,
-                entries: RwLock::new(Arc::new(QuickCache::new(capacity))),
+                flush_mu: Mutex::new(()),
+                entries,
             },
         })
     }
 
     fn entries_arc(&self) -> Arc<CacheStore> {
         Arc::clone(
-            &self
-                .state
-                .entries
+            &self.state.entries[current_store_shard()]
+                .0
                 .read()
                 .unwrap_or_else(PoisonError::into_inner),
         )
@@ -374,9 +395,8 @@ impl NativeCache {
     /// a fresh answer for the same key is never removed by a stale lookup.
     fn remove_entry(&self, key: &[u8], entry: &Arc<CacheEntry>) {
         let removed = {
-            let guard = self
-                .state
-                .entries
+            let guard = self.state.entries[current_store_shard()]
+                .0
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
             guard.remove_if(key, |current| Arc::ptr_eq(current, entry))
@@ -433,9 +453,8 @@ impl NativeCache {
             attachment, response, domain_set, times, wall_times,
         ));
         let key = Box::from(key);
-        let guard = self
-            .state
-            .entries
+        let guard = self.state.entries[current_store_shard()]
+            .0
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         guard.insert(key, entry);
@@ -497,9 +516,8 @@ impl NativeCache {
 
     #[must_use]
     pub fn len(&self) -> u64 {
-        let guard = self
-            .state
-            .entries
+        let guard = self.state.entries[current_store_shard()]
+            .0
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         u64::try_from(guard.len()).unwrap_or(u64::MAX)
@@ -534,15 +552,17 @@ impl NativeCache {
     /// drops the previous table outside the write lock so internal slot arrays
     /// and hash buckets are genuinely returned to the allocator.
     pub fn flush(&self) {
+        let _flush_guard = self
+            .state
+            .flush_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let replacement = Arc::new(QuickCache::new(self.state.capacity));
-        let previous = {
-            let mut guard = self
-                .state
-                .entries
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            std::mem::replace(&mut *guard, replacement)
-        };
+        let mut previous = Vec::with_capacity(STORE_SHARDS);
+        for slot in self.state.entries.iter() {
+            let mut guard = slot.0.write().unwrap_or_else(PoisonError::into_inner);
+            previous.push(std::mem::replace(&mut *guard, Arc::clone(&replacement)));
+        }
         drop(previous);
     }
 }

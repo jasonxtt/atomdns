@@ -11,7 +11,6 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -259,7 +258,7 @@ pub struct ApiServer {
     /// (tests and embedders). With a control every request uses the committed
     /// view instead, and this is dropped: keeping the startup generation here
     /// would hold it alive after every later hot apply.
-    fixed: Option<(Rc<CompiledConfig>, Rc<CacheCatalog>)>,
+    fixed: Option<(Arc<CompiledConfig>, Arc<CacheCatalog>)>,
     observer: Arc<QueryObserver>,
     state_root: Option<PathBuf>,
     audit_persist_lock: Arc<AsyncMutex<()>>,
@@ -276,8 +275,8 @@ impl ApiServer {
     /// serving so the supervisor can bind every listener before any of them
     /// starts accepting.
     pub(crate) async fn bind(
-        config: Rc<CompiledConfig>,
-        cache: Rc<CacheCatalog>,
+        config: Arc<CompiledConfig>,
+        cache: Arc<CacheCatalog>,
         observer: Arc<QueryObserver>,
         state_root: Option<PathBuf>,
         audit_persistence_faults: AuditPersistenceFaults,
@@ -557,7 +556,7 @@ impl Response {
 async fn process_connection(
     mut stream: TcpStream,
     control: Option<crate::runtime_snapshot::RuntimeControl>,
-    fixed: Option<(Rc<CompiledConfig>, Rc<CacheCatalog>)>,
+    fixed: Option<(Arc<CompiledConfig>, Arc<CacheCatalog>)>,
     observer: Arc<QueryObserver>,
     state_root: Option<PathBuf>,
     audit_persist_lock: Arc<AsyncMutex<()>>,

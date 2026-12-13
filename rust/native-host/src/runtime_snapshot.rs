@@ -3,46 +3,52 @@ use crate::assembly::{AssemblyError, ForwardCatalog, HostOptions, build_cache_ca
 use crate::cache::CacheCatalog;
 use crate::config::{CompiledConfig, ListenerKind};
 use crate::observer::QueryObserver;
-use std::cell::{Cell, RefCell};
+use crate::sharded::{ShardedActive, ShardedArc};
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::Notify;
 
 pub(crate) struct RuntimeSnapshot {
-    pub config: Rc<CompiledConfig>,
-    pub forwards: Rc<ForwardCatalog>,
-    pub cache: Rc<CacheCatalog>,
+    pub config: Arc<CompiledConfig>,
+    pub forwards: Arc<ForwardCatalog>,
+    pub cache: Arc<CacheCatalog>,
     pub options: HostOptions,
-    active: Cell<usize>,
-    drained: Notify,
+    active: ShardedActive,
 }
 
 /// Stable host control handle; query graphs are captured at packet/frame admission.
 #[derive(Clone)]
-pub struct RuntimeControl(Rc<Control>);
+pub struct RuntimeControl(Arc<Control>);
 pub(crate) type BindingKey = (String, ListenerKind, std::net::SocketAddr);
 pub(crate) struct ListenerUpdate {
     pub add: Vec<(BindingKey, crate::assembly::DnsServer)>,
+    pub worker_adds: Vec<Vec<(BindingKey, crate::assembly::BoundDnsSocket)>>,
     pub remove: Vec<BindingKey>,
 }
 // One bounded update slot: a second preparation is fenced until retirement.
 // Publication moves a prebuilt value into this slot without queue allocation.
 struct ListenerMailbox {
-    open: Cell<bool>,
-    pending: RefCell<Option<ListenerUpdate>>,
+    open: AtomicBool,
+    pending: Mutex<Option<ListenerUpdate>>,
     ready: Notify,
 }
-pub(crate) struct ListenerUpdates(Rc<ListenerMailbox>);
+pub(crate) struct ListenerUpdates(Arc<ListenerMailbox>);
 impl ListenerUpdates {
     pub(crate) async fn recv(&mut self) -> Option<ListenerUpdate> {
         loop {
             let ready = self.0.ready.notified();
-            if let Some(update) = self.0.pending.borrow_mut().take() {
+            if let Some(update) = self
+                .0
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
                 return Some(update);
             }
-            if !self.0.open.get() {
+            if !self.0.open.load(Ordering::Acquire) {
                 return None;
             }
             ready.await;
@@ -51,8 +57,12 @@ impl ListenerUpdates {
 }
 impl Drop for ListenerUpdates {
     fn drop(&mut self) {
-        self.0.open.set(false);
-        self.0.pending.borrow_mut().take();
+        self.0.open.store(false, Ordering::Release);
+        self.0
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         self.0.ready.notify_waiters();
     }
 }
@@ -65,40 +75,41 @@ fn bindings(config: &CompiledConfig) -> BTreeSet<BindingKey> {
         .collect()
 }
 struct Control {
-    updates: Rc<ListenerMailbox>,
-    retiring_bindings: RefCell<BTreeSet<BindingKey>>,
+    updates: Arc<ListenerMailbox>,
+    retiring_bindings: Mutex<BTreeMap<BindingKey, usize>>,
     listeners_drained: Notify,
-    current: RefCell<Rc<RuntimeSnapshot>>,
-    retired: RefCell<Option<Rc<RuntimeSnapshot>>>,
-    preparing: Cell<bool>,
+    worker_count: AtomicUsize,
+    current: ShardedArc<RuntimeSnapshot>,
+    retired: Mutex<Option<Arc<RuntimeSnapshot>>>,
+    preparing: AtomicBool,
     retirement_gate: tokio::sync::Mutex<()>,
     /// Serializes hot-apply compiles (see `compile_candidate`).
     compile_gate: tokio::sync::Mutex<()>,
-    admitting: Cell<bool>,
+    admitting: AtomicBool,
     /// Set while only management is paused (a settings apply): DNS keeps
     /// being admitted, because the apply changes nothing a query could
     /// observe half way (each query keeps the generation it was admitted to).
-    management_only: Cell<bool>,
-    started: Cell<bool>,
-    active_management: Cell<usize>,
+    management_only: AtomicBool,
+    started: AtomicBool,
+    active_management: AtomicUsize,
     management_drained: Notify,
-    recovery_required: Cell<bool>,
-    closed: Cell<bool>,
+    recovery_required: AtomicBool,
+    closed: AtomicBool,
     /// Deleted special-group artifacts that could not be removed yet, relative
     /// to the configuration root. Non-fatal; the next sweep retries them.
-    pending_cleanup: RefCell<Vec<String>>,
+    pending_cleanup: Mutex<Vec<String>>,
     /// The receive buffer the kernel granted each live UDP listener (`None`
     /// when it could not be read); shown by the health endpoint.
-    udp_receive_buffers: RefCell<BTreeMap<BindingKey, Option<usize>>>,
+    udp_receive_buffers: Mutex<BTreeMap<BindingKey, Option<usize>>>,
     /// The management listener's actual address (set when it is bound).
-    api_listen: Cell<Option<std::net::SocketAddr>>,
+    api_listen: Mutex<Option<std::net::SocketAddr>>,
     /// An in-place restart was scheduled / has been requested of the supervisor.
-    restart_scheduled: Cell<bool>,
-    restart_requested: Cell<bool>,
+    restart_scheduled: AtomicBool,
+    restart_requested: AtomicBool,
     /// The stop came from a termination signal, which overrides a pending restart.
-    signal_stop: Cell<bool>,
+    signal_stop: AtomicBool,
     observer: Arc<QueryObserver>,
-    shutdown: RefCell<Option<atomdns_upstream_core::TransportCancellation>>,
+    shutdown: Mutex<Option<atomdns_upstream_core::TransportCancellation>>,
 }
 
 pub(crate) struct ManagementLease(RuntimeControl);
@@ -106,11 +117,11 @@ pub(crate) struct ManagementLease(RuntimeControl);
 /// A weak control handle for host-owned plugin work. It must never keep the
 /// committed view alive: a strong cycle would leak the managed-state writer.
 #[derive(Clone)]
-pub(crate) struct RuntimeControlWeak(std::rc::Weak<Control>);
+pub(crate) struct RuntimeControlWeak(std::sync::Weak<Control>);
 
 impl RuntimeControlWeak {
     pub(crate) fn from_control(control: &RuntimeControl) -> Self {
-        Self(Rc::downgrade(&control.0))
+        Self(Arc::downgrade(&control.0))
     }
 
     /// The control, unless the host has been dropped.
@@ -121,9 +132,8 @@ impl RuntimeControlWeak {
 
 impl Drop for ManagementLease {
     fn drop(&mut self) {
-        let active = self.0.0.active_management.get();
+        let active = self.0.0.active_management.fetch_sub(1, Ordering::AcqRel);
         assert!(active > 0, "management lease count underflow");
-        self.0.0.active_management.set(active - 1);
         if active == 1 {
             self.0.0.management_drained.notify_waiters();
         }
@@ -140,7 +150,7 @@ async fn wait_for_shutdown(token: Option<atomdns_upstream_core::TransportCancell
 }
 
 pub struct PreparedSnapshot {
-    snapshot: Option<Rc<RuntimeSnapshot>>,
+    snapshot: Option<Arc<RuntimeSnapshot>>,
     owner: RuntimeControl,
     base_generation: u64,
     listener_update: Option<ListenerUpdate>,
@@ -334,84 +344,118 @@ impl Drop for PreparedSnapshot {
                 .0
                 .observer
                 .discard_generation(snapshot.config.generation, &self.added_metric_labels);
-            self.owner.0.preparing.set(false);
+            self.owner.0.preparing.store(false, Ordering::Release);
         }
     }
 }
 
 pub(crate) struct AdmittedSnapshot {
-    pub snapshot: Rc<RuntimeSnapshot>,
-    pub options: HostOptions,
+    pub snapshot: Arc<RuntimeSnapshot>,
+    active_shard: usize,
+    #[cfg(test)]
+    pub entry_sequence: atomdns_sequence_core::SequenceId,
+    #[cfg(test)]
     pub enable_audit: bool,
 }
 impl Drop for AdmittedSnapshot {
     fn drop(&mut self) {
-        self.snapshot.active.set(self.snapshot.active.get() - 1);
-        if self.snapshot.active.get() == 0 {
-            self.snapshot.drained.notify_waiters();
+        self.snapshot.active.release(self.active_shard);
+    }
+}
+
+impl RuntimeSnapshot {
+    /// Promotes a borrowed snapshot into an owned in-flight lease tracked by
+    /// `ShardedActive` (called only when a request suspends onto an async task
+    /// or uses `capture()` directly).
+    pub(crate) fn admit(
+        self: &Arc<Self>,
+        #[allow(unused_variables)] entry_sequence: atomdns_sequence_core::SequenceId,
+        #[allow(unused_variables)] enable_audit: bool,
+    ) -> AdmittedSnapshot {
+        let active_shard = self.active.acquire();
+        AdmittedSnapshot {
+            snapshot: Arc::clone(self),
+            active_shard,
+            #[cfg(test)]
+            entry_sequence,
+            #[cfg(test)]
+            enable_audit,
         }
     }
 }
 
 impl RuntimeControl {
     pub(crate) fn new(
-        config: Rc<CompiledConfig>,
-        forwards: Rc<ForwardCatalog>,
-        cache: Rc<CacheCatalog>,
+        config: Arc<CompiledConfig>,
+        forwards: Arc<ForwardCatalog>,
+        cache: Arc<CacheCatalog>,
         options: HostOptions,
         observer: Arc<QueryObserver>,
     ) -> Result<Self, AssemblyError> {
-        let control = Self(Rc::new(Control {
-            updates: Rc::new(ListenerMailbox {
-                open: Cell::new(false),
-                pending: RefCell::new(None),
+        let control = Self(Arc::new(Control {
+            updates: Arc::new(ListenerMailbox {
+                open: AtomicBool::new(false),
+                pending: Mutex::new(None),
                 ready: Notify::new(),
             }),
-            retiring_bindings: RefCell::new(BTreeSet::new()),
+            retiring_bindings: Mutex::new(BTreeMap::new()),
             listeners_drained: Notify::new(),
-            current: RefCell::new(Rc::new(RuntimeSnapshot {
+            worker_count: AtomicUsize::new(1),
+            current: ShardedArc::new(RuntimeSnapshot {
                 config,
                 forwards,
                 cache,
                 options,
-                active: Cell::new(0),
-                drained: Notify::new(),
-            })),
-            retired: RefCell::new(None),
-            preparing: Cell::new(false),
+                active: ShardedActive::new(),
+            }),
+            retired: Mutex::new(None),
+            preparing: AtomicBool::new(false),
             retirement_gate: tokio::sync::Mutex::new(()),
             compile_gate: tokio::sync::Mutex::new(()),
-            admitting: Cell::new(true),
-            management_only: Cell::new(false),
-            started: Cell::new(false),
-            active_management: Cell::new(0),
+            admitting: AtomicBool::new(true),
+            management_only: AtomicBool::new(false),
+            started: AtomicBool::new(false),
+            active_management: AtomicUsize::new(0),
             management_drained: Notify::new(),
-            recovery_required: Cell::new(false),
-            closed: Cell::new(false),
-            pending_cleanup: RefCell::new(Vec::new()),
-            udp_receive_buffers: RefCell::new(BTreeMap::new()),
-            api_listen: Cell::new(None),
-            restart_scheduled: Cell::new(false),
-            restart_requested: Cell::new(false),
-            signal_stop: Cell::new(false),
+            recovery_required: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            pending_cleanup: Mutex::new(Vec::new()),
+            udp_receive_buffers: Mutex::new(BTreeMap::new()),
+            api_listen: Mutex::new(None),
+            restart_scheduled: AtomicBool::new(false),
+            restart_requested: AtomicBool::new(false),
+            signal_stop: AtomicBool::new(false),
             observer,
-            shutdown: RefCell::new(None),
+            shutdown: Mutex::new(None),
         }));
         Ok(control)
     }
 
     pub fn generation(&self) -> u64 {
-        self.0.current.borrow().config.generation
+        self.0.current.with(|snap| snap.config.generation)
+    }
+
+    pub(crate) fn set_worker_count(&self, workers: usize) {
+        self.0
+            .worker_count
+            .store(workers.max(1), Ordering::Release);
+    }
+
+    pub(crate) fn worker_count(&self) -> usize {
+        self.0.worker_count.load(Ordering::Acquire).max(1)
     }
 
     /// Closes DNS and management admission before a durable transaction.
     pub(crate) fn pause_admission(&self) -> Result<(), AssemblyError> {
-        if !self.0.admitting.get() || self.0.closed.get() || self.0.recovery_required.get() {
+        if !self.0.admitting.load(Ordering::Acquire)
+            || self.0.closed.load(Ordering::Acquire)
+            || self.0.recovery_required.load(Ordering::Acquire)
+        {
             return Err(AssemblyError::Runtime(
                 "host admission is already paused".into(),
             ));
         }
-        self.0.admitting.set(false);
+        self.0.admitting.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -419,41 +463,43 @@ impl RuntimeControl {
     /// the apply of a settings change (no durable transaction around queries).
     pub(crate) fn pause_management(&self) -> Result<(), AssemblyError> {
         self.pause_admission()?;
-        self.0.management_only.set(true);
+        self.0.management_only.store(true, Ordering::Release);
         Ok(())
     }
 
     /// Reopens admission after an ordinary rollback.
     pub(crate) fn resume_admission(&self) {
-        self.0.management_only.set(false);
-        if !self.0.closed.get()
-            && !self.0.recovery_required.get()
+        self.0.management_only.store(false, Ordering::Release);
+        if !self.0.closed.load(Ordering::Acquire)
+            && !self.0.recovery_required.load(Ordering::Acquire)
             && !self
                 .0
                 .shutdown
-                .borrow()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
                 .as_ref()
                 .is_some_and(atomdns_upstream_core::TransportCancellation::is_cancelled)
         {
-            self.0.admitting.set(true);
+            self.0.admitting.store(true, Ordering::Release);
         }
     }
 
     /// One coherent lifecycle observation from the supervisor and its admission owner.
     pub(crate) fn lifecycle_state(&self) -> &'static str {
-        if self.0.closed.get() {
+        if self.0.closed.load(Ordering::Acquire) {
             "closed"
-        } else if self.0.recovery_required.get() {
+        } else if self.0.recovery_required.load(Ordering::Acquire) {
             "recovery_required"
         } else if self
             .0
             .shutdown
-            .borrow()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .is_some_and(atomdns_upstream_core::TransportCancellation::is_cancelled)
         {
             "stopping"
-        } else if !self.0.started.get() {
+        } else if !self.0.started.load(Ordering::Acquire) {
             "starting"
         } else if !self.admission_open() {
             "applying"
@@ -463,7 +509,9 @@ impl RuntimeControl {
     }
 
     pub(crate) fn admission_open(&self) -> bool {
-        self.0.admitting.get() && !self.0.closed.get() && !self.0.recovery_required.get()
+        self.0.admitting.load(Ordering::Acquire)
+            && !self.0.closed.load(Ordering::Acquire)
+            && !self.0.recovery_required.load(Ordering::Acquire)
     }
 
     pub(crate) fn begin_management_mutation(&self) -> Result<ManagementLease, AssemblyError> {
@@ -472,21 +520,28 @@ impl RuntimeControl {
                 "management admission is paused".into(),
             ));
         }
-        let active = self
-            .0
-            .active_management
-            .get()
-            .checked_add(1)
-            .ok_or_else(|| AssemblyError::Runtime("management lease count exhausted".into()))?;
-        self.0.active_management.set(active);
-        Ok(ManagementLease(self.clone()))
+        let mut current = self.0.active_management.load(Ordering::Acquire);
+        loop {
+            let next = current
+                .checked_add(1)
+                .ok_or_else(|| AssemblyError::Runtime("management lease count exhausted".into()))?;
+            match self.0.active_management.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(ManagementLease(self.clone())),
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     /// Waits for previously admitted cache-management requests to finish.
     async fn wait_management_drain(&self) {
         loop {
             let notified = self.0.management_drained.notified();
-            if self.0.active_management.get() == 0 {
+            if self.0.active_management.load(Ordering::Acquire) == 0 {
                 return;
             }
             notified.await;
@@ -494,49 +549,69 @@ impl RuntimeControl {
     }
 
     pub(crate) fn enter_recovery_required(&self) {
-        self.0.recovery_required.set(true);
-        self.0.admitting.set(false);
+        self.0.recovery_required.store(true, Ordering::Release);
+        self.0.admitting.store(false, Ordering::Release);
     }
 
     pub(crate) fn recovery_required(&self) -> bool {
-        self.0.recovery_required.get()
+        self.0.recovery_required.load(Ordering::Acquire)
     }
 
     /// Replaces the list of deleted-group artifacts still waiting to be removed
     /// (relative to the configuration root; empty when nothing is pending).
     pub(crate) fn set_pending_cleanup(&self, pending: Vec<String>) {
-        *self.0.pending_cleanup.borrow_mut() = pending;
+        *self
+            .0
+            .pending_cleanup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = pending;
     }
 
     pub(crate) fn pending_cleanup(&self) -> Vec<String> {
-        self.0.pending_cleanup.borrow().clone()
+        self.0
+            .pending_cleanup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Records the receive buffer a freshly bound UDP listener was granted.
     pub(crate) fn set_udp_receive_buffer(&self, key: BindingKey, bytes: Option<usize>) {
-        self.0.udp_receive_buffers.borrow_mut().insert(key, bytes);
+        self.0
+            .udp_receive_buffers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, bytes);
     }
 
     pub(crate) fn set_api_listen(&self, address: std::net::SocketAddr) {
-        self.0.api_listen.set(Some(address));
+        *self
+            .0
+            .api_listen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(address);
     }
 
     /// The management listener's actual address, once bound.
     pub(crate) fn api_listen(&self) -> Option<std::net::SocketAddr> {
-        self.0.api_listen.get()
+        *self
+            .0
+            .api_listen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Schedules one in-place restart after `delay`; false when one is already scheduled.
     /// The restart itself is the supervisor's ordinary graceful stop, after which `main`
     /// replaces the process image (see `restart.rs`).
     pub(crate) fn schedule_restart(&self, delay: std::time::Duration) -> bool {
-        if self.0.restart_scheduled.replace(true) {
+        if self.0.restart_scheduled.swap(true, Ordering::AcqRel) {
             return false;
         }
         let control = self.clone();
         tokio::task::spawn_local(async move {
             tokio::time::sleep(delay).await;
-            control.0.restart_requested.set(true);
+            control.0.restart_requested.store(true, Ordering::Release);
             control.stop_host();
         });
         true
@@ -544,18 +619,23 @@ impl RuntimeControl {
 
     /// Records that a termination signal started the shutdown.
     pub(crate) fn note_signal_stop(&self) {
-        self.0.signal_stop.set(true);
+        self.0.signal_stop.store(true, Ordering::Release);
     }
 
     /// Whether the host stopped to be restarted in place (a signal always wins).
     #[must_use]
     pub fn restart_requested(&self) -> bool {
-        self.0.restart_requested.get() && !self.0.signal_stop.get()
+        self.0.restart_requested.load(Ordering::Acquire)
+            && !self.0.signal_stop.load(Ordering::Acquire)
     }
 
     /// Forgets a UDP listener that is gone (served to the end, or staged and dropped unused).
     pub(crate) fn forget_udp_receive_buffer(&self, key: &BindingKey) {
-        self.0.udp_receive_buffers.borrow_mut().remove(key);
+        self.0
+            .udp_receive_buffers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
     }
 
     /// `(listen address, granted bytes)` of every live UDP listener, in address order.
@@ -563,7 +643,8 @@ impl RuntimeControl {
         let mut buffers: Vec<_> = self
             .0
             .udp_receive_buffers
-            .borrow()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .map(|((_, _, address), bytes)| (*address, *bytes))
             .collect();
@@ -572,7 +653,13 @@ impl RuntimeControl {
     }
 
     pub(crate) fn stop_host(&self) {
-        if let Some(shutdown) = self.0.shutdown.borrow().as_ref() {
+        if let Some(shutdown) = self
+            .0
+            .shutdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
             shutdown.cancel();
         }
     }
@@ -580,12 +667,20 @@ impl RuntimeControl {
     /// Pre-I/O graph preparation. Changed bindings additionally require
     /// `prepare_host` to stage sockets before publication.
     pub fn prepare(&self, mut config: CompiledConfig) -> Result<PreparedSnapshot, AssemblyError> {
-        if self.0.closed.get() || self.0.preparing.get() || self.0.retired.borrow().is_some() {
+        if self.0.closed.load(Ordering::Acquire)
+            || self.0.preparing.load(Ordering::Acquire)
+            || self
+                .0
+                .retired
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        {
             return Err(AssemblyError::Runtime(
                 "snapshot preparation is closed or busy".into(),
             ));
         }
-        let current = self.0.current.borrow().clone();
+        let current = self.0.current.get();
         match (&current.config.standard_groups, &config.standard_groups) {
             (Some(old), Some(next)) if old.base == next.base => {}
             (None, None) => {}
@@ -608,8 +703,8 @@ impl RuntimeControl {
             current.options.tls_roots.clone(),
             current.options.rule_timing.clone(),
         );
-        let config = Rc::new(config);
-        let forwards = Rc::new(
+        let config = Arc::new(config);
+        let forwards = Arc::new(
             ForwardCatalog::from_compiled_reusing(
                 &config,
                 current.options.tls_roots.clone(),
@@ -618,32 +713,32 @@ impl RuntimeControl {
             .map_err(AssemblyError::Catalog)?,
         );
         let fresh_cache = build_cache_catalog(&config, &current.options)?;
-        let cache = Rc::new(fresh_cache.reuse_matching(&current.cache, &current.config, &config));
+        let cache = Arc::new(fresh_cache.reuse_matching(&current.cache, &current.config, &config));
         let mut options = current.options.clone();
         options.entry_sequence = None;
-        options.refresh_environment = Some(Rc::new(crate::execution::RefreshEnvironment {
+        options.refresh_environment = Some(Arc::new(crate::execution::RefreshEnvironment {
             config: config.clone(),
             forwards: forwards.clone(),
-            cache: Rc::downgrade(&cache),
+            cache: Arc::downgrade(&cache),
             observer: self.0.observer.clone(),
         }));
         // Allocate the generation-qualified registry before publication.
         let added_metric_labels = self.0.observer.register_generation(&config);
-        let snapshot = Rc::new(RuntimeSnapshot {
+        let snapshot = Arc::new(RuntimeSnapshot {
             config,
             forwards,
             cache,
             options,
-            active: Cell::new(0),
-            drained: Notify::new(),
+            active: ShardedActive::new(),
         });
         let periodic = self
             .0
             .shutdown
-            .borrow()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|shutdown| snapshot.cache.prepare_periodic(shutdown));
-        self.0.preparing.set(true);
+        self.0.preparing.store(true, Ordering::Release);
         Ok(PreparedSnapshot {
             snapshot: Some(snapshot),
             owner: self.clone(),
@@ -666,15 +761,19 @@ impl RuntimeControl {
         if prepared.listeners_ready {
             return Ok(prepared);
         }
-        if !self.0.updates.open.get() {
+        if !self.0.updates.open.load(Ordering::Acquire) {
             return Err(AssemblyError::Runtime(
                 "listener supervisor is not running".into(),
             ));
         }
-        let previous = bindings(&self.0.current.borrow().config);
+        let previous = self.0.current.with(|snap| bindings(&snap.config));
         let next = prepared.snapshot.as_ref().expect("prepared graph");
         let next_bindings = bindings(&next.config);
+        let worker_count = self.worker_count();
+        let reuse_port = worker_count > 1;
         let mut add = Vec::new();
+        let mut worker_adds: Vec<Vec<(BindingKey, crate::assembly::BoundDnsSocket)>> =
+            (1..worker_count).map(|_| Vec::new()).collect();
         for listener in &next.config.listeners {
             let key = (listener.tag.clone(), listener.kind, listener.listen);
             if previous.contains(&key) {
@@ -682,10 +781,11 @@ impl RuntimeControl {
             }
             let server = match listener.kind {
                 ListenerKind::Udp => crate::assembly::DnsServer::Udp(
-                    crate::udp::UdpServer::bind_snapshot(
+                    crate::udp::UdpServer::bind_snapshot_with_reuseport(
                         self.clone(),
                         self.0.observer.clone(),
                         listener,
+                        reuse_port,
                     )
                     .await
                     .map_err(|error| match error {
@@ -701,10 +801,11 @@ impl RuntimeControl {
                     })?,
                 ),
                 ListenerKind::Tcp => crate::assembly::DnsServer::Tcp(
-                    crate::tcp::TcpServer::bind_snapshot(
+                    crate::tcp::TcpServer::bind_snapshot_with_reuseport(
                         self.clone(),
                         self.0.observer.clone(),
                         listener,
+                        reuse_port,
                     )
                     .await
                     .map_err(|error| match error {
@@ -720,11 +821,45 @@ impl RuntimeControl {
                     })?,
                 ),
             };
+            if worker_count > 1 {
+                let actual_addr = server
+                    .local_addr()
+                    .map_err(|error| AssemblyError::Runtime(error.to_string()))?;
+                for slot in &mut worker_adds {
+                    let bound = crate::assembly::BoundDnsSocket::bind_sibling(
+                        listener,
+                        actual_addr,
+                        self.clone(),
+                        self.0.observer.clone(),
+                    )
+                    .map_err(|error| match error {
+                        crate::assembly::HostRunError::Udp(crate::udp::UdpServerError::Bind(
+                            source,
+                        )) if source.kind() == std::io::ErrorKind::AddrInUse => {
+                            AssemblyError::ListenerConflict(format!(
+                                "UDP listener {} is already in use: {source}",
+                                listener.listen
+                            ))
+                        }
+                        crate::assembly::HostRunError::Tcp(crate::tcp::TcpServerError::Bind(
+                            source,
+                        )) if source.kind() == std::io::ErrorKind::AddrInUse => {
+                            AssemblyError::ListenerConflict(format!(
+                                "TCP listener {} is already in use: {source}",
+                                listener.listen
+                            ))
+                        }
+                        error => AssemblyError::Runtime(error.to_string()),
+                    })?;
+                    slot.push((key.clone(), bound));
+                }
+            }
             add.push((key, server));
         }
         prepared.retiring_bindings = Some(previous.difference(&next_bindings).cloned().collect());
         prepared.listener_update = Some(ListenerUpdate {
             add,
+            worker_adds,
             remove: previous.difference(&next_bindings).cloned().collect(),
         });
         prepared.listeners_ready = true;
@@ -740,11 +875,12 @@ impl RuntimeControl {
             || self
                 .0
                 .shutdown
-                .borrow()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
                 .as_ref()
                 .is_some_and(|s| s.is_cancelled())
-            || !Rc::ptr_eq(&self.0, &prepared.owner.0)
-            || self.0.closed.get()
+            || !Arc::ptr_eq(&self.0, &prepared.owner.0)
+            || self.0.closed.load(Ordering::Acquire)
             || self.generation() != prepared.base_generation
         {
             return Err(AssemblyError::Runtime(
@@ -752,7 +888,14 @@ impl RuntimeControl {
             ));
         }
         if prepared.listener_update.is_some()
-            && (!self.0.updates.open.get() || self.0.updates.pending.borrow().is_some())
+            && (!self.0.updates.open.load(Ordering::Acquire)
+                || self
+                    .0
+                    .updates
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some())
         {
             return Err(AssemblyError::Runtime(
                 "listener supervisor is closed".into(),
@@ -769,7 +912,7 @@ impl RuntimeControl {
             "validated snapshot is listener-ready"
         );
         assert!(
-            Rc::ptr_eq(&self.0, &prepared.owner.0),
+            Arc::ptr_eq(&self.0, &prepared.owner.0),
             "validated snapshot owner"
         );
         assert_eq!(
@@ -787,7 +930,7 @@ impl RuntimeControl {
             periodic.activate();
         }
         let previous = self.0.current.replace(next);
-        let live = self.0.current.borrow().clone();
+        let live = self.0.current.get();
         previous.cache.fence_exclusive_to(&live.cache);
         // The retired view stops writing rule sources before the new view
         // admits anything; both share each file's write lock.
@@ -804,17 +947,36 @@ impl RuntimeControl {
             roots: live.config.rule_sources.roots(),
         });
         assert!(
-            self.0.retired.borrow_mut().replace(previous).is_none(),
+            self.0
+                .retired
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace(previous)
+                .is_none(),
             "only one retired snapshot"
         );
         let mut listener_published = true;
         if let Some(update) = prepared.listener_update.take() {
-            let mut pending = self.0.updates.pending.borrow_mut();
-            if self.0.updates.open.get() && pending.is_none() {
-                *self.0.retiring_bindings.borrow_mut() = prepared
+            let mut pending = self
+                .0
+                .updates
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.0.updates.open.load(Ordering::Acquire) && pending.is_none() {
+                let workers = self.worker_count();
+                let retiring = prepared
                     .retiring_bindings
                     .take()
-                    .expect("prepared retirement set");
+                    .expect("prepared retirement set")
+                    .into_iter()
+                    .map(|key| (key, workers))
+                    .collect();
+                *self
+                    .0
+                    .retiring_bindings
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = retiring;
                 *pending = Some(update);
                 self.0.updates.ready.notify_one();
             } else {
@@ -824,7 +986,7 @@ impl RuntimeControl {
                 listener_published = false;
             }
         }
-        self.0.preparing.set(false);
+        self.0.preparing.store(false, Ordering::Release);
         (generation, listener_published)
     }
 
@@ -842,7 +1004,11 @@ impl RuntimeControl {
     }
 
     fn shutdown_token(&self) -> Option<atomdns_upstream_core::TransportCancellation> {
-        self.0.shutdown.borrow().clone()
+        self.0
+            .shutdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn shutdown_requested(&self) -> bool {
@@ -870,7 +1036,7 @@ impl RuntimeControl {
         &self,
         settings: crate::config::settings::Settings,
     ) -> Result<u64, ApplyFailure> {
-        let reload = self.0.current.borrow().config.reload.clone();
+        let reload = self.0.current.with(|snap| snap.config.reload.clone());
         let Some(reload) = reload else {
             return Err(ApplyFailure::Invalid(
                 "this configuration was not loaded from a file".into(),
@@ -990,10 +1156,10 @@ impl RuntimeControl {
         config: crate::config::CompiledConfig,
         mut files: Option<FileCommit>,
     ) -> Result<u64, ApplyFailure> {
-        let cache_dump_replacements = {
-            let current = self.0.current.borrow();
-            CacheCatalog::invalidated_dump_paths(&current.config, &config)
-        };
+        let cache_dump_replacements = self
+            .0
+            .current
+            .with(|current| CacheCatalog::invalidated_dump_paths(&current.config, &config));
         if let Some(commit) = &mut files {
             commit.cache_dumps = cache_dump_replacements;
         }
@@ -1030,7 +1196,7 @@ impl RuntimeControl {
             return Err(ApplyFailure::Shutdown);
         }
 
-        let old_cache = self.0.current.borrow().cache.clone();
+        let old_cache = self.0.current.with(|snap| snap.cache.clone());
         let cache_gate = tokio::select! {
             biased;
             () = wait_for_shutdown(self.shutdown_token()) => {
@@ -1154,23 +1320,34 @@ impl RuntimeControl {
     /// canceled join leaves retirement registered for supervisor shutdown/retry.
     pub async fn retire(&self) -> Result<(), AssemblyError> {
         let _gate = self.0.retirement_gate.lock().await;
-        let retired = self.0.retired.borrow().clone();
+        let retired = self
+            .0
+            .retired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         if let Some(old) = retired {
-            while old.active.get() != 0 {
-                let notified = old.drained.notified();
-                if old.active.get() == 0 {
-                    break;
-                }
-                notified.await;
-            }
-            while !self.0.retiring_bindings.borrow().is_empty() {
+            old.active.wait_drained().await;
+            while !self
+                .0
+                .retiring_bindings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+            {
                 let notified = self.0.listeners_drained.notified();
-                if self.0.retiring_bindings.borrow().is_empty() {
+                if self
+                    .0
+                    .retiring_bindings
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_empty()
+                {
                     break;
                 }
                 notified.await;
             }
-            let live = self.0.current.borrow().clone();
+            let live = self.0.current.get();
             // The retired view's rule-source jobs stop before it is dropped;
             // the committed view re-read the manifests when it compiled.
             old.config.local.close().await;
@@ -1178,7 +1355,11 @@ impl RuntimeControl {
             let failure = old.cache.retire_exclusive_to(&live.cache).await.err();
             old.forwards.close_exclusive_to(&live.forwards).await;
             self.0.observer.retire_generation(old.config.generation);
-            self.0.retired.borrow_mut().take();
+            self.0
+                .retired
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
             if let Some(error) = failure {
                 return Err(AssemblyError::Cache(error));
             }
@@ -1186,51 +1367,69 @@ impl RuntimeControl {
         Ok(())
     }
 
-    pub(crate) fn view(&self) -> Rc<RuntimeSnapshot> {
-        self.0.current.borrow().clone()
+    pub(crate) fn view(&self) -> Arc<RuntimeSnapshot> {
+        self.0.current.get()
     }
 
     /// Requests holding the current snapshot (what a retiring generation
     /// waits for).
     #[cfg(test)]
     pub(crate) fn admitted_requests(&self) -> usize {
-        self.0.current.borrow().active.get()
+        self.0.current.with(|snap| snap.active.total())
     }
 
+    #[inline]
+    fn dns_open(&self) -> bool {
+        (self.0.admitting.load(Ordering::Acquire)
+            || self.0.management_only.load(Ordering::Acquire))
+            && !self.0.closed.load(Ordering::Acquire)
+            && !self.0.recovery_required.load(Ordering::Acquire)
+    }
+
+    /// Hot-path DNS admission without `Arc::clone` or `HostOptions::clone`.
+    ///
+    /// Borrows the current snapshot from the calling worker's cache-line-padded
+    /// shard. Synchronous hits finish completely inside `f` with zero cross-core
+    /// atomic operations; async requests promote the borrowed `&Arc<RuntimeSnapshot>`
+    /// via [`RuntimeSnapshot::admit`] before returning so retirement draining
+    /// remains strictly linearizable with `ShardedArc::replace`.
+    #[inline]
+    pub(crate) fn with_admitted<R>(
+        &self,
+        tag: &str,
+        kind: ListenerKind,
+        address: std::net::SocketAddr,
+        f: impl FnOnce(&Arc<RuntimeSnapshot>, atomdns_sequence_core::SequenceId, bool) -> R,
+    ) -> Option<R> {
+        if !self.dns_open() {
+            return None;
+        }
+        self.0.current.with_arc(|snapshot| {
+            let binding = snapshot
+                .config
+                .listeners
+                .iter()
+                .find(|l| l.tag == tag && l.kind == kind && l.listen == address)?;
+            let entry_sequence = snapshot
+                .config
+                .program
+                .sequences
+                .iter()
+                .find(|s| !s.synthetic && s.name == binding.entry)?
+                .id;
+            Some(f(snapshot, entry_sequence, binding.enable_audit))
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn capture(
         &self,
         tag: &str,
         kind: ListenerKind,
         address: std::net::SocketAddr,
     ) -> Option<AdmittedSnapshot> {
-        let dns_open = (self.0.admitting.get() || self.0.management_only.get())
-            && !self.0.closed.get()
-            && !self.0.recovery_required.get();
-        if !dns_open {
-            return None;
-        }
-        let snapshot = self.0.current.borrow().clone();
-        let binding = snapshot
-            .config
-            .listeners
-            .iter()
-            .find(|l| l.tag == tag && l.kind == kind && l.listen == address)?;
-        let mut options = snapshot.options.clone();
-        options.entry_sequence = Some(
-            snapshot
-                .config
-                .program
-                .sequences
-                .iter()
-                .find(|s| !s.synthetic && s.name == binding.entry)?
-                .id,
-        );
-        let enable_audit = binding.enable_audit;
-        snapshot.active.set(snapshot.active.get() + 1);
-        Some(AdmittedSnapshot {
-            snapshot,
-            options,
-            enable_audit,
+        self.with_admitted(tag, kind, address, |snapshot, entry_sequence, enable_audit| {
+            snapshot.admit(entry_sequence, enable_audit)
         })
     }
 
@@ -1241,60 +1440,78 @@ impl RuntimeControl {
         &self,
         name: &str,
     ) -> Option<(AdmittedSnapshot, atomdns_sequence_core::SequenceId)> {
-        let dns_open = (self.0.admitting.get() || self.0.management_only.get())
-            && !self.0.closed.get()
-            && !self.0.recovery_required.get();
-        if !dns_open {
+        if !self.dns_open() {
             return None;
         }
-        let snapshot = self.0.current.borrow().clone();
-        let id = snapshot
-            .config
-            .program
-            .sequences
-            .iter()
-            .find(|s| !s.synthetic && s.name == name)?
-            .id;
-        let mut options = snapshot.options.clone();
-        options.entry_sequence = Some(id);
-        snapshot.active.set(snapshot.active.get() + 1);
-        Some((
-            AdmittedSnapshot {
-                snapshot,
-                options,
-                enable_audit: false,
-            },
-            id,
-        ))
+        self.0.current.with_arc(|snapshot| {
+            let id = snapshot
+                .config
+                .program
+                .sequences
+                .iter()
+                .find(|s| !s.synthetic && s.name == name)?
+                .id;
+            Some((snapshot.admit(id, false), id))
+        })
     }
 
     pub(crate) fn start(
         &self,
         shutdown: &atomdns_upstream_core::TransportCancellation,
     ) -> ListenerUpdates {
-        *self.0.shutdown.borrow_mut() = Some(shutdown.clone());
-        self.0.started.set(true);
-        self.0.current.borrow().cache.start_periodic(shutdown);
-        self.0.updates.open.set(true);
+        *self
+            .0
+            .shutdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(shutdown.clone());
+        self.0.started.store(true, Ordering::Release);
+        self.0.current.with(|snap| snap.cache.start_periodic(shutdown));
+        self.0.updates.open.store(true, Ordering::Release);
         ListenerUpdates(self.0.updates.clone())
     }
 
     pub(crate) fn listener_finished(&self, key: &BindingKey) {
-        if self.0.retiring_bindings.borrow_mut().remove(key) {
+        let mut retiring = self
+            .0
+            .retiring_bindings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let drained = if let Some(remaining) = retiring.get_mut(key) {
+            *remaining = remaining.saturating_sub(1);
+            if *remaining == 0 {
+                retiring.remove(key);
+                retiring.is_empty()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        drop(retiring);
+        if drained {
             self.0.listeners_drained.notify_waiters();
         }
     }
 
     pub(crate) async fn close(&self) -> Result<(), AssemblyError> {
-        self.0.closed.set(true);
-        self.0.admitting.set(false);
-        self.0.updates.open.set(false);
-        self.0.updates.pending.borrow_mut().take();
+        self.0.closed.store(true, Ordering::Release);
+        self.0.admitting.store(false, Ordering::Release);
+        self.0.updates.open.store(false, Ordering::Release);
+        self.0
+            .updates
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         self.0.updates.ready.notify_waiters();
-        self.0.retiring_bindings.borrow_mut().clear();
+        self.0
+            .retiring_bindings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.0.listeners_drained.notify_waiters();
         let mut failure = self.retire().await.err();
-        let current = self.0.current.borrow().clone();
+        let current = self.0.current.get();
         current.cache.stop_admission();
         if let Err(error) = current.cache.stop_refreshes().await {
             failure.get_or_insert(AssemblyError::Cache(error));
@@ -1338,7 +1555,7 @@ mod admission_tests {
                     .capture(&listener.tag, listener.kind, listener.listen)
                     .is_none()
             );
-            assert!(Rc::ptr_eq(&initial, &control.view()));
+            assert!(std::sync::Arc::ptr_eq(&initial, &control.view()));
             control.resume_admission();
             assert!(control.admission_open());
             assert!(
@@ -1404,9 +1621,9 @@ mod admission_tests {
         let host = crate::HostAssembly::from_config_file_in(&path, None).unwrap();
         let control = host.control();
         let startup = (
-            Rc::downgrade(&host.config_handle()),
-            Rc::downgrade(&host.forwards_handle()),
-            Rc::downgrade(&host.cache_handle()),
+            std::sync::Arc::downgrade(&host.config_handle()),
+            std::sync::Arc::downgrade(&host.forwards_handle()),
+            std::sync::Arc::downgrade(&host.cache_handle()),
         );
         let observed = Rc::new(std::cell::Cell::new(None));
         let seen = Rc::clone(&observed);
@@ -1523,7 +1740,13 @@ mod admission_tests {
             })
             .await
             .unwrap();
-            assert_eq!(control.0.active_management.get(), 1);
+            assert_eq!(
+                control
+                    .0
+                    .active_management
+                    .load(std::sync::atomic::Ordering::Acquire),
+                1
+            );
             let applying = tokio::task::spawn_local({
                 let control = control.clone();
                 async move {
@@ -1540,7 +1763,11 @@ mod admission_tests {
                 }
             });
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                while !control.0.management_only.get() {
+                while !control
+                    .0
+                    .management_only
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
                     tokio::task::yield_now().await;
                 }
             })
@@ -1826,6 +2053,13 @@ mod file_commit_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn runtime_control_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<super::RuntimeControl>();
+        assert_send_sync::<super::RuntimeControlWeak>();
+    }
 }
 
 /// Runs the sequence `tag` over the DNS query `packet` inside this process:
@@ -1844,7 +2078,7 @@ pub(crate) async fn resolve_sequence(
         config: &admitted.snapshot.config,
         cache: &admitted.snapshot.cache,
         executor: admitted.snapshot.forwards.as_ref(),
-        options: &admitted.options,
+        options: &admitted.snapshot.options,
         cancellation: atomdns_upstream_core::TransportCancellation::new(),
     };
     tokio::time::timeout(timeout, resolver.resolve(id, packet, deadline))

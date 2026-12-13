@@ -1,5 +1,4 @@
 use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
-use std::rc::Rc;
 use std::sync::{
     Arc, Barrier,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -316,7 +315,7 @@ fn warm_hits_skip_upstream_and_isolate_ids_and_buffers() {
     let clock = CacheTestClock::new(100);
     let assembly = assembly_for(
         mock.address,
-        HostOptions::default().with_cache_clock(Rc::new(clock)),
+        HostOptions::default().with_cache_clock(std::sync::Arc::new(clock)),
     );
     let server = assembly
         .block_on(UdpServer::bind(&assembly, "127.0.0.1:0".parse().unwrap()))
@@ -475,7 +474,7 @@ fn expiry_and_invalid_responses_do_not_publish_and_opt_is_removed() {
     let clock = CacheTestClock::new(500);
     let assembly = assembly_for(
         mock.address,
-        HostOptions::default().with_cache_clock(Rc::new(clock.clone())),
+        HostOptions::default().with_cache_clock(std::sync::Arc::new(clock.clone())),
     );
     let server = assembly
         .block_on(UdpServer::bind(&assembly, "127.0.0.1:0".parse().unwrap()))

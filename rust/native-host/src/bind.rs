@@ -19,14 +19,30 @@ use tokio::net::{TcpListener, UdpSocket};
 /// `rmem_max`) already gives 4 MiB without privileges.
 pub(crate) const UDP_RECEIVE_BUFFER_TARGET: usize = 4 * 1024 * 1024;
 
-pub(crate) async fn udp(address: SocketAddr) -> io::Result<UdpSocket> {
-    let socket = match wildcard(Type::DGRAM, Protocol::UDP, address)? {
+pub(crate) fn udp_std(
+    address: SocketAddr,
+    reuse_port: bool,
+    log_buffer: bool,
+) -> io::Result<std::net::UdpSocket> {
+    let socket = match wildcard(Type::DGRAM, Protocol::UDP, address, reuse_port)? {
         Wildcard::Bound(socket) => socket,
-        Wildcard::Other => plain_udp(address)?,
-        Wildcard::NoIpv6(reason) => plain_udp(fallback(address, &reason))?,
+        Wildcard::Other => plain_udp(address, reuse_port)?,
+        Wildcard::NoIpv6(reason) => plain_udp(fallback(address, &reason), reuse_port)?,
     };
-    tune_receive_buffer(&socket, address);
-    UdpSocket::from_std(socket.into())
+    tune_receive_buffer(&socket, address, log_buffer);
+    Ok(socket.into())
+}
+
+#[cfg(test)]
+pub(crate) async fn udp(address: SocketAddr) -> io::Result<UdpSocket> {
+    UdpSocket::from_std(udp_std(address, false, true)?)
+}
+
+pub(crate) async fn udp_with_reuseport(
+    address: SocketAddr,
+    reuse_port: bool,
+) -> io::Result<UdpSocket> {
+    UdpSocket::from_std(udp_std(address, reuse_port, true)?)
 }
 
 /// The receive buffer the kernel actually granted (`None` when unreadable).
@@ -34,14 +50,44 @@ pub(crate) fn receive_buffer(socket: &UdpSocket) -> Option<usize> {
     socket2::SockRef::from(socket).recv_buffer_size().ok()
 }
 
+#[cfg(target_os = "linux")]
+fn apply_reuse_port(socket: &Socket, reuse_port: bool) -> io::Result<()> {
+    if reuse_port {
+        socket.set_reuse_address(true)?;
+        socket.set_reuse_port(true)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_reuse_port(_socket: &Socket, _reuse_port: bool) -> io::Result<()> {
+    Ok(())
+}
+
 /// A bound, non-blocking UDP socket for exactly `address`.
-fn plain_udp(address: SocketAddr) -> io::Result<Socket> {
+fn plain_udp(address: SocketAddr, reuse_port: bool) -> io::Result<Socket> {
     let socket = Socket::new(
         Domain::for_address(address),
         Type::DGRAM,
         Some(Protocol::UDP),
     )?;
+    apply_reuse_port(&socket, reuse_port)?;
     socket.bind(&address.into())?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+/// A bound, listening, non-blocking TCP socket for exactly `address`.
+fn plain_tcp(address: SocketAddr, reuse_port: bool) -> io::Result<Socket> {
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    socket.set_reuse_address(true)?;
+    apply_reuse_port(&socket, reuse_port)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
     socket.set_nonblocking(true)?;
     Ok(socket)
 }
@@ -114,8 +160,11 @@ fn apply_receive_buffer(ops: &mut impl BufferOps, target: usize) -> BufferOutcom
     }
 }
 
-fn tune_receive_buffer(socket: &Socket, address: SocketAddr) {
+fn tune_receive_buffer(socket: &Socket, address: SocketAddr, log_buffer: bool) {
     let outcome = apply_receive_buffer(&mut SocketBuffer(socket), UDP_RECEIVE_BUFFER_TARGET);
+    if !log_buffer {
+        return;
+    }
     match outcome {
         BufferOutcome {
             effective: Some(bytes),
@@ -133,15 +182,23 @@ fn tune_receive_buffer(socket: &Socket, address: SocketAddr) {
     }
 }
 
-pub(crate) async fn tcp(address: SocketAddr) -> io::Result<TcpListener> {
-    match wildcard(Type::STREAM, Protocol::TCP, address)? {
+pub(crate) fn tcp_std(address: SocketAddr, reuse_port: bool) -> io::Result<std::net::TcpListener> {
+    let socket = match wildcard(Type::STREAM, Protocol::TCP, address, reuse_port)? {
         Wildcard::Bound(socket) => {
             socket.listen(1024)?;
-            TcpListener::from_std(socket.into())
+            socket
         }
-        Wildcard::Other => TcpListener::bind(address).await,
-        Wildcard::NoIpv6(reason) => TcpListener::bind(fallback(address, &reason)).await,
-    }
+        Wildcard::Other => plain_tcp(address, reuse_port)?,
+        Wildcard::NoIpv6(reason) => plain_tcp(fallback(address, &reason), reuse_port)?,
+    };
+    Ok(socket.into())
+}
+
+pub(crate) async fn tcp_with_reuseport(
+    address: SocketAddr,
+    reuse_port: bool,
+) -> io::Result<TcpListener> {
+    TcpListener::from_std(tcp_std(address, reuse_port)?)
 }
 
 /// The peer address with an IPv4-mapped IPv6 address unmapped.
@@ -169,7 +226,12 @@ enum Wildcard {
     NoIpv6(io::Error),
 }
 
-fn wildcard(ty: Type, protocol: Protocol, address: SocketAddr) -> io::Result<Wildcard> {
+fn wildcard(
+    ty: Type,
+    protocol: Protocol,
+    address: SocketAddr,
+    reuse_port: bool,
+) -> io::Result<Wildcard> {
     let SocketAddr::V6(v6) = address else {
         return Ok(Wildcard::Other);
     };
@@ -184,6 +246,7 @@ fn wildcard(ty: Type, protocol: Protocol, address: SocketAddr) -> io::Result<Wil
     if ty == Type::STREAM {
         socket.set_reuse_address(true)?;
     }
+    apply_reuse_port(&socket, reuse_port)?;
     socket.bind(&address.into())?;
     socket.set_nonblocking(true)?;
     Ok(Wildcard::Bound(socket))
@@ -206,14 +269,14 @@ mod tests {
     fn the_ipv6_wildcard_is_bound_dual_stack_and_other_addresses_are_not_touched() {
         // `NoIpv6` (a system without IPv6) is the only other acceptable outcome.
         if let Wildcard::Bound(socket) =
-            wildcard(Type::DGRAM, Protocol::UDP, "[::]:0".parse().unwrap()).unwrap()
+            wildcard(Type::DGRAM, Protocol::UDP, "[::]:0".parse().unwrap(), false).unwrap()
         {
             assert!(!socket.only_v6().unwrap(), "IPV6_V6ONLY must be cleared");
         }
         for address in ["127.0.0.1:0", "[::1]:0"] {
             let address: SocketAddr = address.parse().unwrap();
             assert!(matches!(
-                wildcard(Type::STREAM, Protocol::TCP, address).unwrap(),
+                wildcard(Type::STREAM, Protocol::TCP, address, false).unwrap(),
                 Wildcard::Other
             ));
         }
@@ -336,8 +399,8 @@ mod tests {
                 assert!(receive_buffer(socket).unwrap() >= reachable());
             }
             // The fallback path itself: the plain creation the NoIpv6 case uses.
-            let fallback = plain_udp("0.0.0.0:0".parse().unwrap()).unwrap();
-            tune_receive_buffer(&fallback, "0.0.0.0:0".parse().unwrap());
+            let fallback = plain_udp("0.0.0.0:0".parse().unwrap(), false).unwrap();
+            tune_receive_buffer(&fallback, "0.0.0.0:0".parse().unwrap(), true);
             assert!(fallback.recv_buffer_size().unwrap() >= reachable());
             // Unchanged behaviour: a second bind of a bound UDP address is still refused.
             let taken = loopback.local_addr().unwrap();

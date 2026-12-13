@@ -157,7 +157,7 @@ impl UdpTcpPolicy {
         // A failure keeps the original typed TCP cause nested under the prior
         // TC context; it is never stringified, relabelled, or retried.
         phase(Transport::Tcp);
-        match self.tcp.exchange(request, context).await {
+        match Box::pin(self.tcp.exchange(request, context)).await {
             Ok(response) => Ok(response),
             Err(cause) => Err(UpstreamError::TcpFallback {
                 prior,

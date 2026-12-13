@@ -4,7 +4,6 @@ use atomdns_upstream_core::TransportCancellation;
 use hickory_proto::op::{Message, MessageType, Query};
 use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::A};
 use std::net::UdpSocket;
-use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -124,7 +123,7 @@ fn run(tcp: bool) {
     let clock = CacheTestClock::new(1000);
     let host = HostAssembly::with_options(
         compile_yaml(&yaml).unwrap(),
-        HostOptions::default().with_cache_clock(Rc::new(clock.clone())),
+        HostOptions::default().with_cache_clock(std::sync::Arc::new(clock.clone())),
     )
     .unwrap();
     host.block_on(async {

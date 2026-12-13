@@ -7,7 +7,6 @@
 //! catalog itself.
 
 use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
-use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -153,7 +152,7 @@ fn run_batch_with_audit(
     let config = compile_yaml(&prepared).expect("catalog configuration must compile");
     let assembly = HostAssembly::with_options(
         config,
-        HostOptions::default().with_cache_clock(Rc::new(CacheTestClock::new(1000))),
+        HostOptions::default().with_cache_clock(std::sync::Arc::new(CacheTestClock::new(1000))),
     )
     .expect("catalog assembly");
     let server = assembly
@@ -661,7 +660,7 @@ fn lazy_refresh_through_exit_outlives_the_client_merges_followers_and_leaves_aud
     let clock = CacheTestClock::new(100);
     let assembly = HostAssembly::with_options(
         compile_yaml(&yaml).unwrap(),
-        HostOptions::default().with_cache_clock(Rc::new(clock.clone())),
+        HostOptions::default().with_cache_clock(std::sync::Arc::new(clock.clone())),
     )
     .unwrap();
     let server = assembly

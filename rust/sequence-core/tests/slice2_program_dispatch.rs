@@ -1,5 +1,5 @@
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use atomdns_dns_core::{QueryHeader, QuestionInfo};
 use atomdns_sequence_core::{
@@ -307,27 +307,28 @@ struct ObservingMatcher {
     matched: bool,
     mutation: Option<StateMutation>,
     requires_mark: Option<u32>,
-    observed_required_mark: Rc<Cell<bool>>,
-    calls: Rc<RefCell<Vec<&'static str>>>,
+    observed_required_mark: Arc<AtomicBool>,
+    calls: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl Matcher for ObservingMatcher {
     fn evaluate(&self, state: &ExecutionState) -> Result<MatchOutcome, MatcherError> {
-        self.calls.borrow_mut().push(self.label);
+        self.calls.lock().unwrap().push(self.label);
         if let Some(mark) = self.requires_mark {
-            self.observed_required_mark.set(state.marks.contains(&mark));
+            self.observed_required_mark
+                .store(state.marks.contains(&mark), Ordering::SeqCst);
         }
         Ok(MatchOutcome::new(self.matched, self.mutation.clone()))
     }
 }
 
 struct RecordingExecutor {
-    calls: Rc<RefCell<Vec<&'static str>>>,
+    calls: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl Executor for RecordingExecutor {
     fn execute(&self, _state: &mut ExecutionState) -> Result<ExecutorOutcome, ExecutorError> {
-        self.calls.borrow_mut().push("exec");
+        self.calls.lock().unwrap().push("exec");
         Ok(ExecutorOutcome::Continue)
     }
 }
@@ -403,9 +404,9 @@ fn assert_caller_state(state: &ExecutionState, marker: u32) {
 
 #[test]
 fn matcher_dispatch_applies_ordered_mutations_before_reverse_and_metadata() {
-    let matcher_calls = Rc::new(RefCell::new(Vec::new()));
-    let executor_calls = Rc::new(RefCell::new(Vec::new()));
-    let observed_required_mark = Rc::new(Cell::new(false));
+    let matcher_calls = Arc::new(Mutex::new(Vec::new()));
+    let executor_calls = Arc::new(Mutex::new(Vec::new()));
+    let observed_required_mark = Arc::new(AtomicBool::new(false));
     let spec = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -417,8 +418,8 @@ fn matcher_dispatch_applies_ordered_mutations_before_reverse_and_metadata() {
                             matched: true,
                             mutation: Some(StateMutation::AddMark(7)),
                             requires_mark: None,
-                            observed_required_mark: Rc::new(Cell::new(false)),
-                            calls: Rc::clone(&matcher_calls),
+                            observed_required_mark: Arc::new(AtomicBool::new(false)),
+                            calls: Arc::clone(&matcher_calls),
                         }),
                         false,
                         DispatchMetadata::None,
@@ -429,8 +430,8 @@ fn matcher_dispatch_applies_ordered_mutations_before_reverse_and_metadata() {
                             matched: true,
                             mutation: Some(StateMutation::AddMark(49)),
                             requires_mark: Some(7),
-                            observed_required_mark: Rc::clone(&observed_required_mark),
-                            calls: Rc::clone(&matcher_calls),
+                            observed_required_mark: Arc::clone(&observed_required_mark),
+                            calls: Arc::clone(&matcher_calls),
                         }),
                         false,
                         DispatchMetadata::AnonymousQname {
@@ -444,7 +445,7 @@ fn matcher_dispatch_applies_ordered_mutations_before_reverse_and_metadata() {
         vec![FixtureSpec::new(
             "exec",
             Box::new(RecordingExecutor {
-                calls: Rc::clone(&executor_calls),
+                calls: Arc::clone(&executor_calls),
             }),
         )],
     );
@@ -456,9 +457,9 @@ fn matcher_dispatch_applies_ordered_mutations_before_reverse_and_metadata() {
         execute(&program, entry(&program), &mut state, &mut control),
         Ok(ExecutionCompletion::Completed)
     );
-    assert_eq!(&*matcher_calls.borrow(), &["first", "second"]);
-    assert!(observed_required_mark.get());
-    assert_eq!(&*executor_calls.borrow(), &["exec"]);
+    assert_eq!(&*matcher_calls.lock().unwrap(), &["first", "second"]);
+    assert!(observed_required_mark.load(Ordering::SeqCst));
+    assert_eq!(&*executor_calls.lock().unwrap(), &["exec"]);
     assert!(state.marks.contains(&7));
     assert!(state.marks.contains(&49));
     assert_eq!(state.routing.domain_set.as_deref(), Some("rule-a"));
@@ -466,7 +467,7 @@ fn matcher_dispatch_applies_ordered_mutations_before_reverse_and_metadata() {
 
 #[test]
 fn reverse_keeps_matcher_mutation_but_skips_positive_metadata_and_executable() {
-    let executor_calls = Rc::new(RefCell::new(Vec::new()));
+    let executor_calls = Arc::new(Mutex::new(Vec::new()));
     let spec = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -477,8 +478,8 @@ fn reverse_keeps_matcher_mutation_but_skips_positive_metadata_and_executable() {
                         matched: true,
                         mutation: Some(StateMutation::AddMark(7)),
                         requires_mark: None,
-                        observed_required_mark: Rc::new(Cell::new(false)),
-                        calls: Rc::new(RefCell::new(Vec::new())),
+                        observed_required_mark: Arc::new(AtomicBool::new(false)),
+                        calls: Arc::new(Mutex::new(Vec::new())),
                     }),
                     true,
                     DispatchMetadata::AnonymousQname {
@@ -491,7 +492,7 @@ fn reverse_keeps_matcher_mutation_but_skips_positive_metadata_and_executable() {
         vec![FixtureSpec::new(
             "exec",
             Box::new(RecordingExecutor {
-                calls: Rc::clone(&executor_calls),
+                calls: Arc::clone(&executor_calls),
             }),
         )],
     );
@@ -502,7 +503,7 @@ fn reverse_keeps_matcher_mutation_but_skips_positive_metadata_and_executable() {
     execute(&program, entry(&program), &mut state, &mut control).expect("reverse execution");
     assert!(state.marks.contains(&7));
     assert_eq!(state.routing.domain_set, None);
-    assert!(executor_calls.borrow().is_empty());
+    assert!(executor_calls.lock().unwrap().is_empty());
 }
 
 fn assert_completed_state_observability() {

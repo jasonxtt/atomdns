@@ -3,7 +3,6 @@ mod common;
 use atomdns_native_host::{CacheTestClock, HostAssembly, HostOptions, compile_yaml_with_base};
 use atomdns_upstream_core::TransportCancellation;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
-use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -114,7 +113,7 @@ fn named_inventory_metrics_management_and_restart_use_real_owners() {
     let clock = CacheTestClock::new(1000);
     let host = HostAssembly::with_options(
         compile_yaml_with_base(&yaml, &root).unwrap(),
-        HostOptions::default().with_cache_clock(Rc::new(clock.clone())),
+        HostOptions::default().with_cache_clock(std::sync::Arc::new(clock.clone())),
     )
     .unwrap();
     host.start_audit();
@@ -297,7 +296,7 @@ fn named_inventory_metrics_management_and_restart_use_real_owners() {
     });
     let restarted = HostAssembly::with_options(
         compile_yaml_with_base(&yaml, &root).unwrap(),
-        HostOptions::default().with_cache_clock(Rc::new(clock.clone())),
+        HostOptions::default().with_cache_clock(std::sync::Arc::new(clock.clone())),
     )
     .unwrap();
     restarted.block_on(async {
@@ -444,7 +443,7 @@ fn ecs_dump_http_rejects_invalid_last_entry_without_partial_merge() {
     clock.set_wall(2_000_000_000);
     let host = HostAssembly::with_options(
         compile_yaml_with_base(&yaml, &std::env::temp_dir()).unwrap(),
-        HostOptions::default().with_cache_clock(Rc::new(clock)),
+        HostOptions::default().with_cache_clock(std::sync::Arc::new(clock)),
     )
     .unwrap();
     host.block_on(async {

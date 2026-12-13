@@ -1,9 +1,9 @@
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::cache::{CacheAdapterError, CacheCatalog, CacheClock};
@@ -32,21 +32,88 @@ use crate::tcp::{TcpServer, TcpServerError};
 use crate::udp::{UdpServer, UdpServerError};
 
 pub(crate) const DEFAULT_AUDIT_CAPACITY: usize = 100_000;
+const AUTO_WORKERS_MAX: usize = 8;
+const EXPLICIT_WORKERS_MAX: usize = 64;
+
+/// Resolves the number of thread-per-core DNS workers for this host.
+///
+/// On Linux:
+/// - Default (unset, `"auto"`, or `"0"`): `available_parallelism().clamp(1, 8)`
+///   (respects `taskset` and cgroup CPU quotas, so 1–2 core soft-routers
+///   automatically stay at 1–2 workers while 4–8 core hosts scale out of the box).
+/// - Explicit `ATOMDNS_WORKERS=N`: `N.clamp(1, 64)`.
+///
+/// On non-Linux platforms, always returns `1`.
+#[must_use]
+pub fn resolve_worker_count() -> usize {
+    resolve_worker_count_with(None)
+}
+
+pub(crate) fn resolve_worker_count_with(explicit: Option<usize>) -> usize {
+    let env_value = std::env::var("ATOMDNS_WORKERS").ok();
+    let available = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    resolve_worker_count_from(
+        explicit,
+        env_value.as_deref(),
+        available,
+        cfg!(target_os = "linux"),
+    )
+}
+
+fn resolve_worker_count_from(
+    explicit: Option<usize>,
+    env_value: Option<&str>,
+    available_cores: usize,
+    is_linux: bool,
+) -> usize {
+    if !is_linux {
+        let requested_multi = explicit.is_some_and(|n| n > 1)
+            || env_value
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .is_some_and(|n| n > 1);
+        if requested_multi {
+            crate::diag::warn_line!(
+                "ATOMDNS_WORKERS > 1 requires Linux SO_REUSEPORT; falling back to 1 worker"
+            );
+        }
+        return 1;
+    }
+    if let Some(n) = explicit {
+        return n.clamp(1, EXPLICIT_WORKERS_MAX);
+    }
+    if let Some(raw) = env_value {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") && trimmed != "0" {
+            match trimmed.parse::<usize>() {
+                Ok(n) if n >= 1 => return n.clamp(1, EXPLICIT_WORKERS_MAX),
+                _ => {
+                    crate::diag::warn_line!(
+                        "ignoring invalid ATOMDNS_WORKERS={raw:?}; using auto worker count"
+                    );
+                }
+            }
+        }
+    }
+    available_cores.clamp(1, AUTO_WORKERS_MAX)
+}
 
 /// Host-side options reserved for tests and the later request runner.
 /// Configuration files cannot override these values in this task.
 #[derive(Clone)]
 pub struct HostOptions {
-    pub(crate) refresh_environment: Option<Rc<crate::execution::RefreshEnvironment>>,
+    pub(crate) refresh_environment: Option<Arc<crate::execution::RefreshEnvironment>>,
     pub request_deadline: Duration,
     pub(crate) entry_sequence: Option<atomdns_sequence_core::SequenceId>,
     pub cancellation: Option<TransportCancellation>,
-    pub cache_clock: Rc<dyn CacheClock>,
+    pub cache_clock: Arc<dyn CacheClock>,
     pub(crate) audit_clock: Arc<dyn AuditClock>,
     pub(crate) admission_deadline: Option<std::time::Instant>,
     pub(crate) audit_capacity: usize,
     pub(crate) tls_roots: Option<Arc<rustls::RootCertStore>>,
     pub(crate) rule_timing: crate::rule_sources::RuleTiming,
+    pub(crate) workers: Option<usize>,
 }
 
 impl Default for HostOptions {
@@ -56,12 +123,13 @@ impl Default for HostOptions {
             entry_sequence: None,
             request_deadline: Duration::from_secs(5),
             cancellation: None,
-            cache_clock: Rc::new(crate::cache::MonotonicCacheClock::new()),
+            cache_clock: Arc::new(crate::cache::MonotonicCacheClock::new()),
             audit_clock: crate::observer::default_audit_clock(),
             admission_deadline: None,
             audit_capacity: DEFAULT_AUDIT_CAPACITY,
             tls_roots: None,
             rule_timing: crate::rule_sources::RuleTiming::default(),
+            workers: None,
         }
     }
 }
@@ -76,12 +144,13 @@ impl HostOptions {
             entry_sequence: None,
             request_deadline,
             cancellation: None,
-            cache_clock: Rc::new(crate::cache::MonotonicCacheClock::new()),
+            cache_clock: Arc::new(crate::cache::MonotonicCacheClock::new()),
             audit_clock: crate::observer::default_audit_clock(),
             admission_deadline: None,
             audit_capacity: DEFAULT_AUDIT_CAPACITY,
             tls_roots: None,
             rule_timing: crate::rule_sources::RuleTiming::default(),
+            workers: None,
         }
     }
 
@@ -93,8 +162,16 @@ impl HostOptions {
     }
 
     #[must_use]
-    pub fn with_cache_clock(mut self, cache_clock: Rc<dyn CacheClock>) -> Self {
+    pub fn with_cache_clock(mut self, cache_clock: Arc<dyn CacheClock>) -> Self {
         self.cache_clock = cache_clock;
+        self
+    }
+
+    /// Overrides the worker count for multi-core tests without touching env vars.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_workers(mut self, workers: usize) -> Self {
+        self.workers = Some(workers.max(1));
         self
     }
 
@@ -166,9 +243,9 @@ impl HostRuntime {
 /// configured listener.
 pub struct HostAssembly {
     control: crate::runtime_snapshot::RuntimeControl,
-    config: Rc<CompiledConfig>,
-    forwards: Rc<ForwardCatalog>,
-    cache: Rc<CacheCatalog>,
+    config: Arc<CompiledConfig>,
+    forwards: Arc<ForwardCatalog>,
+    cache: Arc<CacheCatalog>,
     observer: Arc<QueryObserver>,
     /// Shared so `run` can keep the runtime while it drops the assembly.
     runtime: Rc<HostRuntime>,
@@ -253,8 +330,8 @@ impl HostAssembly {
         config
             .rule_sources
             .configure(options.tls_roots.clone(), options.rule_timing.clone());
-        let config = Rc::new(config);
-        let forwards = Rc::new(
+        let config = Arc::new(config);
+        let forwards = Arc::new(
             ForwardCatalog::from_compiled_config(&config, options.tls_roots.clone())
                 .map_err(AssemblyError::Catalog)?,
         );
@@ -306,9 +383,9 @@ impl HostAssembly {
             )
             .map_err(|error| AssemblyError::Runtime(error.to_string()))?,
         );
-        options.refresh_environment = Some(Rc::new(crate::execution::RefreshEnvironment {
+        options.refresh_environment = Some(Arc::new(crate::execution::RefreshEnvironment {
             config: config.clone(),
-            cache: Rc::downgrade(&cache),
+            cache: Arc::downgrade(&cache),
             forwards: forwards.clone(),
             observer: observer.clone(),
         }));
@@ -433,16 +510,16 @@ impl HostAssembly {
         self.forward().map(ForwardAdapter::endpoint)
     }
 
-    pub(crate) fn config_handle(&self) -> Rc<CompiledConfig> {
-        Rc::clone(&self.config)
+    pub(crate) fn config_handle(&self) -> Arc<CompiledConfig> {
+        Arc::clone(&self.config)
     }
 
-    pub(crate) fn forwards_handle(&self) -> Rc<ForwardCatalog> {
-        Rc::clone(&self.forwards)
+    pub(crate) fn forwards_handle(&self) -> Arc<ForwardCatalog> {
+        Arc::clone(&self.forwards)
     }
 
-    pub(crate) fn cache_handle(&self) -> Rc<CacheCatalog> {
-        Rc::clone(&self.cache)
+    pub(crate) fn cache_handle(&self) -> Arc<CacheCatalog> {
+        Arc::clone(&self.cache)
     }
 
     pub(crate) fn observer_handle(&self) -> Arc<QueryObserver> {
@@ -454,20 +531,49 @@ impl HostAssembly {
     /// failed startup.
     pub async fn bind_host(&self) -> Result<BoundHost, HostRunError> {
         self.cache.load_startup().await;
+        let worker_count = resolve_worker_count_with(self.options.workers);
+        let reuse_port = worker_count > 1;
+        self.control.set_worker_count(worker_count);
         let mut dns = Vec::new();
+        let mut worker_sockets: Vec<Vec<BoundDnsSocket>> =
+            (1..worker_count).map(|_| Vec::new()).collect();
         for listener in &self.config.listeners {
             let server = match listener.kind {
                 crate::config::ListenerKind::Udp => DnsServer::Udp(
-                    UdpServer::bind_listener(self, listener, listener.listen, true)
-                        .await
-                        .map_err(HostRunError::Udp)?,
+                    UdpServer::bind_listener_with_reuseport(
+                        self,
+                        listener,
+                        listener.listen,
+                        true,
+                        reuse_port,
+                    )
+                    .await
+                    .map_err(HostRunError::Udp)?,
                 ),
                 crate::config::ListenerKind::Tcp => DnsServer::Tcp(
-                    TcpServer::bind_listener(self, listener, listener.listen, true)
-                        .await
-                        .map_err(HostRunError::Tcp)?,
+                    TcpServer::bind_listener_with_reuseport(
+                        self,
+                        listener,
+                        listener.listen,
+                        true,
+                        reuse_port,
+                    )
+                    .await
+                    .map_err(HostRunError::Tcp)?,
                 ),
             };
+            if worker_count > 1 {
+                let actual_addr = server.local_addr()?;
+                for slot in &mut worker_sockets {
+                    let sibling = BoundDnsSocket::bind_sibling(
+                        listener,
+                        actual_addr,
+                        self.control(),
+                        self.observer_handle(),
+                    )?;
+                    slot.push(sibling);
+                }
+            }
             dns.push(server);
         }
         let dns_addr = dns
@@ -505,9 +611,11 @@ impl HostAssembly {
                 .map_err(|error| HostRunError::Task(error.to_string()))?;
             self.control().set_pending_cleanup(pending);
         }
+        crate::diag::info_line!("native host data plane: {worker_count} worker(s)");
         Ok(BoundHost {
             control: self.control(),
             dns,
+            worker_sockets,
             dns_addr,
             api,
             api_addr,
@@ -584,8 +692,8 @@ async fn serve_until(
 pub(crate) fn build_cache_catalog(
     config: &CompiledConfig,
     options: &HostOptions,
-) -> Result<Rc<CacheCatalog>, AssemblyError> {
-    let cache = Rc::new(CacheCatalog::from_adapters(
+) -> Result<Arc<CacheCatalog>, AssemblyError> {
+    let cache = Arc::new(CacheCatalog::from_adapters(
         config
             .caches
             .iter()
@@ -631,7 +739,7 @@ pub enum DnsServer {
 }
 
 impl DnsServer {
-    fn local_addr(&self) -> Result<std::net::SocketAddr, HostRunError> {
+    pub(crate) fn local_addr(&self) -> Result<std::net::SocketAddr, HostRunError> {
         match self {
             Self::Udp(server) => server.local_addr().map_err(HostRunError::Udp),
             Self::Tcp(server) => server.local_addr().map_err(HostRunError::Tcp),
@@ -653,11 +761,200 @@ impl DnsServer {
     }
 }
 
+/// A pre-bound `std::net` listener socket for a sibling `SO_REUSEPORT` worker.
+///
+/// Kept as a plain `std::net` socket until moved onto its owning worker thread
+/// so `from_std(...)` registers the file descriptor on that worker's own
+/// `current_thread` Tokio epoll reactor rather than Worker 0's reactor.
+pub(crate) enum BoundDnsSocket {
+    Udp {
+        socket: std::net::UdpSocket,
+        control: crate::runtime_snapshot::RuntimeControl,
+        observer: Arc<QueryObserver>,
+        listener_tag: String,
+        listener_addr: std::net::SocketAddr,
+    },
+    Tcp {
+        listener: std::net::TcpListener,
+        idle_timeout: Duration,
+        control: crate::runtime_snapshot::RuntimeControl,
+        observer: Arc<QueryObserver>,
+        listener_tag: String,
+        listener_addr: std::net::SocketAddr,
+    },
+}
+
+impl BoundDnsSocket {
+    pub(crate) fn bind_sibling(
+        declared: &crate::config::ListenerConfig,
+        bind_addr: std::net::SocketAddr,
+        control: crate::runtime_snapshot::RuntimeControl,
+        observer: Arc<QueryObserver>,
+    ) -> Result<Self, HostRunError> {
+        match declared.kind {
+            crate::config::ListenerKind::Udp => {
+                let socket = crate::bind::udp_std(bind_addr, true, false)
+                    .map_err(|error| HostRunError::Udp(UdpServerError::Bind(error)))?;
+                Ok(Self::Udp {
+                    socket,
+                    control,
+                    observer,
+                    listener_tag: declared.tag.clone(),
+                    listener_addr: declared.listen,
+                })
+            }
+            crate::config::ListenerKind::Tcp => {
+                let idle_timeout = declared
+                    .idle_timeout
+                    .ok_or(HostRunError::Tcp(TcpServerError::MissingIdleTimeout))?;
+                let listener = crate::bind::tcp_std(bind_addr, true)
+                    .map_err(|error| HostRunError::Tcp(TcpServerError::Bind(error)))?;
+                Ok(Self::Tcp {
+                    listener,
+                    idle_timeout,
+                    control,
+                    observer,
+                    listener_tag: declared.tag.clone(),
+                    listener_addr: declared.listen,
+                })
+            }
+        }
+    }
+
+    fn into_server(self) -> Result<DnsServer, HostRunError> {
+        match self {
+            Self::Udp {
+                socket,
+                control,
+                observer,
+                listener_tag,
+                listener_addr,
+            } => UdpServer::from_std_socket(socket, control, observer, listener_tag, listener_addr)
+                .map(DnsServer::Udp)
+                .map_err(HostRunError::Udp),
+            Self::Tcp {
+                listener,
+                idle_timeout,
+                control,
+                observer,
+                listener_tag,
+                listener_addr,
+            } => TcpServer::from_std_listener(
+                listener,
+                idle_timeout,
+                control,
+                observer,
+                listener_tag,
+                listener_addr,
+            )
+            .map(DnsServer::Tcp)
+            .map_err(HostRunError::Tcp),
+        }
+    }
+}
+
+struct WorkerListenerUpdate {
+    add: Vec<(crate::runtime_snapshot::BindingKey, BoundDnsSocket)>,
+    remove: Vec<crate::runtime_snapshot::BindingKey>,
+}
+
+async fn run_sibling_worker(
+    sockets: Vec<BoundDnsSocket>,
+    control: crate::runtime_snapshot::RuntimeControl,
+    shutdown: TransportCancellation,
+    mut updates: tokio::sync::mpsc::UnboundedReceiver<WorkerListenerUpdate>,
+) -> Result<(), HostRunError> {
+    let mut scopes = BTreeMap::new();
+    let mut task_keys = std::collections::HashMap::new();
+    let mut tasks: JoinSet<(
+        crate::runtime_snapshot::BindingKey,
+        Result<(), HostRunError>,
+    )> = JoinSet::new();
+    for bound in sockets {
+        let server = bound.into_server()?;
+        let key = server.binding_key();
+        let scope = shutdown.child_token();
+        scopes.insert(key.clone(), scope.clone());
+        let task_key = key.clone();
+        let task = tasks.spawn_local(async move { (task_key, server.serve(scope).await) });
+        task_keys.insert(task.id(), key);
+    }
+    let mut failure: Option<HostRunError> = None;
+    let mut updates_open = true;
+    while !tasks.is_empty() {
+        tokio::select! {
+            update = updates.recv(), if updates_open => {
+                match update {
+                    Some(update) => {
+                        for key in update.remove {
+                            if let Some(scope) = scopes.get(&key) {
+                                scope.cancel();
+                            } else {
+                                control.listener_finished(&key);
+                            }
+                        }
+                        for (key, bound) in update.add {
+                            match bound.into_server() {
+                                Ok(server) => {
+                                    let scope = shutdown.child_token();
+                                    scopes.insert(key.clone(), scope.clone());
+                                    let task_key = key.clone();
+                                    let task = tasks.spawn_local(async move {
+                                        (task_key, server.serve(scope).await)
+                                    });
+                                    task_keys.insert(task.id(), key);
+                                }
+                                Err(error) => {
+                                    if failure.is_none() {
+                                        failure = Some(error);
+                                    }
+                                    shutdown.cancel();
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        updates_open = false;
+                    }
+                }
+            }
+            joined = tasks.join_next_with_id() => {
+                let Some(joined) = joined else { break; };
+                let (key, result) = match joined {
+                    Ok((id, (key, result))) => {
+                        task_keys.remove(&id);
+                        (Some(key), result)
+                    }
+                    Err(error) => (
+                        task_keys.remove(&error.id()),
+                        Err(HostRunError::Task(error.to_string())),
+                    ),
+                };
+                if let Some(key) = key {
+                    scopes.remove(&key);
+                    control.listener_finished(&key);
+                }
+                if let Err(error) = result {
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                    shutdown.cancel();
+                }
+            }
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 /// Every listener the supervisor bound, before any of them started serving.
 /// The sockets are released when this value is dropped or its `serve` returns.
 pub struct BoundHost {
     control: crate::runtime_snapshot::RuntimeControl,
     dns: Vec<DnsServer>,
+    worker_sockets: Vec<Vec<BoundDnsSocket>>,
     dns_addr: std::net::SocketAddr,
     api: Option<ApiServer>,
     api_addr: Option<std::net::SocketAddr>,
@@ -691,6 +988,7 @@ impl BoundHost {
         let Self {
             control,
             dns,
+            worker_sockets,
             dns_addr: _,
             api,
             api_addr: _,
@@ -705,6 +1003,74 @@ impl BoundHost {
                 roots: view.config.rule_sources.roots(),
             });
         }
+        let finish_local_tasks = TransportCancellation::new();
+        let (worker_err_tx, mut worker_err_rx) =
+            tokio::sync::mpsc::unbounded_channel::<HostRunError>();
+        let (drained_tx, mut drained_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let mut worker_txs: Vec<tokio::sync::mpsc::UnboundedSender<WorkerListenerUpdate>> =
+            Vec::with_capacity(worker_sockets.len());
+        let mut worker_handles: Vec<std::thread::JoinHandle<()>> =
+            Vec::with_capacity(worker_sockets.len());
+        let mut failure: Option<HostRunError> = None;
+
+        for (offset, sockets) in worker_sockets.into_iter().enumerate() {
+            let worker_idx = offset + 1;
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            worker_txs.push(tx);
+            let worker_control = control.clone();
+            let parent_shutdown = shutdown.clone();
+            let worker_shutdown = shutdown.child_token();
+            let finish_signal = finish_local_tasks.clone();
+            let err_tx = worker_err_tx.clone();
+            let done_tx = drained_tx.clone();
+            match std::thread::Builder::new()
+                .name(format!("atomdns-w{worker_idx}"))
+                .spawn(move || {
+                    let runtime = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt,
+                        Err(error) => {
+                            let _ = err_tx.send(HostRunError::Task(format!(
+                                "worker {worker_idx} runtime init failed: {error}"
+                            )));
+                            parent_shutdown.cancel();
+                            let _ = done_tx.send(worker_idx);
+                            return;
+                        }
+                    };
+                    let local = tokio::task::LocalSet::new();
+                    local.block_on(&runtime, async move {
+                        let result =
+                            run_sibling_worker(sockets, worker_control, worker_shutdown, rx).await;
+                        if let Err(error) = result {
+                            let _ = err_tx.send(error);
+                            parent_shutdown.cancel();
+                        }
+                        let _ = done_tx.send(worker_idx);
+                        // Keep pumping this worker's LocalSet until Worker 0
+                        // completes `control.close().await` so any lazy cache
+                        // refreshes spawned on this worker finish cleanly.
+                        finish_signal.cancelled().await;
+                    });
+                }) {
+                Ok(handle) => worker_handles.push(handle),
+                Err(error) => {
+                    if failure.is_none() {
+                        failure = Some(HostRunError::Task(format!(
+                            "failed to spawn worker thread {worker_idx}: {error}"
+                        )));
+                    }
+                    shutdown.cancel();
+                    break;
+                }
+            }
+        }
+        drop(worker_err_tx);
+        drop(drained_tx);
+        let spawned_workers = worker_handles.len();
+
         let mut scopes = BTreeMap::new();
         let mut task_keys = std::collections::HashMap::new();
         let mut tasks: JoinSet<(
@@ -736,12 +1102,28 @@ impl BoundHost {
             });
             task_keys.insert(task.id(), None);
         }
-        let mut failure: Option<HostRunError> = None;
+        let mut worker_err_open = spawned_workers > 0;
         while !tasks.is_empty() {
             tokio::select! {
                 update = updates.recv() => {
                     if let Some(update) = update {
-                        for key in update.remove {
+                        let remove = update.remove;
+                        let mut worker_adds = update.worker_adds.into_iter();
+                        for tx in &worker_txs {
+                            let add = worker_adds.next().unwrap_or_default();
+                            if tx
+                                .send(WorkerListenerUpdate {
+                                    add,
+                                    remove: remove.clone(),
+                                })
+                                .is_err()
+                            {
+                                for key in &remove {
+                                    control.listener_finished(key);
+                                }
+                            }
+                        }
+                        for key in remove {
                             if let Some(scope) = scopes.get(&key) { scope.cancel(); }
                             else { control.listener_finished(&key); }
                         }
@@ -751,6 +1133,17 @@ impl BoundHost {
                             let task_key = key.clone();
                             let task = tasks.spawn_local(async move { (Some(task_key), server.serve(scope).await) });
                             task_keys.insert(task.id(), Some(key));
+                        }
+                    }
+                }
+                worker_err = worker_err_rx.recv(), if worker_err_open => {
+                    match worker_err {
+                        Some(error) => {
+                            if failure.is_none() { failure = Some(error); }
+                            shutdown.cancel();
+                        }
+                        None => {
+                            worker_err_open = false;
                         }
                     }
                 }
@@ -769,8 +1162,28 @@ impl BoundHost {
             }
         }
         drop(updates);
+        drop(worker_txs);
+        shutdown.cancel();
+        let mut drained_count = 0_usize;
+        while drained_count < spawned_workers {
+            match drained_rx.recv().await {
+                Some(_) => drained_count += 1,
+                None => break,
+            }
+        }
+        while let Ok(error) = worker_err_rx.try_recv() {
+            if failure.is_none() {
+                failure = Some(error);
+            }
+        }
         if let Err(error) = control.close().await {
             failure.get_or_insert(HostRunError::Task(error.to_string()));
+        }
+        finish_local_tasks.cancel();
+        for handle in worker_handles {
+            if handle.join().is_err() && failure.is_none() {
+                failure = Some(HostRunError::Task("worker thread panicked".into()));
+            }
         }
         match failure {
             Some(error) => Err(error),
@@ -808,9 +1221,10 @@ pub struct ForwardAdapter {
     executable: atomdns_sequence_core::ExecutableId,
     entry_index: usize,
     target: ForwardTargetConfig,
-    resolver: Option<Rc<BootstrapResolver>>,
-    owner: RefCell<Option<Rc<ForwardOwner>>>,
-    active_peer: RefCell<Option<std::net::SocketAddr>>,
+    resolver: Option<Arc<BootstrapResolver>>,
+    owner: crate::sharded::ShardedArc<Option<ForwardOwner>>,
+    owner_update_mu: Mutex<()>,
+    active_peer: Mutex<Option<std::net::SocketAddr>>,
     tls_roots: Option<Arc<rustls::RootCertStore>>,
     /// Compatibility handle for existing host tests/introspection. The
     /// transport owner above remains the runtime source of truth.
@@ -859,48 +1273,72 @@ impl ForwardOwner {
                     })
                     .await
             }
-            Self::Tcp { reuse, fallback } => match reuse.exchange(request, context.clone()).await {
-                Err(UpstreamError::Backpressure(SideEffectState::NotSent)) => {
-                    fallback.exchange(request, context).await
-                }
-                result => result,
-            },
+            // Box non-UDP transports so every inline UDP exchange and dual-leg
+            // race stays compact (~2 KiB instead of embedding TLS/H2/QUIC
+            // future state machines in every in-flight cache-miss task).
+            Self::Tcp { reuse, fallback } => {
+                Box::pin(async move {
+                    match reuse.exchange(request, context.clone()).await {
+                        Err(UpstreamError::Backpressure(SideEffectState::NotSent)) => {
+                            fallback.exchange(request, context).await
+                        }
+                        result => result,
+                    }
+                })
+                .await
+            }
             Self::Dot { reuse, fallback } => {
-                // A serial secure lease reports typed pre-send busy admission;
-                // only that case may use the owner-managed fresh connection.
-                let result = reuse
-                    .exchange(request, context.clone())
-                    .await
-                    .map(secure_response)
-                    .map_err(secure_error);
-                match result {
-                    Err(UpstreamError::Backpressure(SideEffectState::NotSent)) => fallback
+                Box::pin(async move {
+                    // A serial secure lease reports typed pre-send busy admission;
+                    // only that case may use the owner-managed fresh connection.
+                    let result = reuse
+                        .exchange(request, context.clone())
+                        .await
+                        .map(secure_response)
+                        .map_err(secure_error);
+                    match result {
+                        Err(UpstreamError::Backpressure(SideEffectState::NotSent)) => fallback
+                            .exchange(request, context)
+                            .await
+                            .map(secure_response)
+                            .map_err(secure_error),
+                        result => result,
+                    }
+                })
+                .await
+            }
+            Self::Doh { reuse } => {
+                Box::pin(async move {
+                    // DoH owns bounded stream/pool admission, including waits.
+                    // Busy must not escape into TLS-per-request fallback.
+                    reuse
                         .exchange(request, context)
                         .await
                         .map(secure_response)
-                        .map_err(secure_error),
-                    result => result,
-                }
-            }
-            Self::Doh { reuse } => {
-                // DoH owns bounded stream/pool admission, including waits.
-                // Busy must not escape into TLS-per-request fallback.
-                reuse
-                    .exchange(request, context)
-                    .await
-                    .map(secure_response)
-                    .map_err(secure_error)
-            }
-            Self::H3(reuse) => reuse
-                .exchange(request, context)
+                        .map_err(secure_error)
+                })
                 .await
-                .map(secure_response)
-                .map_err(secure_error),
-            Self::Doq(reuse) => reuse
-                .exchange(request, context)
+            }
+            Self::H3(reuse) => {
+                Box::pin(async move {
+                    reuse
+                        .exchange(request, context)
+                        .await
+                        .map(secure_response)
+                        .map_err(secure_error)
+                })
                 .await
-                .map(secure_response)
-                .map_err(secure_error),
+            }
+            Self::Doq(reuse) => {
+                Box::pin(async move {
+                    reuse
+                        .exchange(request, context)
+                        .await
+                        .map(secure_response)
+                        .map_err(secure_error)
+                })
+                .await
+            }
         }
     }
 
@@ -1066,9 +1504,12 @@ fn tls_policy(
 
 struct ForwardInvocationSlot {
     entry_indexes: Vec<usize>,
-    owners: Vec<Rc<ForwardAdapter>>,
+    owners: Vec<Arc<ForwardAdapter>>,
     concurrent: usize,
 }
+
+#[repr(align(64))]
+struct RotationSlot(AtomicU64);
 
 /// Immutable executable-ID to upstream-owner catalog. W1/W2 populate one
 /// entry; W3 populates one entry per validated route without introducing a
@@ -1076,7 +1517,9 @@ struct ForwardInvocationSlot {
 pub struct ForwardCatalog {
     /// Dense O(1) lookup table indexed by `ExecutableId::index()`.
     slots: Vec<Option<ForwardInvocationSlot>>,
-    rotation: std::cell::Cell<u64>,
+    /// Cache-line-padded per-shard LCG rotation state so multi-core forward
+    /// dispatches never bounce a shared atomic cache line.
+    rotation: Box<[RotationSlot; crate::sharded::SHARD_COUNT]>,
 }
 
 struct ForwardLegQuery<'a> {
@@ -1095,7 +1538,7 @@ type ForwardLegResult = (
 
 async fn run_forward_leg(
     entry_index: usize,
-    owner: Rc<ForwardAdapter>,
+    owner: Arc<ForwardAdapter>,
     req: &ForwardLegQuery<'_>,
     cancellation: TransportCancellation,
     shared: UpstreamAttemptLedgerHandle,
@@ -1194,7 +1637,7 @@ impl ForwardCatalog {
                 config.executable,
                 ForwardInvocationSlot {
                     entry_indexes: vec![0],
-                    owners: vec![Rc::new(ForwardAdapter::new(
+                    owners: vec![Arc::new(ForwardAdapter::new(
                         config.executable,
                         config.endpoint,
                     ))],
@@ -1204,7 +1647,7 @@ impl ForwardCatalog {
         }
         Ok(Self {
             slots,
-            rotation: std::cell::Cell::new(seed),
+            rotation: Box::new(std::array::from_fn(|_| RotationSlot(AtomicU64::new(seed)))),
         })
     }
 
@@ -1238,7 +1681,7 @@ impl ForwardCatalog {
             }
         }
         let mut slots = Vec::new();
-        let mut shared: BTreeMap<(usize, usize), Rc<ForwardAdapter>> = BTreeMap::new();
+        let mut shared: BTreeMap<(usize, usize), Arc<ForwardAdapter>> = BTreeMap::new();
         for invocation in &config.forward_invocations {
             let definition = config
                 .forward_definitions
@@ -1255,7 +1698,7 @@ impl ForwardCatalog {
                     )
                 })?;
                 let owner = if let Some(owner) = shared.get(&(invocation.definition, entry_index)) {
-                    Rc::clone(owner)
+                    Arc::clone(owner)
                 } else {
                     let owner = if let Some((_, _, _, owner)) =
                         previous_owners.iter().find(|(tag, identity, target, _)| {
@@ -1265,14 +1708,14 @@ impl ForwardCatalog {
                         }) {
                         owner.clone()
                     } else {
-                        Rc::new(ForwardAdapter::new_entry(
+                        Arc::new(ForwardAdapter::new_entry(
                             invocation.executable,
                             entry_index,
                             entry.target.clone(),
                             tls_roots.clone(),
                         )?)
                     };
-                    shared.insert((invocation.definition, entry_index), Rc::clone(&owner));
+                    shared.insert((invocation.definition, entry_index), Arc::clone(&owner));
                     owner
                 };
                 invocation_owners.push(owner);
@@ -1295,19 +1738,25 @@ impl ForwardCatalog {
         };
         Ok(Self {
             slots,
-            rotation: std::cell::Cell::new(seed),
+            rotation: Box::new(std::array::from_fn(|i| {
+                RotationSlot(AtomicU64::new(
+                    seed.wrapping_add((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+                ))
+            })),
         })
     }
 
     fn rotation_start(&self, len: usize) -> usize {
-        if len == 0 {
+        if len <= 1 {
             return 0;
         }
-        let value = self.rotation.get();
-        self.rotation.set(
+        let slot = &self.rotation[crate::sharded::current_shard_index()].0;
+        let value = slot.load(Ordering::Relaxed);
+        slot.store(
             value
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407),
+            Ordering::Relaxed,
         );
         usize::try_from(value % u64::try_from(len).unwrap_or(1)).unwrap_or(0)
     }
@@ -1359,7 +1808,7 @@ impl ForwardCatalog {
             .iter()
             .flatten()
             .flat_map(|slot| slot.owners.iter())
-            .map(|owner| Rc::as_ptr(owner) as usize)
+            .map(|owner| Arc::as_ptr(owner) as usize)
             .collect::<BTreeSet<_>>();
         let mut closed = BTreeSet::new();
         for owner in self
@@ -1368,7 +1817,7 @@ impl ForwardCatalog {
             .flatten()
             .flat_map(|slot| slot.owners.iter())
         {
-            let key = Rc::as_ptr(owner) as usize;
+            let key = Arc::as_ptr(owner) as usize;
             if !preserved.contains(&key) && closed.insert(key) {
                 owner.close().await;
             }
@@ -1383,7 +1832,7 @@ impl ForwardCatalog {
             .flatten()
             .flat_map(|slot| slot.owners.iter())
         {
-            let key = Rc::as_ptr(owner) as usize;
+            let key = Arc::as_ptr(owner) as usize;
             if closed.insert(key) {
                 owner.close().await;
             }
@@ -1448,7 +1897,7 @@ impl ExchangeExecutor for ForwardCatalog {
         if selected_len <= 1 {
             let idx = selected[0];
             let entry_index = inv.entry_indexes[idx];
-            let owner = Rc::clone(&inv.owners[idx]);
+            let owner = Arc::clone(&inv.owners[idx]);
             let shared = Rc::clone(&ledger);
             let trace_id = shared.borrow().capture_trace_id();
             let slot = shared.borrow_mut().start(entry_index);
@@ -1482,8 +1931,8 @@ impl ExchangeExecutor for ForwardCatalog {
             let idx1 = selected[1];
             let entry0 = inv.entry_indexes[idx0];
             let entry1 = inv.entry_indexes[idx1];
-            let owner0 = Rc::clone(&inv.owners[idx0]);
-            let owner1 = Rc::clone(&inv.owners[idx1]);
+            let owner0 = Arc::clone(&inv.owners[idx0]);
+            let owner1 = Arc::clone(&inv.owners[idx1]);
             let scope = cancellation.child_token();
             let shared = Rc::clone(&ledger);
             let trace_id = shared.borrow().capture_trace_id();
@@ -1565,7 +2014,7 @@ impl ExchangeExecutor for ForwardCatalog {
         let scope = cancellation.child_token();
         let owners = selected[..selected_len]
             .iter()
-            .map(|&index| (inv.entry_indexes[index], Rc::clone(&inv.owners[index])))
+            .map(|&index| (inv.entry_indexes[index], Arc::clone(&inv.owners[index])))
             .collect::<Vec<_>>();
         let shared = Rc::clone(&ledger);
         let trace_id = shared.borrow().capture_trace_id();
@@ -1699,7 +2148,7 @@ impl ForwardAdapter {
                     .proxied()
                     .then(|| std::net::SocketAddr::from(([0, 0, 0, 0], target.port)))
             })
-            .map(|dial| build_owner(&target, dial, tls_roots.as_deref()).map(Rc::new))
+            .map(|dial| build_owner(&target, dial, tls_roots.as_deref()))
             .transpose()?;
         let resolver = if target.dial_addr.is_none() && !target.proxied() {
             let bootstrap = target
@@ -1722,7 +2171,7 @@ impl ForwardAdapter {
             let bootstrap_input =
                 BootstrapEndpoint::new(&bootstrap.ip().to_string(), bootstrap.port())
                     .map_err(|error| format!("invalid resolver bootstrap: {error}"))?;
-            Some(Rc::new(
+            Some(Arc::new(
                 BootstrapResolver::with_mode(
                     target_input,
                     bootstrap_input,
@@ -1741,8 +2190,9 @@ impl ForwardAdapter {
             entry_index,
             target,
             resolver,
-            owner: RefCell::new(owner),
-            active_peer: RefCell::new(initial_peer),
+            owner: crate::sharded::ShardedArc::new(owner),
+            owner_update_mu: Mutex::new(()),
+            active_peer: Mutex::new(initial_peer),
             tls_roots,
             legacy_upstream,
         })
@@ -1759,7 +2209,10 @@ impl ForwardAdapter {
     }
 
     pub(crate) fn runtime_target(&self) -> Option<String> {
-        self.active_peer.borrow().map(|address| address.to_string())
+        self.active_peer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map(|address| address.to_string())
     }
 
     #[must_use]
@@ -1811,33 +2264,47 @@ impl ForwardAdapter {
         tracker: &mut UpstreamAttemptTracker,
     ) -> Result<ExchangeResponse, UpstreamError> {
         let deadline = deadline.min(std::time::Instant::now() + self.target.query_timeout);
-        let owner = if let Some(resolver) = &self.resolver {
+        let (owner_slot, peer) = if let Some(resolver) = &self.resolver {
             let context = ExchangeContext::new(deadline, cancellation.clone());
-            let published = resolver
-                .resolve(context)
+            let published = Box::pin(resolver.resolve(context))
                 .await
                 .map_err(|_| UpstreamError::Connect)?;
             let peer = published.dial();
-            let current = self.owner.borrow().clone();
-            if self.active_peer.borrow().as_ref() != Some(&peer) || current.is_none() {
-                let next = Rc::new(
-                    build_owner(&self.target, peer, self.tls_roots.as_deref())
-                        .map_err(|_| UpstreamError::Connect)?,
-                );
-                let _previous = self.owner.borrow_mut().replace(Rc::clone(&next));
-                *self.active_peer.borrow_mut() = Some(peer);
-                next
+            let current = self.owner.get();
+            let matches_active = *self
+                .active_peer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                == Some(peer);
+            let slot = if !matches_active || current.is_none() {
+                let _update_guard = self
+                    .owner_update_mu
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let recheck = self.owner.get();
+                let mut active = self
+                    .active_peer
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if *active != Some(peer) || recheck.is_none() {
+                    let next = Arc::new(Some(
+                        build_owner(&self.target, peer, self.tls_roots.as_deref())
+                            .map_err(|_| UpstreamError::Connect)?,
+                    ));
+                    let _previous = self.owner.replace(Arc::clone(&next));
+                    *active = Some(peer);
+                    next
+                } else {
+                    recheck
+                }
             } else {
-                current.ok_or(UpstreamError::Connect)?
-            }
+                current
+            };
+            (slot, Some(peer))
         } else {
-            self.owner.borrow().clone().ok_or(UpstreamError::Connect)?
+            (self.owner.get(), self.target.dial_addr)
         };
-        let peer = if self.resolver.is_some() {
-            *self.active_peer.borrow()
-        } else {
-            self.target.dial_addr
-        };
+        let owner = owner_slot.as_ref().as_ref().ok_or(UpstreamError::Connect)?;
         let transport = match self.target.scheme {
             ForwardScheme::Udp => UpstreamTransport::Udp,
             ForwardScheme::Tcp => UpstreamTransport::Tcp,
@@ -1851,8 +2318,8 @@ impl ForwardAdapter {
     }
 
     async fn close(&self) {
-        let owner = self.owner.borrow_mut().take();
-        if let Some(owner) = owner {
+        let previous = self.owner.replace(Arc::new(None));
+        if let Some(owner) = previous.as_ref() {
             owner.close().await;
         }
         if let Some(legacy) = &self.legacy_upstream {
@@ -2168,6 +2635,177 @@ mod tests {
         assert_eq!(
             ForwardCatalog::selected_owner_indices(4, 3, first),
             vec![first, (first + 1) % 4, (first + 2) % 4]
+        );
+    }
+
+    #[test]
+    fn forward_catalog_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ForwardCatalog>();
+        assert_send_sync::<super::ForwardAdapter>();
+        assert_send_sync::<HostOptions>();
+    }
+
+    #[test]
+    fn worker_count_policy_defaults_auto_on_linux_and_respects_overrides() {
+        use super::resolve_worker_count_from;
+        // Linux auto scaling: 1–2 core routers stay at 1–2, 4–8 core scale out, >8 caps at 8.
+        assert_eq!(resolve_worker_count_from(None, None, 1, true), 1);
+        assert_eq!(resolve_worker_count_from(None, None, 2, true), 2);
+        assert_eq!(resolve_worker_count_from(None, None, 4, true), 4);
+        assert_eq!(resolve_worker_count_from(None, None, 8, true), 8);
+        assert_eq!(resolve_worker_count_from(None, None, 32, true), 8);
+        // Env var auto / 0 / invalid fall back to auto.
+        assert_eq!(resolve_worker_count_from(None, Some("auto"), 4, true), 4);
+        assert_eq!(resolve_worker_count_from(None, Some("AUTO"), 4, true), 4);
+        assert_eq!(resolve_worker_count_from(None, Some("0"), 4, true), 4);
+        assert_eq!(resolve_worker_count_from(None, Some("bogus"), 4, true), 4);
+        // Explicit env var override clamps to 1..=64.
+        assert_eq!(resolve_worker_count_from(None, Some("1"), 8, true), 1);
+        assert_eq!(resolve_worker_count_from(None, Some("12"), 4, true), 12);
+        assert_eq!(resolve_worker_count_from(None, Some("999"), 4, true), 64);
+        // Explicit HostOptions override wins over env var on Linux.
+        assert_eq!(resolve_worker_count_from(Some(3), Some("1"), 8, true), 3);
+        // Non-Linux always runs 1 worker.
+        assert_eq!(resolve_worker_count_from(None, None, 8, false), 1);
+        assert_eq!(resolve_worker_count_from(None, Some("4"), 8, false), 1);
+        assert_eq!(resolve_worker_count_from(Some(4), None, 8, false), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_worker_reuseport_serves_udp_tcp_and_shuts_down_cleanly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let udp_probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp_probe.local_addr().unwrap().port();
+        drop(udp_probe);
+        let tcp_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp_probe.local_addr().unwrap().port();
+        drop(tcp_probe);
+
+        let yaml = format!(
+            r#"log: {{level: error}}
+plugins:
+  - tag: unused_fwd
+    type: forward
+    args:
+      upstreams:
+        - addr: "udp://127.0.0.1:15999"
+  - tag: local_hosts
+    type: hosts
+    args:
+      entries:
+        - "multi.example 192.0.2.42"
+  - tag: main_cache
+    type: cache
+    args: {{size: 64}}
+  - tag: main
+    type: sequence
+    args:
+      - exec: $main_cache
+      - exec: $local_hosts
+      - exec: accept
+  - tag: udp_in
+    type: udp_server
+    args: {{entry: main, listen: "127.0.0.1:{udp_port}", enable_audit: true}}
+  - tag: tcp_in
+    type: tcp_server
+    args: {{entry: main, listen: "127.0.0.1:{tcp_port}", idle_timeout: 5, enable_audit: true}}
+"#
+        );
+        let config = crate::compile_yaml(&yaml).unwrap();
+        let host = HostAssembly::with_options(config, HostOptions::default().with_workers(4))
+            .expect("4-worker assembly");
+        host.block_on(async {
+            let bound = host.bind_host().await.expect("bind 4 workers");
+            let shutdown = atomdns_upstream_core::TransportCancellation::new();
+            let serve_task = tokio::task::spawn_local(bound.serve(shutdown.clone()));
+
+            // Send 32 UDP queries from distinct ephemeral client sockets so the
+            // kernel's SO_REUSEPORT 4-tuple hash spreads traffic across workers.
+            let query = |id: u16| -> Vec<u8> {
+                let mut q = Vec::from(id.to_be_bytes());
+                q.extend_from_slice(&[
+                    1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 5, b'm', b'u', b'l', b't', b'i', 7, b'e', b'x',
+                    b'a', b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1,
+                ]);
+                q
+            };
+            let udp_target: std::net::SocketAddr = format!("127.0.0.1:{udp_port}").parse().unwrap();
+            for i in 0..32_u16 {
+                let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let req = query(0x5000 + i);
+                sock.send_to(&req, udp_target).await.unwrap();
+                let mut buf = [0_u8; 512];
+                let (n, _) =
+                    tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
+                        .await
+                        .expect("udp reply timeout")
+                        .expect("udp recv");
+                assert_eq!(&buf[..2], &(0x5000 + i).to_be_bytes());
+                assert!(n >= 12);
+            }
+
+            // Send 16 pipelined TCP queries on 4 separate connections (4 each).
+            let tcp_target: std::net::SocketAddr = format!("127.0.0.1:{tcp_port}").parse().unwrap();
+            for conn in 0..4_u16 {
+                let mut stream = tokio::net::TcpStream::connect(tcp_target).await.unwrap();
+                let mut batch = Vec::new();
+                for j in 0..4_u16 {
+                    let q = query(0x6000 + conn * 16 + j);
+                    batch.extend_from_slice(&(q.len() as u16).to_be_bytes());
+                    batch.extend_from_slice(&q);
+                }
+                stream.write_all(&batch).await.unwrap();
+                for j in 0..4_u16 {
+                    let mut len_buf = [0_u8; 2];
+                    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut len_buf))
+                        .await
+                        .expect("tcp len timeout")
+                        .expect("tcp len");
+                    let len = usize::from(u16::from_be_bytes(len_buf));
+                    let mut body = vec![0_u8; len];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(&body[..2], &(0x6000 + conn * 16 + j).to_be_bytes());
+                }
+            }
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while host.metrics_snapshot().completed_total < 48 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("all 48 queries recorded");
+            assert_eq!(host.metrics_snapshot().completed_total, 48);
+            assert_eq!(host.metrics_snapshot().send_succeeded_total, 48);
+
+            shutdown.cancel();
+            serve_task
+                .await
+                .expect("serve join")
+                .expect("clean 4-worker shutdown");
+        });
+    }
+
+    #[test]
+    fn udp_exchange_future_stays_compact() {
+        let adapter = super::ForwardAdapter::new(
+            ExecutableId(0),
+            Endpoint::new("127.0.0.1:5353".parse().unwrap(), Transport::Udp).unwrap(),
+        );
+        let fut = adapter.exchange(
+            &[0_u8; 12],
+            Instant::now() + Duration::from_secs(1),
+            TransportCancellation::new(),
+        );
+        let size = std::mem::size_of_val(&fut);
+        // Boxing cold TCP/DoT/DoH/H3/DoQ and hostname-resolver futures keeps
+        // every inline UDP exchange leg compact (~1-3 KiB instead of >15 KiB).
+        assert!(
+            size <= 4_096,
+            "ForwardAdapter::exchange future regressed to {size} bytes (limit 4096)"
         );
     }
 }

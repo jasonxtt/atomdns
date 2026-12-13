@@ -1,5 +1,4 @@
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use atomdns_dns_core::{QueryHeader, QuestionInfo};
 use atomdns_sequence_core::{
@@ -42,14 +41,14 @@ fn fixture_exec(name: &str) -> ExecutableSpec {
 
 struct RecordingExecutor {
     label: &'static str,
-    calls: Rc<RefCell<Vec<&'static str>>>,
+    calls: Arc<Mutex<Vec<&'static str>>>,
     outcome: ExecutorOutcome,
     error: Option<ExecutorError>,
 }
 
 impl Executor for RecordingExecutor {
     fn execute(&self, _state: &mut ExecutionState) -> Result<ExecutorOutcome, ExecutorError> {
-        self.calls.borrow_mut().push(self.label);
+        self.calls.lock().unwrap().push(self.label);
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
@@ -60,14 +59,14 @@ impl Executor for RecordingExecutor {
 fn fixture(
     name: &str,
     label: &'static str,
-    calls: &Rc<RefCell<Vec<&'static str>>>,
+    calls: &Arc<Mutex<Vec<&'static str>>>,
     outcome: ExecutorOutcome,
 ) -> FixtureSpec {
     FixtureSpec::new(
         name,
         Box::new(RecordingExecutor {
             label,
-            calls: Rc::clone(calls),
+            calls: Arc::clone(calls),
             outcome,
             error: None,
         }),
@@ -77,13 +76,13 @@ fn fixture(
 fn error_fixture(
     name: &str,
     label: &'static str,
-    calls: &Rc<RefCell<Vec<&'static str>>>,
+    calls: &Arc<Mutex<Vec<&'static str>>>,
 ) -> FixtureSpec {
     FixtureSpec::new(
         name,
         Box::new(RecordingExecutor {
             label,
-            calls: Rc::clone(calls),
+            calls: Arc::clone(calls),
             outcome: ExecutorOutcome::Continue,
             error: Some(ExecutorError::new("ordinary fixture error")),
         }),
@@ -92,7 +91,7 @@ fn error_fixture(
 
 #[test]
 fn terminal_builtins_preserve_typed_results_and_stop_the_current_scope() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let accept_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -120,7 +119,7 @@ fn terminal_builtins_preserve_typed_results_and_stop_the_current_scope() {
         ),
         Ok(ExecutionCompletion::Completed)
     );
-    assert_eq!(&*calls.borrow(), &["before"]);
+    assert_eq!(&*calls.lock().unwrap(), &["before"]);
 
     let reject_program = ProgramSpec::new(
         vec![SequenceSpec::new(
@@ -174,12 +173,12 @@ fn terminal_builtins_preserve_typed_results_and_stop_the_current_scope() {
         ),
         Ok(ExecutionCompletion::Exited)
     );
-    assert_eq!(&*calls.borrow(), &["before"]);
+    assert_eq!(&*calls.lock().unwrap(), &["before"]);
 }
 
 #[test]
 fn goto_replaces_root_continuation_and_jump_resumes_it() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let goto_program = ProgramSpec::new(
         vec![
             SequenceSpec::new(
@@ -217,7 +216,7 @@ fn goto_replaces_root_continuation_and_jump_resumes_it() {
         &mut goto_control,
     )
     .expect("goto execution");
-    assert_eq!(&*calls.borrow(), &["target"]);
+    assert_eq!(&*calls.lock().unwrap(), &["target"]);
 
     let jump_program = ProgramSpec::new(
         vec![
@@ -257,7 +256,7 @@ fn goto_replaces_root_continuation_and_jump_resumes_it() {
     )
     .validate()
     .expect("valid jump program");
-    let before_jump = calls.borrow().len();
+    let before_jump = calls.lock().unwrap().len();
     let mut jump_state = state();
     let mut jump_control = ExecutionControl::with_fuel(20);
     execute(
@@ -267,12 +266,12 @@ fn goto_replaces_root_continuation_and_jump_resumes_it() {
         &mut jump_control,
     )
     .expect("jump execution");
-    assert_eq!(&calls.borrow()[before_jump..], &["target", "after-jump"]);
+    assert_eq!(&calls.lock().unwrap()[before_jump..], &["target", "after-jump"]);
 }
 
 #[test]
 fn executor_return_from_a_jumped_target_resumes_the_caller() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![
             SequenceSpec::new(
@@ -297,7 +296,7 @@ fn executor_return_from_a_jumped_target_resumes_the_caller() {
                 "fixture-return",
                 Box::new(RecordingExecutor {
                     label: "fixture-return",
-                    calls: Rc::clone(&calls),
+                    calls: Arc::clone(&calls),
                     outcome: ExecutorOutcome::Return,
                     error: None,
                 }),
@@ -321,12 +320,12 @@ fn executor_return_from_a_jumped_target_resumes_the_caller() {
     let mut state = state();
     let mut control = ExecutionControl::with_fuel(20);
     execute(&program, entry(&program), &mut state, &mut control).expect("fixture return execution");
-    assert_eq!(&*calls.borrow(), &["fixture-return", "caller-after"]);
+    assert_eq!(&*calls.lock().unwrap(), &["fixture-return", "caller-after"]);
 }
 
 #[test]
 fn jump_target_fall_through_resumes_the_caller() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![
             SequenceSpec::new(
@@ -366,12 +365,12 @@ fn jump_target_fall_through_resumes_the_caller() {
     let mut control = ExecutionControl::with_fuel(20);
     execute(&program, entry(&program), &mut state, &mut control)
         .expect("jump fall-through execution");
-    assert_eq!(&*calls.borrow(), &["target-work", "after-jump"]);
+    assert_eq!(&*calls.lock().unwrap(), &["target-work", "after-jump"]);
 }
 
 fn inline_jump_program(
     target_rules: Vec<RuleSpec>,
-    calls: &Rc<RefCell<Vec<&'static str>>>,
+    calls: &Arc<Mutex<Vec<&'static str>>>,
 ) -> atomdns_sequence_core::ValidatedProgram {
     ProgramSpec::new(
         vec![
@@ -414,7 +413,7 @@ fn inline_jump_program(
 
 #[test]
 fn inline_jump_preserves_local_continuation_and_outer_next_rule() {
-    let fall_through_calls = Rc::new(RefCell::new(Vec::new()));
+    let fall_through_calls = Arc::new(Mutex::new(Vec::new()));
     let fall_through_program = inline_jump_program(
         vec![RuleSpec::unconditional(Some(vec![fixture_exec(
             "target-work",
@@ -431,11 +430,11 @@ fn inline_jump_preserves_local_continuation_and_outer_next_rule() {
     )
     .expect("inline jump fall-through execution");
     assert_eq!(
-        &*fall_through_calls.borrow(),
+        &*fall_through_calls.lock().unwrap(),
         &["exec1", "target-work", "exec3", "outer"]
     );
 
-    let return_calls = Rc::new(RefCell::new(Vec::new()));
+    let return_calls = Arc::new(Mutex::new(Vec::new()));
     let return_program = inline_jump_program(
         vec![
             RuleSpec::unconditional(Some(vec![fixture_exec("target-work")])),
@@ -454,14 +453,14 @@ fn inline_jump_preserves_local_continuation_and_outer_next_rule() {
     )
     .expect("inline jump return execution");
     assert_eq!(
-        &*return_calls.borrow(),
+        &*return_calls.lock().unwrap(),
         &["exec1", "target-work", "exec3", "outer"]
     );
 }
 
 fn inline_terminal_program(
     terminal: ExecutableSpec,
-    calls: &Rc<RefCell<Vec<&'static str>>>,
+    calls: &Arc<Mutex<Vec<&'static str>>>,
 ) -> atomdns_sequence_core::ValidatedProgram {
     ProgramSpec::new(
         vec![SequenceSpec::new(
@@ -492,7 +491,7 @@ fn inline_terminal_program(
 
 #[test]
 fn inline_accept_and_reject_end_only_the_inline_scope() {
-    let accept_calls = Rc::new(RefCell::new(Vec::new()));
+    let accept_calls = Arc::new(Mutex::new(Vec::new()));
     let accept_program = inline_terminal_program(ExecutableSpec::Accept, &accept_calls);
     let mut accept_state = state();
     let mut accept_control = ExecutionControl::with_fuel(40);
@@ -503,10 +502,10 @@ fn inline_accept_and_reject_end_only_the_inline_scope() {
         &mut accept_control,
     )
     .expect("inline accept execution");
-    assert_eq!(&*accept_calls.borrow(), &["exec1", "outer"]);
+    assert_eq!(&*accept_calls.lock().unwrap(), &["exec1", "outer"]);
     assert_eq!(accept_state.response.synthesized_rcode(), None);
 
-    let reject_calls = Rc::new(RefCell::new(Vec::new()));
+    let reject_calls = Arc::new(Mutex::new(Vec::new()));
     let reject_program = inline_terminal_program(ExecutableSpec::default_reject(), &reject_calls);
     let mut reject_state = state();
     let mut reject_control = ExecutionControl::with_fuel(40);
@@ -517,7 +516,7 @@ fn inline_accept_and_reject_end_only_the_inline_scope() {
         &mut reject_control,
     )
     .expect("inline reject execution");
-    assert_eq!(&*reject_calls.borrow(), &["exec1", "outer"]);
+    assert_eq!(&*reject_calls.lock().unwrap(), &["exec1", "outer"]);
     assert_eq!(reject_state.response.synthesized_rcode(), Some(5));
 }
 
@@ -531,7 +530,7 @@ impl Matcher for ErrorMatcher {
 
 #[test]
 fn try_runs_normal_targets_and_propagates_matcher_and_executor_errors() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let normal_sequence_program = ProgramSpec::new(
         vec![
             SequenceSpec::new(
@@ -564,9 +563,9 @@ fn try_runs_normal_targets_and_propagates_matcher_and_executor_errors() {
         &mut normal_control,
     )
     .expect("normal try completion");
-    assert_eq!(&*calls.borrow(), &["child", "after"]);
+    assert_eq!(&*calls.lock().unwrap(), &["child", "after"]);
 
-    let error_calls = Rc::new(RefCell::new(Vec::new()));
+    let error_calls = Arc::new(Mutex::new(Vec::new()));
     let executor_error_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -596,7 +595,7 @@ fn try_runs_normal_targets_and_propagates_matcher_and_executor_errors() {
         Err(ExecutionError::Executor(ExecutorError::Failed(message)))
             if message == "ordinary fixture error"
     ));
-    assert_eq!(&*error_calls.borrow(), &["error"]);
+    assert_eq!(&*error_calls.lock().unwrap(), &["error"]);
 }
 
 #[test]
@@ -641,7 +640,7 @@ fn try_propagates_an_ordinary_matcher_error() {
 
 #[test]
 fn inline_try_normal_and_exit_continue_to_the_next_inline_item_and_outer_rule() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let normal_program = ProgramSpec::new(
         vec![
             SequenceSpec::new(
@@ -680,9 +679,9 @@ fn inline_try_normal_and_exit_continue_to_the_next_inline_item_and_outer_rule() 
         &mut normal_control,
     )
     .expect("inline normal try execution");
-    assert_eq!(&*calls.borrow(), &["exec1", "target", "exec3", "outer"]);
+    assert_eq!(&*calls.lock().unwrap(), &["exec1", "target", "exec3", "outer"]);
 
-    let exit_calls = Rc::new(RefCell::new(Vec::new()));
+    let exit_calls = Arc::new(Mutex::new(Vec::new()));
     let exit_program = ProgramSpec::new(
         vec![
             SequenceSpec::new(
@@ -720,12 +719,12 @@ fn inline_try_normal_and_exit_continue_to_the_next_inline_item_and_outer_rule() 
         &mut exit_control,
     )
     .expect("inline exit try execution");
-    assert_eq!(&*exit_calls.borrow(), &["exec1", "exec3", "outer"]);
+    assert_eq!(&*exit_calls.lock().unwrap(), &["exec1", "exec3", "outer"]);
 }
 
 #[test]
 fn inline_try_propagates_an_ordinary_error_without_running_following_items() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -756,5 +755,5 @@ fn inline_try_propagates_an_ordinary_error_without_running_following_items() {
         Err(ExecutionError::Executor(ExecutorError::Failed(message)))
             if message == "ordinary fixture error"
     ));
-    assert_eq!(&*calls.borrow(), &["exec1", "error"]);
+    assert_eq!(&*calls.lock().unwrap(), &["exec1", "error"]);
 }

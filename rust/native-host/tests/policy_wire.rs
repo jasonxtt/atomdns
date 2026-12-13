@@ -640,7 +640,7 @@ fn composition_ttl_inside_and_outside_cache_keep_distinct_stored_ttls() {
             "['a.example 192.0.2.1']",
             "127.0.0.1:19000",
             "  - tag: stored\n    type: cache\n    args: {size: 64, lazy_cache_ttl: 0}\n  - tag: child\n    type: sequence\n    args:\n      - exec: $stored\n      - exec: $local\n      - exec: accept\n",
-            HostOptions::default().with_cache_clock(std::rc::Rc::new(clock.clone())),
+            HostOptions::default().with_cache_clock(std::sync::Arc::new(clock.clone())),
         );
         let raw = query(RecordType::A, DNSClass::IN, "a.example.");
         assert_eq!(request(&host, raw.clone()).answers()[0].ttl(), 30);
@@ -765,7 +765,7 @@ fn composition_lazy_refresh_uses_same_immutable_hosts_snapshot() {
         "[]",
         "127.0.0.1:19000",
         &extra,
-        HostOptions::default().with_cache_clock(std::rc::Rc::new(clock.clone())),
+        HostOptions::default().with_cache_clock(std::sync::Arc::new(clock.clone())),
     );
     let raw = query(RecordType::A, DNSClass::IN, "a.example.");
     let server = host

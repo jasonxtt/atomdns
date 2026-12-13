@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::sharded::ShardedArc;
 
 pub const POLICY_LINE_LIMIT: usize = 64 * 1024;
 pub const POLICY_BYTES_LIMIT: usize = 64 * 1024 * 1024;
@@ -139,8 +141,8 @@ pub struct HostAddresses {
 }
 pub enum ResponsePolicy {
     CnameRemover,
-    Hosts(Rc<DomainPayload<HostAddresses>>),
-    Redirect(Rc<DomainPayload<String>>),
+    Hosts(Arc<DomainPayload<HostAddresses>>),
+    Redirect(Arc<DomainPayload<String>>),
     Ttl(TtlPolicy),
     Ecs(crate::ecs::EcsPolicy),
 }
@@ -151,38 +153,38 @@ pub struct ResponsePolicyConfig {
 }
 pub struct IpSetConfig {
     pub tag: String,
-    pub prefixes: Rc<IpListHandle>,
+    pub prefixes: Arc<IpListHandle>,
     pub(crate) management: Option<crate::managed_ip::ManagedIpSet>,
 }
 
 /// A prefix list read whole at every lookup. Fixed lists are never replaced;
 /// an `si_set` publishes a new list on a hot update, and a lookup that already
 /// took the old one finishes on it.
-pub struct IpListHandle(std::cell::RefCell<Rc<IpPrefixList>>);
+pub struct IpListHandle(ShardedArc<IpPrefixList>);
 
 impl IpListHandle {
-    pub(crate) fn new(list: Rc<IpPrefixList>) -> Self {
-        Self(std::cell::RefCell::new(list))
+    pub(crate) fn new(list: Arc<IpPrefixList>) -> Self {
+        Self(ShardedArc::from_arc(list))
     }
 
     /// True when the current list covers `address`.
     #[must_use]
     pub fn contains(&self, address: IpAddr) -> bool {
-        self.current().contains(address)
+        self.0.with(|list| list.contains(address))
     }
 
     /// True when the current list is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.current().is_empty()
+        self.0.with(IpPrefixList::is_empty)
     }
 
-    pub(crate) fn current(&self) -> Rc<IpPrefixList> {
-        Rc::clone(&self.0.borrow())
+    pub(crate) fn current(&self) -> Arc<IpPrefixList> {
+        self.0.get()
     }
 
-    pub(crate) fn publish(&self, list: Rc<IpPrefixList>) {
-        *self.0.borrow_mut() = list;
+    pub(crate) fn publish(&self, list: Arc<IpPrefixList>) {
+        let _ = self.0.replace(list);
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -687,7 +689,7 @@ pub(crate) fn ip_list(
     inline: &[String],
     files: &[PathBuf],
     path: &str,
-) -> Result<Rc<IpListHandle>, ConfigError> {
+) -> Result<Arc<IpListHandle>, ConfigError> {
     ip_list_with_inputs(inline, files, path, None)
 }
 #[derive(Clone, Debug)]
@@ -701,7 +703,7 @@ pub(crate) fn ip_list_with_inputs(
     files: &[PathBuf],
     path: &str,
     inputs: Option<&mut crate::special_groups::CandidateInputSet>,
-) -> Result<Rc<IpListHandle>, ConfigError> {
+) -> Result<Arc<IpListHandle>, ConfigError> {
     for (index, entry) in inline.iter().enumerate() {
         ip_entries(&ip_inline_field(entry), &format!("{path}.ips[{index}]"))?;
     }
@@ -720,7 +722,7 @@ pub(crate) fn ip_list_with_inputs(
         },
     )?;
     prefixes.rebuild();
-    Ok(Rc::new(IpListHandle::new(Rc::new(prefixes))))
+    Ok(Arc::new(IpListHandle::new(Arc::new(prefixes))))
 }
 
 pub(crate) fn ip_list_with_seed(
@@ -729,7 +731,7 @@ pub(crate) fn ip_list_with_seed(
     seed_text: Option<&str>,
     path: &str,
     mut inputs: Option<&mut crate::special_groups::CandidateInputSet>,
-) -> Result<(Rc<IpListHandle>, Option<SeededIpFile>), ConfigError> {
+) -> Result<(Arc<IpListHandle>, Option<SeededIpFile>), ConfigError> {
     let Some(seed) = seed_text else {
         return Ok((ip_list_with_inputs(inline, files, path, inputs)?, None));
     };
@@ -767,7 +769,7 @@ pub(crate) fn ip_list_with_seed(
         }
         seed_prefixes.rebuild();
         return Ok((
-            Rc::new(IpListHandle::new(Rc::new(seed_prefixes))),
+            Arc::new(IpListHandle::new(Arc::new(seed_prefixes))),
             Some(SeededIpFile {
                 file: target.clone(),
                 content: seed.to_owned(),
@@ -1008,7 +1010,7 @@ mod wire_tests {
             "fixture",
         )
         .unwrap();
-        let policy = ResponsePolicy::Hosts(Rc::new(rules));
+        let policy = ResponsePolicy::Hosts(Arc::new(rules));
         for (name, kind, class) in [
             ("miss.example", RecordType::A, DNSClass::IN),
             ("empty.example", RecordType::A, DNSClass::IN),

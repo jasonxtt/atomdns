@@ -7,18 +7,18 @@
 //! update and a failed replacement leaves both the file and the live matcher
 //! unchanged.
 
-use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use atomdns_matcher_core::MixMatcher;
 use atomdns_upstream_core::TransportCancellation;
+
+use crate::sharded::ShardedArc;
 
 /// Which step of the safe same-directory replacement fails.
 ///
@@ -98,14 +98,14 @@ impl Default for PersistGate {
 /// matcher built from exactly those rules.
 pub(crate) struct DomainSetGeneration {
     rules: Vec<String>,
-    matcher: Rc<MixMatcher<()>>,
+    matcher: Arc<MixMatcher<()>>,
 }
 
 impl DomainSetGeneration {
     pub(crate) fn new(rules: Vec<String>, matcher: MixMatcher<()>) -> Self {
         Self {
             rules,
-            matcher: Rc::new(matcher),
+            matcher: Arc::new(matcher),
         }
     }
 }
@@ -115,15 +115,15 @@ pub struct ManagedDomainSet {
     tag: String,
     file: PathBuf,
     source_path: String,
-    generation: RefCell<Rc<DomainSetGeneration>>,
-    fault: Cell<PersistFault>,
+    generation: ShardedArc<DomainSetGeneration>,
+    fault: Mutex<PersistFault>,
     /// Serializes one whole update (compile, persist, publish) per provider, so
     /// two updates can never interleave between the file and the generation.
     update: tokio::sync::Mutex<()>,
     /// Test-only gate that holds an update immediately before publication.
-    publish_barrier: RefCell<Option<TransportCancellation>>,
+    publish_barrier: Mutex<Option<TransportCancellation>>,
     /// Test-only gate that parks the blocking persistence step.
-    persist_gate: RefCell<Option<PersistGate>>,
+    persist_gate: Mutex<Option<PersistGate>>,
 }
 
 impl ManagedDomainSet {
@@ -138,11 +138,11 @@ impl ManagedDomainSet {
             tag,
             file,
             source_path,
-            generation: RefCell::new(Rc::new(DomainSetGeneration::new(rules, matcher))),
-            fault: Cell::new(PersistFault::None),
+            generation: ShardedArc::new(DomainSetGeneration::new(rules, matcher)),
+            fault: Mutex::new(PersistFault::None),
             update: tokio::sync::Mutex::new(()),
-            publish_barrier: RefCell::new(None),
-            persist_gate: RefCell::new(None),
+            publish_barrier: Mutex::new(None),
+            persist_gate: Mutex::new(None),
         }
     }
 
@@ -164,21 +164,21 @@ impl ManagedDomainSet {
     /// The accepted rule text of the current generation.
     #[must_use]
     pub fn rules(&self) -> Vec<String> {
-        self.generation.borrow().rules.clone()
+        self.generation.with(|current| current.rules.clone())
     }
 
     /// The number of accepted rules in the current generation.
     #[must_use]
     pub fn rule_count(&self) -> usize {
-        self.generation.borrow().matcher.len()
+        self.generation.with(|current| current.matcher.len())
     }
 
     /// True when the current generation's matcher accepts `domain`. The handle
     /// is taken once, so one evaluation always uses one whole generation.
     #[must_use]
     pub fn matches(&self, domain: &str) -> bool {
-        let generation = Rc::clone(&self.generation.borrow());
-        generation.matcher.r#match(domain).is_some()
+        self.generation
+            .with(|current| current.matcher.r#match(domain).is_some())
     }
 
     /// Persists the current generation without publishing anything new.
@@ -186,7 +186,7 @@ impl ManagedDomainSet {
         let _update = self.update.lock().await;
         let rules = self.rules();
         let file = self.file.clone();
-        let fault = self.fault.get();
+        let fault = *self.fault.lock().unwrap_or_else(PoisonError::into_inner);
         // File I/O runs on the blocking pool, never on the DNS runtime thread.
         tokio::task::spawn_blocking(move || persist_rules_atomically(&file, &rules, fault))
             .await
@@ -205,9 +205,13 @@ impl ManagedDomainSet {
     pub(crate) async fn replace(&self, values: &[String]) -> Result<usize, ManagedSetError> {
         let _update = self.update.lock().await;
         let file = self.file.clone();
-        let fault = self.fault.get();
+        let fault = *self.fault.lock().unwrap_or_else(PoisonError::into_inner);
         let values = values.to_vec();
-        let gate = self.persist_gate.borrow().clone();
+        let gate = self
+            .persist_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let (matcher, accepted) = tokio::task::spawn_blocking(move || {
             let (matcher, accepted) = compile_candidate(&values);
             if let Some(gate) = gate {
@@ -222,34 +226,46 @@ impl ManagedDomainSet {
 
         // Test-only deterministic gate. Production leaves it unset, so the only
         // work between the successful write and the swap is this check.
-        let barrier = self.publish_barrier.borrow().clone();
+        let barrier = self
+            .publish_barrier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         if let Some(barrier) = barrier {
             barrier.cancelled().await;
         }
 
         let count = accepted.len();
-        *self.generation.borrow_mut() = Rc::new(DomainSetGeneration::new(accepted, matcher));
+        let _ = self
+            .generation
+            .replace(Arc::new(DomainSetGeneration::new(accepted, matcher)));
         Ok(count)
     }
 
     /// Arms one narrow persistence failure. Only tests call this.
     #[doc(hidden)]
     pub fn inject_persist_fault(&self, fault: PersistFault) {
-        self.fault.set(fault);
+        *self.fault.lock().unwrap_or_else(PoisonError::into_inner) = fault;
     }
 
     /// Arms one test-only gate that holds an update immediately before
     /// publication until the token is cancelled. Only tests call this.
     #[doc(hidden)]
     pub fn inject_publish_barrier(&self, barrier: TransportCancellation) {
-        *self.publish_barrier.borrow_mut() = Some(barrier);
+        *self
+            .publish_barrier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(barrier);
     }
 
     /// Arms one test-only gate that parks the blocking persistence step. Only
     /// tests call this.
     #[doc(hidden)]
     pub fn inject_persist_gate(&self, gate: PersistGate) {
-        *self.persist_gate.borrow_mut() = Some(gate);
+        *self
+            .persist_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(gate);
     }
 }
 
@@ -311,11 +327,11 @@ impl std::error::Error for ManagedSetError {}
 /// generation at every evaluation.
 #[derive(Clone)]
 pub(crate) enum DomainSetHandle {
-    Fixed(Rc<MixMatcher<()>>),
-    Managed(Rc<ManagedDomainSet>),
+    Fixed(Arc<MixMatcher<()>>),
+    Managed(Arc<ManagedDomainSet>),
     /// `adguard_rule`: matches when no allow rule matches and a block rule
     /// does. A hot reload publishes a new generation.
-    Filtered(Rc<crate::rule_sources::Live<crate::config::providers::Filtered>>),
+    Filtered(Arc<crate::rule_sources::Live<crate::config::providers::Filtered>>),
 }
 
 impl DomainSetHandle {
@@ -324,8 +340,7 @@ impl DomainSetHandle {
             Self::Fixed(matcher) => matcher.r#match(domain).is_some(),
             Self::Managed(provider) => provider.matches(domain),
             Self::Filtered(live) => {
-                let set = live.get();
-                !set.allow.is_match(domain) && set.deny.is_match(domain)
+                live.with(|set| !set.allow.is_match(domain) && set.deny.is_match(domain))
             }
         }
     }
@@ -339,10 +354,7 @@ impl DomainSetHandle {
         match self {
             Self::Fixed(matcher) => matcher.len(),
             Self::Managed(provider) => provider.rule_count(),
-            Self::Filtered(live) => {
-                let set = live.get();
-                set.allow.len() + set.deny.len()
-            }
+            Self::Filtered(live) => live.with(|set| set.allow.len() + set.deny.len()),
         }
     }
 }

@@ -13,11 +13,10 @@
 //! state to the next generation in memory. See
 //! `docs/rust/contracts/native-route-learner.md`.
 
-use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use atomdns_sequence_core::{ExecutionState, ExecutorError, Matcher};
@@ -26,6 +25,7 @@ use serde::Serialize;
 
 use crate::config::providers::{append_joined, presentation_name};
 use crate::rule_sources::Reply;
+use crate::sharded::ShardedArc;
 
 /// Hard upper bound of `max_entries` (the former `domain_output` key cap).
 pub(crate) const MAX_ENTRIES_CAP: usize = 262_144;
@@ -61,11 +61,45 @@ pub(crate) struct Settings {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 enum Phase {
-    Running,
+    Running = 0,
     /// A newer generation owns the state: nothing is scheduled or written.
-    Fenced,
-    Closed,
+    Fenced = 1,
+    Closed = 2,
+}
+
+impl Phase {
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Running,
+            1 => Self::Fenced,
+            _ => Self::Closed,
+        }
+    }
+}
+
+struct SharedHandle {
+    has_entries: AtomicBool,
+    inner: Mutex<Shared>,
+}
+
+impl SharedHandle {
+    fn new(tags: Vec<String>) -> Self {
+        Self {
+            has_entries: AtomicBool::new(false),
+            inner: Mutex::new(Shared::new(tags)),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sync_empty_flag(&self, state: &Shared) {
+        self.has_entries
+            .store(state.total() > 0, Ordering::Release);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -174,34 +208,37 @@ pub struct RouteLearner {
     /// When `categories.len() <= PRECOMPUTED_CATEGORY_LIMIT`, precomputed
     /// `(tags, sources)` indexed by matched-category bitmask.
     combo_labels: Vec<(Arc<str>, Arc<str>)>,
-    shared: RefCell<Rc<RefCell<Shared>>>,
-    phase: Cell<Phase>,
-    started: Cell<bool>,
+    shared: ShardedArc<SharedHandle>,
+    phase: AtomicU8,
+    started: AtomicBool,
     /// The state came from the previous generation (nothing to load).
-    adopted: Cell<bool>,
+    adopted: AtomicBool,
     /// A newer generation took this one's state over in memory.
-    handed_over: Cell<bool>,
+    handed_over: AtomicBool,
     cancel: TransportCancellation,
-    jobs: RefCell<tokio::task::JoinSet<()>>,
+    jobs: Mutex<tokio::task::JoinSet<()>>,
     /// Display names of the `route_learn` rules (rule tag -> `label`), set while
     /// compiling; an entry's `reason` is the rule tag.
-    reason_labels: RefCell<HashMap<String, String>>,
+    reason_labels: RwLock<HashMap<String, String>>,
 }
 
 /// The compiled plugin.
 pub struct RouteLearnerConfig {
     pub tag: String,
-    pub runtime: Rc<RouteLearner>,
+    pub runtime: Arc<RouteLearner>,
 }
 
 /// The compiled `route_learn` rule dispatched as an external.
 pub struct RouteLearnConfig {
     pub tag: String,
     pub executable: atomdns_sequence_core::ExecutableId,
-    pub runtime: Rc<RouteLearn>,
+    pub runtime: Arc<RouteLearn>,
 }
 
 impl RouteLearner {
+    fn load_phase(&self) -> Phase {
+        Phase::from_u8(self.phase.load(Ordering::Acquire))
+    }
     pub(crate) fn new(tag: &str, settings: Settings) -> Self {
         let tags = settings.categories.iter().map(|c| c.tag.clone()).collect();
         let category_labels: Vec<(Arc<str>, Arc<str>)> = settings
@@ -246,14 +283,14 @@ impl RouteLearner {
             settings: Arc::new(settings),
             category_labels,
             combo_labels,
-            shared: RefCell::new(Rc::new(RefCell::new(Shared::new(tags)))),
-            phase: Cell::new(Phase::Running),
-            started: Cell::new(false),
-            adopted: Cell::new(false),
-            handed_over: Cell::new(false),
-            reason_labels: RefCell::new(HashMap::new()),
+            shared: ShardedArc::new(SharedHandle::new(tags)),
+            phase: AtomicU8::new(Phase::Running as u8),
+            started: AtomicBool::new(false),
+            adopted: AtomicBool::new(false),
+            handed_over: AtomicBool::new(false),
+            reason_labels: RwLock::new(HashMap::new()),
             cancel: TransportCancellation::new(),
-            jobs: RefCell::new(tokio::task::JoinSet::new()),
+            jobs: Mutex::new(tokio::task::JoinSet::new()),
         }
     }
 
@@ -281,78 +318,84 @@ impl RouteLearner {
     /// The learned facts of a presentation-form name (a trailing dot is
     /// ignored; compared in ASCII lower case). Expired entries are dropped.
     pub(crate) fn lookup(&self, presentation: &str) -> Option<LearnedHit> {
-        let mut buffer = [0_u8; MAX_NAME];
-        let key = normalise(presentation, &mut buffer)?;
-        let shared = self.shared.borrow();
-        let mut state = shared.borrow_mut();
-        if state.cats.iter().all(HashMap::is_empty) {
-            return None;
-        }
-        let now = state.now();
-        let mut flags = 0_u64;
-        let mut matched_mask = 0_usize;
-        let mut matched_count = 0_usize;
-        let mut first_index = 0_usize;
-        let mut overflow: Option<(String, String)> = None;
-        let use_combo = !self.combo_labels.is_empty();
-        let mut expired = 0_u64;
-        let mut touched = false;
-        for (index, spec) in self.settings.categories.iter().enumerate() {
-            if !spec.enabled {
-                continue;
+        self.shared.with(|shared| {
+            if !shared.has_entries.load(Ordering::Acquire) {
+                return None;
             }
-            let map = &mut state.cats[index];
-            let Some(entry) = map.get_mut(key) else {
-                continue;
-            };
-            if now >= u64::from(entry.last) + spec.ttl {
-                map.remove(key);
-                expired += 1;
-                continue;
+            let mut buffer = [0_u8; MAX_NAME];
+            let key = normalise(presentation, &mut buffer)?;
+            let mut state = shared.lock();
+            if state.cats.iter().all(HashMap::is_empty) {
+                shared.sync_empty_flag(&state);
+                return None;
             }
-            entry.hits = entry.hits.saturating_add(1);
-            touched = true;
-            matched_count += 1;
-            if spec.mark < 64 {
-                flags |= 1 << spec.mark;
+            let now = state.now();
+            let mut flags = 0_u64;
+            let mut matched_mask = 0_usize;
+            let mut matched_count = 0_usize;
+            let mut first_index = 0_usize;
+            let mut overflow: Option<(String, String)> = None;
+            let use_combo = !self.combo_labels.is_empty();
+            let mut expired = 0_u64;
+            let mut touched = false;
+            for (index, spec) in self.settings.categories.iter().enumerate() {
+                if !spec.enabled {
+                    continue;
+                }
+                let map = &mut state.cats[index];
+                let Some(entry) = map.get_mut(key) else {
+                    continue;
+                };
+                if now >= u64::from(entry.last) + spec.ttl {
+                    map.remove(key);
+                    expired += 1;
+                    continue;
+                }
+                entry.hits = entry.hits.saturating_add(1);
+                touched = true;
+                matched_count += 1;
+                if spec.mark < 64 {
+                    flags |= 1 << spec.mark;
+                }
+                if use_combo {
+                    matched_mask |= 1 << index;
+                } else if matched_count == 1 {
+                    first_index = index;
+                } else {
+                    let (tags, sources) = overflow.get_or_insert_with(|| {
+                        let (first_tags, first_sources) = &self.category_labels[first_index];
+                        (first_tags.to_string(), first_sources.to_string())
+                    });
+                    *tags = append_joined(tags, &spec.label);
+                    *sources = append_joined(sources, &spec.source);
+                }
             }
-            if use_combo {
-                matched_mask |= 1 << index;
+            if expired > 0 {
+                state.counters.expired += expired;
+                state.changed = true;
+                shared.sync_empty_flag(&state);
+            }
+            if touched {
+                state.hits_dirty = true;
+            }
+            if matched_count == 0 {
+                return None;
+            }
+            let (tags, sources) = if use_combo {
+                let (tags, sources) = &self.combo_labels[matched_mask];
+                (Arc::clone(tags), Arc::clone(sources))
             } else if matched_count == 1 {
-                first_index = index;
+                let (tags, sources) = &self.category_labels[first_index];
+                (Arc::clone(tags), Arc::clone(sources))
             } else {
-                let (tags, sources) = overflow.get_or_insert_with(|| {
-                    let (first_tags, first_sources) = &self.category_labels[first_index];
-                    (first_tags.to_string(), first_sources.to_string())
-                });
-                *tags = append_joined(tags, &spec.label);
-                *sources = append_joined(sources, &spec.source);
-            }
-        }
-        if expired > 0 {
-            state.counters.expired += expired;
-            state.changed = true;
-        }
-        if touched {
-            state.hits_dirty = true;
-        }
-        if matched_count == 0 {
-            return None;
-        }
-        let (tags, sources) = if use_combo {
-            let (tags, sources) = &self.combo_labels[matched_mask];
-            (Arc::clone(tags), Arc::clone(sources))
-        } else if matched_count == 1 {
-            let (tags, sources) = &self.category_labels[first_index];
-            (Arc::clone(tags), Arc::clone(sources))
-        } else {
-            let (tags, sources) = overflow.expect("multiple matches populate overflow");
-            (Arc::from(tags), Arc::from(sources))
-        };
-        Some(LearnedHit {
-            flags,
-            tags,
-            sources,
+                let (tags, sources) = overflow.expect("multiple matches populate overflow");
+                (Arc::from(tags), Arc::from(sources))
+            };
+            Some(LearnedHit {
+                flags,
+                tags,
+                sources,
+            })
         })
     }
 
@@ -362,9 +405,9 @@ impl RouteLearner {
         // A retired generation keeps learning for the queries it still runs when
         // its state moved to the next generation in memory; otherwise (saved to
         // the file already, or closed) nobody would see it.
-        match self.phase.get() {
+        match self.load_phase() {
             Phase::Running => {}
-            Phase::Fenced if self.handed_over.get() => {}
+            Phase::Fenced if self.handed_over.load(Ordering::Acquire) => {}
             _ => return,
         }
         let Some(presentation) = presentation_name(qname_wire) else {
@@ -374,52 +417,54 @@ impl RouteLearner {
         let Some(key) = normalise(&presentation, &mut buffer) else {
             return;
         };
-        let shared = self.shared.borrow();
-        let mut state = shared.borrow_mut();
-        let now = state.now();
-        let stamp = clamp_secs(now);
-        let reason = state.intern(reason);
-        for &index in categories {
-            let Some(spec) = self.settings.categories.get(index) else {
-                continue;
-            };
-            if !spec.enabled {
-                continue;
-            }
-            let live = state.cats[index]
-                .get(key)
-                .map(|entry| now < u64::from(entry.last) + spec.ttl);
-            match live {
-                Some(true) => {
-                    if let Some(entry) = state.cats[index].get_mut(key) {
-                        entry.last = stamp;
-                        entry.reason = reason;
-                    }
-                    state.counters.confirmed += 1;
-                    state.changed = true;
+        self.shared.with(|shared| {
+            let mut state = shared.lock();
+            let now = state.now();
+            let stamp = clamp_secs(now);
+            let reason = state.intern(reason);
+            for &index in categories {
+                let Some(spec) = self.settings.categories.get(index) else {
+                    continue;
+                };
+                if !spec.enabled {
                     continue;
                 }
-                Some(false) => {
-                    state.cats[index].remove(key);
-                    state.counters.expired += 1;
+                let live = state.cats[index]
+                    .get(key)
+                    .map(|entry| now < u64::from(entry.last) + spec.ttl);
+                match live {
+                    Some(true) => {
+                        if let Some(entry) = state.cats[index].get_mut(key) {
+                            entry.last = stamp;
+                            entry.reason = reason;
+                        }
+                        state.counters.confirmed += 1;
+                        state.changed = true;
+                        continue;
+                    }
+                    Some(false) => {
+                        state.cats[index].remove(key);
+                        state.counters.expired += 1;
+                    }
+                    None => {}
                 }
-                None => {}
+                if state.cats[index].len() >= spec.max_entries {
+                    make_room(&mut state, index, spec, now);
+                }
+                state.cats[index].insert(
+                    key.into(),
+                    Entry {
+                        first: stamp,
+                        last: stamp,
+                        hits: 0,
+                        reason,
+                    },
+                );
+                state.counters.learned += 1;
+                state.changed = true;
             }
-            if state.cats[index].len() >= spec.max_entries {
-                make_room(&mut state, index, spec, now);
-            }
-            state.cats[index].insert(
-                key.into(),
-                Entry {
-                    first: stamp,
-                    last: stamp,
-                    hits: 0,
-                    reason,
-                },
-            );
-            state.counters.learned += 1;
-            state.changed = true;
-        }
+            shared.sync_empty_flag(&state);
+        });
     }
 
     /// Removes every expired entry; returns how many.
@@ -442,23 +487,27 @@ impl RouteLearner {
     /// Loads the state file (unless the previous generation handed its state
     /// over) and starts the periodic writer. Called when the host (or a newly
     /// installed view) starts serving.
-    pub(crate) fn start(self: &Rc<Self>) {
-        if self.started.replace(true) || self.phase.get() != Phase::Running {
+    pub(crate) fn start(self: &Arc<Self>) {
+        if self.started.swap(true, Ordering::AcqRel) || self.load_phase() != Phase::Running {
             return;
         }
-        if !self.adopted.get() {
+        if !self.adopted.load(Ordering::Acquire) {
             self.load();
         }
-        let this = Rc::clone(self);
-        self.jobs.borrow_mut().spawn_local(async move {
-            this.run().await;
-        });
+        let this = Arc::clone(self);
+        self.jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spawn_local(async move {
+                this.run().await;
+            });
     }
 
     /// Names a `route_learn` rule for display (`reason_label` of its entries).
     pub(crate) fn set_reason_label(&self, rule: &str, label: &str) {
         self.reason_labels
-            .borrow_mut()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(rule.to_owned(), label.to_owned());
     }
 
@@ -475,9 +524,9 @@ impl RouteLearner {
         {
             return false;
         }
-        *self.shared.borrow_mut() = Rc::clone(&previous.shared.borrow());
-        self.adopted.set(true);
-        previous.handed_over.set(true);
+        let _ = self.shared.replace(previous.shared.get());
+        self.adopted.store(true, Ordering::Release);
+        previous.handed_over.store(true, Ordering::Release);
         self.trim_to_capacity();
         true
     }
@@ -485,41 +534,44 @@ impl RouteLearner {
     /// Keeps the most recently confirmed names of a category that holds more
     /// than its capacity (a settings change lowered `max_entries`).
     fn trim_to_capacity(&self) {
-        let shared = self.shared.borrow();
-        let mut state = shared.borrow_mut();
-        for (index, spec) in self.settings.categories.iter().enumerate() {
-            let len = state.cats[index].len();
-            if len <= spec.max_entries {
-                continue;
-            }
-            let mut lasts: Vec<u32> = state.cats[index].values().map(|entry| entry.last).collect();
-            lasts.sort_unstable_by(|a, b| b.cmp(a));
-            let cutoff = lasts[spec.max_entries - 1];
-            state.cats[index].retain(|_, entry| entry.last >= cutoff);
-            let mut excess = state.cats[index].len().saturating_sub(spec.max_entries);
-            state.cats[index].retain(|_, entry| {
-                if excess > 0 && entry.last == cutoff {
-                    excess -= 1;
-                    false
-                } else {
-                    true
+        self.shared.with(|shared| {
+            let mut state = shared.lock();
+            for (index, spec) in self.settings.categories.iter().enumerate() {
+                let len = state.cats[index].len();
+                if len <= spec.max_entries {
+                    continue;
                 }
-            });
-            let removed = len - state.cats[index].len();
-            state.counters.evicted += removed as u64;
-            state.changed = true;
-        }
+                let mut lasts: Vec<u32> =
+                    state.cats[index].values().map(|entry| entry.last).collect();
+                lasts.sort_unstable_by(|a, b| b.cmp(a));
+                let cutoff = lasts[spec.max_entries - 1];
+                state.cats[index].retain(|_, entry| entry.last >= cutoff);
+                let mut excess = state.cats[index].len().saturating_sub(spec.max_entries);
+                state.cats[index].retain(|_, entry| {
+                    if excess > 0 && entry.last == cutoff {
+                        excess -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let removed = len - state.cats[index].len();
+                state.counters.evicted += removed as u64;
+                state.changed = true;
+            }
+            shared.sync_empty_flag(&state);
+        });
     }
 
     /// A newer generation takes over: stop scheduling. Unless it adopted the
     /// state in memory, save it synchronously so the new generation loads it.
     pub(crate) fn fence(&self) {
-        if self.phase.get() != Phase::Running {
+        if self.load_phase() != Phase::Running {
             return;
         }
-        self.phase.set(Phase::Fenced);
+        self.phase.store(Phase::Fenced as u8, Ordering::Release);
         self.cancel.cancel();
-        if self.started.get() && !self.handed_over.get() {
+        if self.started.load(Ordering::Acquire) && !self.handed_over.load(Ordering::Acquire) {
             let (rows, seq) = self.snapshot(true);
             if let Err(error) = self.persist_now(&rows, seq) {
                 crate::diag::error_line!("{}: final save failed: {error}", self.tag);
@@ -530,16 +582,17 @@ impl RouteLearner {
     /// Stops the writer and, unless a newer generation took over, saves once
     /// more.
     pub(crate) async fn close(&self) {
-        let was = self.phase.replace(Phase::Closed);
+        let was = Phase::from_u8(self.phase.swap(Phase::Closed as u8, Ordering::AcqRel));
         self.cancel.cancel();
-        let mut jobs = std::mem::take(&mut *self.jobs.borrow_mut());
+        let mut jobs = std::mem::take(
+            &mut *self.jobs.lock().unwrap_or_else(PoisonError::into_inner),
+        );
         while jobs.join_next().await.is_some() {}
-        if was == Phase::Running && self.started.get() {
-            let wanted = {
-                let shared = self.shared.borrow();
-                let state = shared.borrow();
+        if was == Phase::Running && self.started.load(Ordering::Acquire) {
+            let wanted = self.shared.with(|shared| {
+                let state = shared.lock();
                 state.changed || state.hits_dirty
-            };
+            });
             if wanted {
                 if let Err(error) = self.write(true).await {
                     crate::diag::error_line!("{}: final save failed: {error}", self.tag);
@@ -548,7 +601,7 @@ impl RouteLearner {
         }
     }
 
-    async fn run(self: Rc<Self>) {
+    async fn run(self: Arc<Self>) {
         let period = self.settings.write_interval;
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -558,12 +611,12 @@ impl RouteLearner {
                 () = self.cancel.cancelled() => return,
                 _ = ticker.tick() => {}
             }
-            {
-                let shared = self.shared.borrow();
-                let mut state = shared.borrow_mut();
+            self.shared.with(|shared| {
+                let mut state = shared.lock();
                 let now = state.now();
                 self.sweep(&mut state, now);
-            }
+                shared.sync_empty_flag(&state);
+            });
             if let Err(error) = self.write(false).await {
                 crate::diag::error_line!("{}: periodic write failed: {error}", self.tag);
             }
@@ -574,75 +627,79 @@ impl RouteLearner {
 
     /// Rows of the live (unexpired) entries, and the next write number.
     fn snapshot(&self, reset: bool) -> (Vec<Row>, u64) {
-        let shared = self.shared.borrow();
-        let mut state = shared.borrow_mut();
-        let now = state.now();
-        self.sweep(&mut state, now);
-        let mut rows = Vec::with_capacity(state.total());
-        for (index, map) in state.cats.iter().enumerate() {
-            for (name, entry) in map {
-                rows.push(Row {
-                    category: index,
-                    name: name.to_string(),
-                    first: entry.first,
-                    last: entry.last,
-                    hits: entry.hits,
-                    reason: state.reason(entry.reason).to_owned(),
-                });
+        self.shared.with(|shared| {
+            let mut state = shared.lock();
+            let now = state.now();
+            self.sweep(&mut state, now);
+            shared.sync_empty_flag(&state);
+            let mut rows = Vec::with_capacity(state.total());
+            for (index, map) in state.cats.iter().enumerate() {
+                for (name, entry) in map {
+                    rows.push(Row {
+                        category: index,
+                        name: name.to_string(),
+                        first: entry.first,
+                        last: entry.last,
+                        hits: entry.hits,
+                        reason: state.reason(entry.reason).to_owned(),
+                    });
+                }
             }
-        }
-        if reset {
-            state.changed = false;
-            state.hits_dirty = false;
-        }
-        state.seq += 1;
-        (rows, state.seq)
+            if reset {
+                state.changed = false;
+                state.hits_dirty = false;
+            }
+            state.seq += 1;
+            (rows, state.seq)
+        })
     }
 
     fn persist_now(&self, rows: &[Row], seq: u64) -> Result<(), String> {
-        let last = Arc::clone(&self.shared.borrow().borrow().last_written);
+        let last = self
+            .shared
+            .with(|shared| Arc::clone(&shared.lock().last_written));
         persist(&self.settings, &last, seq, rows)
     }
 
     /// One write: snapshot on this thread, file on the blocking pool. Without
     /// `force` nothing is written unless an entry changed.
     async fn write(&self, force: bool) -> Result<(), String> {
-        {
-            let shared = self.shared.borrow();
-            let state = shared.borrow();
-            if !force && !state.changed {
-                return Ok(());
-            }
+        let skip = self.shared.with(|shared| !force && !shared.lock().changed);
+        if skip {
+            return Ok(());
         }
         let (rows, seq) = self.snapshot(true);
         let entries = rows.len();
         let settings = Arc::clone(&self.settings);
-        let last = Arc::clone(&self.shared.borrow().borrow().last_written);
+        let last = self
+            .shared
+            .with(|shared| Arc::clone(&shared.lock().last_written));
         let outcome = tokio::task::spawn_blocking(move || persist(&settings, &last, seq, &rows))
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
-        let shared = self.shared.borrow();
-        let mut state = shared.borrow_mut();
-        let at = state.now();
-        match &outcome {
-            Ok(()) => {
-                state.last_write = Some(WriteInfo {
-                    at,
-                    entries,
-                    error: None,
-                });
+        self.shared.with(|shared| {
+            let mut state = shared.lock();
+            let at = state.now();
+            match &outcome {
+                Ok(()) => {
+                    state.last_write = Some(WriteInfo {
+                        at,
+                        entries,
+                        error: None,
+                    });
+                }
+                Err(error) => {
+                    // Retry at the next tick; the in-memory state is untouched.
+                    state.changed = true;
+                    state.last_write = Some(WriteInfo {
+                        at,
+                        entries,
+                        error: Some(error.clone()),
+                    });
+                }
             }
-            Err(error) => {
-                // Retry at the next tick; the in-memory state is untouched.
-                state.changed = true;
-                state.last_write = Some(WriteInfo {
-                    at,
-                    entries,
-                    error: Some(error.clone()),
-                });
-            }
-        }
+        });
         outcome
     }
 
@@ -676,49 +733,51 @@ impl RouteLearner {
         else {
             return;
         };
-        let shared = self.shared.borrow();
-        let mut state = shared.borrow_mut();
-        let now = state.now();
-        for (index, spec) in self.settings.categories.iter().enumerate() {
-            let Some(rows) = categories
-                .get(&spec.tag)
-                .and_then(serde_json::Value::as_array)
-            else {
-                continue;
-            };
-            let mut loaded: Vec<(Box<str>, Entry)> = Vec::new();
-            for row in rows {
-                let Some(row) = row.as_array() else { continue };
-                let (Some(name), Some(first), Some(last), Some(hits), Some(reason)) = (
-                    row.first().and_then(serde_json::Value::as_str),
-                    row.get(1).and_then(serde_json::Value::as_u64),
-                    row.get(2).and_then(serde_json::Value::as_u64),
-                    row.get(3).and_then(serde_json::Value::as_u64),
-                    row.get(4).and_then(serde_json::Value::as_str),
-                ) else {
+        self.shared.with(|shared| {
+            let mut state = shared.lock();
+            let now = state.now();
+            for (index, spec) in self.settings.categories.iter().enumerate() {
+                let Some(rows) = categories
+                    .get(&spec.tag)
+                    .and_then(serde_json::Value::as_array)
+                else {
                     continue;
                 };
-                let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
-                if name.is_empty() || name.len() > MAX_NAME || now >= last + spec.ttl {
-                    continue;
+                let mut loaded: Vec<(Box<str>, Entry)> = Vec::new();
+                for row in rows {
+                    let Some(row) = row.as_array() else { continue };
+                    let (Some(name), Some(first), Some(last), Some(hits), Some(reason)) = (
+                        row.first().and_then(serde_json::Value::as_str),
+                        row.get(1).and_then(serde_json::Value::as_u64),
+                        row.get(2).and_then(serde_json::Value::as_u64),
+                        row.get(3).and_then(serde_json::Value::as_u64),
+                        row.get(4).and_then(serde_json::Value::as_str),
+                    ) else {
+                        continue;
+                    };
+                    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+                    if name.is_empty() || name.len() > MAX_NAME || now >= last + spec.ttl {
+                        continue;
+                    }
+                    let reason = state.intern(reason);
+                    loaded.push((
+                        name.into_boxed_str(),
+                        Entry {
+                            first: clamp_secs(first),
+                            last: clamp_secs(last),
+                            hits: u32::try_from(hits).unwrap_or(u32::MAX),
+                            reason,
+                        },
+                    ));
                 }
-                let reason = state.intern(reason);
-                loaded.push((
-                    name.into_boxed_str(),
-                    Entry {
-                        first: clamp_secs(first),
-                        last: clamp_secs(last),
-                        hits: u32::try_from(hits).unwrap_or(u32::MAX),
-                        reason,
-                    },
-                ));
+                if loaded.len() > spec.max_entries {
+                    loaded.sort_by_key(|loaded| std::cmp::Reverse(loaded.1.last));
+                    loaded.truncate(spec.max_entries);
+                }
+                state.cats[index].extend(loaded);
             }
-            if loaded.len() > spec.max_entries {
-                loaded.sort_by_key(|loaded| std::cmp::Reverse(loaded.1.last));
-                loaded.truncate(spec.max_entries);
-            }
-            state.cats[index].extend(loaded);
-        }
+            shared.sync_empty_flag(&state);
+        });
     }
 
     // ----- HTTP ------------------------------------------------------------------------
@@ -746,18 +805,20 @@ impl RouteLearner {
                 501,
                 "restart is not supported by this host; restart the service instead\n",
             ),
-            (Some(_), _) if self.phase.get() != Phase::Running || !self.started.get() => {
+            (Some(_), _)
+                if self.load_phase() != Phase::Running || !self.started.load(Ordering::Acquire) =>
+            {
                 text(503, "host is applying configuration\n")
             }
             (Some(index), "flush") => {
-                {
-                    let shared = self.shared.borrow();
-                    let mut state = shared.borrow_mut();
+                self.shared.with(|shared| {
+                    let mut state = shared.lock();
                     let cleared = state.cats[index].len() as u64;
                     state.cats[index] = HashMap::new();
                     state.counters.flushed += cleared;
                     state.changed = true;
-                }
+                    shared.sync_empty_flag(&state);
+                });
                 match self.write(true).await {
                     Ok(()) => reply(200, Some(TEXT), b"domain_output flushed".to_vec()),
                     Err(error) => text(500, &format!("{error}\n")),
@@ -773,17 +834,18 @@ impl RouteLearner {
     /// Live (unexpired) rows of a category filtered by a lower-case substring.
     fn rows(&self, index: usize, search: &str) -> Vec<(Box<str>, Entry)> {
         let spec = &self.settings.categories[index];
-        let shared = self.shared.borrow();
-        let state = shared.borrow();
-        let now = state.now();
-        state.cats[index]
-            .iter()
-            .filter(|(name, entry)| {
-                now < u64::from(entry.last) + spec.ttl
-                    && (search.is_empty() || name.contains(search))
-            })
-            .map(|(name, entry)| (name.clone(), *entry))
-            .collect()
+        self.shared.with(|shared| {
+            let state = shared.lock();
+            let now = state.now();
+            state.cats[index]
+                .iter()
+                .filter(|(name, entry)| {
+                    now < u64::from(entry.last) + spec.ttl
+                        && (search.is_empty() || name.contains(search))
+                })
+                .map(|(name, entry)| (name.clone(), *entry))
+                .collect()
+        })
     }
 
     fn show(&self, index: usize, query: &str) -> Reply {
@@ -859,29 +921,32 @@ impl RouteLearner {
                 .then_with(|| a.0.cmp(&b.0))
                 .then_with(|| a.1.cmp(&b.1))
         });
-        let shared = self.shared.borrow();
-        let state = shared.borrow();
-        let labels = self.reason_labels.borrow();
-        let entries: Vec<serde_json::Value> = rows
-            .iter()
-            .skip(offset)
-            .take(limit)
-            .map(|(index, name, entry)| {
-                let spec = &self.settings.categories[*index];
-                serde_json::json!({
-                    "category": spec.tag,
-                    "conclusion": spec.label,
-                    "mark": spec.mark,
-                    "name": &**name,
-                    "reason": state.reason(entry.reason),
-                    "reason_label": labels.get(state.reason(entry.reason)).map_or("", String::as_str),
-                    "first_confirmed": rfc3339(u64::from(entry.first)),
-                    "last_confirmed": rfc3339(u64::from(entry.last)),
-                    "expires_at": rfc3339(u64::from(entry.last) + spec.ttl),
-                    "hits": entry.hits,
+        let entries: Vec<serde_json::Value> = self.shared.with(|shared| {
+            let state = shared.lock();
+            let labels = self
+                .reason_labels
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            rows.iter()
+                .skip(offset)
+                .take(limit)
+                .map(|(index, name, entry)| {
+                    let spec = &self.settings.categories[*index];
+                    serde_json::json!({
+                        "category": spec.tag,
+                        "conclusion": spec.label,
+                        "mark": spec.mark,
+                        "name": &**name,
+                        "reason": state.reason(entry.reason),
+                        "reason_label": labels.get(state.reason(entry.reason)).map_or("", String::as_str),
+                        "first_confirmed": rfc3339(u64::from(entry.first)),
+                        "last_confirmed": rfc3339(u64::from(entry.last)),
+                        "expires_at": rfc3339(u64::from(entry.last) + spec.ttl),
+                        "hits": entry.hits,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        });
         let body = serde_json::to_vec(&serde_json::json!({ "total": total, "entries": entries }))
             .unwrap_or_default();
         let mut response = reply(200, Some(JSON), body);
@@ -893,48 +958,49 @@ impl RouteLearner {
     }
 
     fn status(&self) -> Reply {
-        let shared = self.shared.borrow();
-        let state = shared.borrow();
-        let categories: Vec<serde_json::Value> = self
-            .settings
-            .categories
-            .iter()
-            .enumerate()
-            .map(|(index, spec)| {
-                serde_json::json!({
-                    "tag": spec.tag,
-                    "label": spec.label,
-                    "mark": spec.mark,
-                    "enabled": spec.enabled,
-                    "entries": state.cats[index].len(),
-                    "max_entries": spec.max_entries,
-                    "ttl_seconds": spec.ttl,
+        self.shared.with(|shared| {
+            let state = shared.lock();
+            let categories: Vec<serde_json::Value> = self
+                .settings
+                .categories
+                .iter()
+                .enumerate()
+                .map(|(index, spec)| {
+                    serde_json::json!({
+                        "tag": spec.tag,
+                        "label": spec.label,
+                        "mark": spec.mark,
+                        "enabled": spec.enabled,
+                        "entries": state.cats[index].len(),
+                        "max_entries": spec.max_entries,
+                        "ttl_seconds": spec.ttl,
+                    })
                 })
-            })
-            .collect();
-        let last_write = state.last_write.as_ref().map(|info| {
-            serde_json::json!({
-                "at": rfc3339(info.at),
-                "entries": info.entries,
-                "error": info.error,
-            })
-        });
-        let counters = state.counters;
-        let body = serde_json::to_vec(&serde_json::json!({
-            "file": self.settings.file.display().to_string(),
-            "write_interval_seconds": self.settings.write_interval.as_secs(),
-            "categories": categories,
-            "counters": {
-                "learned": counters.learned,
-                "confirmed": counters.confirmed,
-                "expired": counters.expired,
-                "evicted": counters.evicted,
-                "flushed": counters.flushed,
-            },
-            "last_write": last_write,
-        }))
-        .unwrap_or_default();
-        reply(200, Some(JSON), body)
+                .collect();
+            let last_write = state.last_write.as_ref().map(|info| {
+                serde_json::json!({
+                    "at": rfc3339(info.at),
+                    "entries": info.entries,
+                    "error": info.error,
+                })
+            });
+            let counters = state.counters;
+            let body = serde_json::to_vec(&serde_json::json!({
+                "file": self.settings.file.display().to_string(),
+                "write_interval_seconds": self.settings.write_interval.as_secs(),
+                "categories": categories,
+                "counters": {
+                    "learned": counters.learned,
+                    "confirmed": counters.confirmed,
+                    "expired": counters.expired,
+                    "evicted": counters.evicted,
+                    "flushed": counters.flushed,
+                },
+                "last_write": last_write,
+            }))
+            .unwrap_or_default();
+            reply(200, Some(JSON), body)
+        })
     }
 
     // ----- test access -----------------------------------------------------------------
@@ -942,7 +1008,9 @@ impl RouteLearner {
     /// Test access: pretend `seconds` more have passed.
     #[doc(hidden)]
     pub fn advance_clock(&self, seconds: i64) {
-        self.shared.borrow().borrow_mut().clock_shift += seconds;
+        self.shared.with(|shared| {
+            shared.lock().clock_shift += seconds;
+        });
     }
 
     /// Test access: the live entries of a category (name, hits).
@@ -966,7 +1034,7 @@ impl RouteLearner {
 /// query name in its categories.
 pub struct RouteLearn {
     pub tag: String,
-    learner: Rc<RouteLearner>,
+    learner: Arc<RouteLearner>,
     categories: Vec<usize>,
     /// The rule's tag, stored with every entry it confirms.
     reason: Box<str>,
@@ -977,7 +1045,7 @@ pub struct RouteLearn {
 impl RouteLearn {
     pub(crate) fn new(
         tag: &str,
-        learner: Rc<RouteLearner>,
+        learner: Arc<RouteLearner>,
         categories: Vec<usize>,
         when: Vec<(Box<dyn Matcher>, bool)>,
     ) -> Self {
@@ -1209,8 +1277,8 @@ mod tests {
         }
     }
 
-    fn learner(file: PathBuf, categories: Vec<CategorySpec>) -> Rc<RouteLearner> {
-        Rc::new(RouteLearner::new(
+    fn learner(file: PathBuf, categories: Vec<CategorySpec>) -> Arc<RouteLearner> {
+        Arc::new(RouteLearner::new(
             "learner",
             Settings {
                 target_mapper: "m".to_owned(),
@@ -1221,7 +1289,7 @@ mod tests {
         ))
     }
 
-    fn two(file: PathBuf) -> Rc<RouteLearner> {
+    fn two(file: PathBuf) -> Arc<RouteLearner> {
         learner(
             file,
             vec![
@@ -1388,7 +1456,7 @@ mod tests {
         for name in ["a.example", "b.example"] {
             old.learn(&[1], "rule", &wire(name));
         }
-        old.shared.borrow().borrow_mut().clock_shift = 5;
+        old.shared.with(|shared| shared.lock().clock_shift = 5);
         for name in ["c.example", "d.example"] {
             old.learn(&[1], "rule", &wire(name));
         }

@@ -31,7 +31,7 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -184,11 +184,38 @@ impl RandomBytes {
     }
 }
 
-/// The per-upstream UDP socket pool. Its state is allocated on first use, so
-/// an owner that never runs a UDP exchange (a TCP owner, for one) carries only
-/// a pointer-sized empty slot.
-pub(crate) struct Pool {
-    inner: Mutex<Option<Box<PoolInner>>>,
+/// Number of dedicated per-worker Tokio runtime shards before falling back to
+/// the shared overflow shard. Keeps every `SO_REUSEPORT` worker's upstream UDP
+/// sockets, receive tasks, mutexes, and RTT estimator completely worker-local
+/// (zero cross-core lock contention, zero cross-thread wakes, zero cross-heap
+/// allocator churn).
+const MAX_RUNTIME_SHARDS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct PoolConfig {
+    active: usize,
+    lifetime: Duration,
+    max_exchanges: usize,
+    #[cfg(test)]
+    retransmit_override: Option<(Duration, usize)>,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            active: ACTIVE_SOCKETS,
+            lifetime: SOCKET_LIFETIME,
+            max_exchanges: EXCHANGES_PER_SOCKET,
+            #[cfg(test)]
+            retransmit_override: None,
+        }
+    }
+}
+
+/// One worker-local UDP socket pool shard bound to a single Tokio runtime.
+#[repr(align(64))]
+struct WorkerPool {
+    inner: Mutex<PoolInner>,
     /// Exponential moving average of healthy first-attempt RTT in
     /// microseconds; `0` means no sample has been recorded yet.
     ewma_rtt_us: AtomicU64,
@@ -197,64 +224,28 @@ pub(crate) struct Pool {
     consecutive_retransmits: AtomicU32,
 }
 
-struct PoolInner {
-    sockets: Vec<PooledSocket>,
-    random: RandomBytes,
-    active: usize,
-    lifetime: Duration,
-    max_exchanges: usize,
-    /// Sockets opened over the pool's life, for rotation tests.
-    #[cfg(test)]
-    opened: usize,
-    /// Optional `(initial_delay, max_retries)` override for deterministic tests.
-    #[cfg(test)]
-    retransmit_override: Option<(Duration, usize)>,
-}
-
-/// The pool's view of one socket. Only the receive task and the leases of
-/// in-flight exchanges hold the socket strongly, so it closes as soon as the
-/// task has ended and the last exchange on it is gone.
-struct PooledSocket {
-    shared: Weak<Shared>,
-    reader: JoinHandle<()>,
-    /// Cancelled when the receive task ends, however it ends (aborted or
-    /// dropped by a runtime shutdown included).
-    done: CancellationToken,
-}
-
-impl PooledSocket {
-    /// The socket, if it still takes new exchanges.
-    fn accepting(&self) -> Option<Arc<Shared>> {
-        self.shared.upgrade().filter(|shared| shared.accepting())
-    }
-}
-
-impl Pool {
-    pub(crate) const fn new() -> Self {
+impl WorkerPool {
+    fn new(cfg: PoolConfig) -> Self {
         Self {
-            inner: Mutex::new(None),
+            inner: Mutex::new(PoolInner {
+                sockets: Vec::new(),
+                random: RandomBytes::new(),
+                active: cfg.active,
+                lifetime: cfg.lifetime,
+                max_exchanges: cfg.max_exchanges,
+                #[cfg(test)]
+                opened: 0,
+                #[cfg(test)]
+                retransmit_override: cfg.retransmit_override,
+            }),
             ewma_rtt_us: AtomicU64::new(0),
             consecutive_retransmits: AtomicU32::new(0),
         }
     }
 
-    /// Runs `f` on the pool state under its lock, creating the state first.
-    fn with<R>(&self, f: impl FnOnce(&mut PoolInner) -> R) -> R {
+    fn lease(&self, peer: SocketAddr, owner: &TransportCancellation) -> io::Result<Lease> {
         let mut inner = lock(&self.inner);
-        let inner = inner.get_or_insert_with(|| {
-            Box::new(PoolInner {
-                sockets: Vec::new(),
-                random: RandomBytes::new(),
-                active: ACTIVE_SOCKETS,
-                lifetime: SOCKET_LIFETIME,
-                max_exchanges: EXCHANGES_PER_SOCKET,
-                #[cfg(test)]
-                opened: 0,
-                #[cfg(test)]
-                retransmit_override: None,
-            })
-        });
-        f(inner)
+        Pool::lease_in(&mut inner, peer, owner)
     }
 
     /// Returns `(initial_delay, max_retries)` for the next UDP exchange.
@@ -270,7 +261,7 @@ impl Pool {
     /// honouring any test-only override.
     #[cfg(test)]
     fn retransmit_policy(&self) -> (Duration, usize) {
-        let override_policy = self.with(|inner| inner.retransmit_override);
+        let override_policy = lock(&self.inner).retransmit_override;
         override_policy.unwrap_or_else(|| {
             (
                 initial_retransmit_delay(self.ewma_rtt_us.load(Ordering::Relaxed)),
@@ -279,7 +270,7 @@ impl Pool {
         })
     }
 
-    /// Updates the upstream's RTT estimator on a validated response.
+    /// Updates this shard's RTT estimator on a validated response.
     ///
     /// Follows Karn's algorithm: healthy first-attempt replies (`retransmits ==
     /// 0`) feed the 7/8 EWMA directly; isolated retransmitted replies are
@@ -324,13 +315,122 @@ impl Pool {
             }
         }
     }
+}
 
-    /// Leases a socket and a fresh ID for one exchange.
-    ///
-    /// A socket that cannot be opened is tolerated while another socket still
-    /// takes exchanges; with none left the open error is returned.
-    fn lease(&self, peer: SocketAddr, owner: &TransportCancellation) -> io::Result<Lease> {
-        self.with(|inner| Self::lease_in(inner, peer, owner))
+struct ShardedPool {
+    config: Mutex<PoolConfig>,
+    shards: [OnceLock<(tokio::runtime::Id, WorkerPool)>; MAX_RUNTIME_SHARDS],
+    overflow: OnceLock<WorkerPool>,
+}
+
+impl ShardedPool {
+    fn new() -> Self {
+        Self {
+            config: Mutex::new(PoolConfig::default()),
+            shards: std::array::from_fn(|_| OnceLock::new()),
+            overflow: OnceLock::new(),
+        }
+    }
+
+    fn for_each_worker(&self, mut f: impl FnMut(&WorkerPool)) {
+        for slot in &self.shards {
+            if let Some((_, worker)) = slot.get() {
+                f(worker);
+            } else {
+                break;
+            }
+        }
+        if let Some(worker) = self.overflow.get() {
+            f(worker);
+        }
+    }
+}
+
+/// The per-upstream UDP socket pool. Its state is allocated on first use, so
+/// an owner that never runs a UDP exchange (a TCP owner, for one) carries only
+/// a pointer-sized empty slot. When multiple `SO_REUSEPORT` workers share one
+/// upstream, each Tokio runtime gets its own isolated [`WorkerPool`] shard so
+/// sockets and receive tasks never cross worker threads.
+pub(crate) struct Pool {
+    sharded: OnceLock<Box<ShardedPool>>,
+}
+
+struct PoolInner {
+    sockets: Vec<PooledSocket>,
+    random: RandomBytes,
+    active: usize,
+    lifetime: Duration,
+    max_exchanges: usize,
+    /// Sockets opened over the pool's life, for rotation tests.
+    #[cfg(test)]
+    opened: usize,
+    /// Optional `(initial_delay, max_retries)` override for deterministic tests.
+    #[cfg(test)]
+    retransmit_override: Option<(Duration, usize)>,
+}
+
+/// The pool's view of one socket. Only the receive task and the leases of
+/// in-flight exchanges hold the socket strongly, so it closes as soon as the
+/// task has ended and the last exchange on it is gone.
+struct PooledSocket {
+    shared: Weak<Shared>,
+    reader: JoinHandle<()>,
+    /// Cancelled when the receive task ends, however it ends (aborted or
+    /// dropped by a runtime shutdown included).
+    done: CancellationToken,
+}
+
+impl PooledSocket {
+    /// The socket, if it still takes new exchanges.
+    fn accepting(&self) -> Option<Arc<Shared>> {
+        self.shared.upgrade().filter(|shared| shared.accepting())
+    }
+}
+
+impl Pool {
+    pub(crate) const fn new() -> Self {
+        Self {
+            sharded: OnceLock::new(),
+        }
+    }
+
+    fn sharded(&self) -> &ShardedPool {
+        self.sharded
+            .get_or_init(|| Box::new(ShardedPool::new()))
+            .as_ref()
+    }
+
+    /// Returns the worker-local shard for the calling Tokio runtime, creating
+    /// it once under `config` on the worker's first UDP exchange.
+    fn current_shard(&self) -> &WorkerPool {
+        let sharded = self.sharded();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let rt_id = handle.id();
+            for slot in &sharded.shards {
+                if let Some((id, worker)) = slot.get() {
+                    if *id == rt_id {
+                        return worker;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let cfg = *lock(&sharded.config);
+            for slot in &sharded.shards {
+                if let Some((id, worker)) = slot.get() {
+                    if *id == rt_id {
+                        return worker;
+                    }
+                } else {
+                    let (_, worker) = slot.get_or_init(|| (rt_id, WorkerPool::new(cfg)));
+                    return worker;
+                }
+            }
+        }
+        sharded.overflow.get_or_init(|| {
+            let cfg = *lock(&sharded.config);
+            WorkerPool::new(cfg)
+        })
     }
 
     fn lease_in(
@@ -386,44 +486,50 @@ impl Pool {
         Err(open_error.unwrap_or_else(|| io::Error::other("no usable upstream UDP socket")))
     }
 
-    /// Waits for every receive task to end after owner close; with no
-    /// exchange left, each socket closes with its task. The owner token is
-    /// already cancelled, so each task ends at its next poll.
+    /// Waits for every receive task across all worker shards to end after owner
+    /// close; with no exchange left, each socket closes with its task. The
+    /// owner token is already cancelled, so each task ends at its next poll.
     ///
     /// Nothing is taken out of the pool, so concurrent close calls all wait
     /// for the same tasks, and a cancelled close loses nothing.
     pub(crate) async fn close(&self) {
-        let done: Vec<CancellationToken> = lock(&self.inner)
-            .as_ref()
-            .map(|inner| {
-                inner
-                    .sockets
-                    .iter()
-                    .map(|socket| socket.done.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut done = Vec::new();
+        if let Some(sharded) = self.sharded.get() {
+            sharded.for_each_worker(|worker| {
+                let inner = lock(&worker.inner);
+                done.extend(inner.sockets.iter().map(|socket| socket.done.clone()));
+            });
+        }
         for done in done {
             done.cancelled().await;
         }
     }
 
-    /// Sockets whose receive task is still running.
+    /// Sockets whose receive task is still running across all worker shards.
     #[cfg(test)]
     pub(crate) fn open_sockets(&self) -> usize {
-        self.with(|inner| {
-            inner
-                .sockets
-                .iter()
-                .filter(|socket| !socket.done.is_cancelled())
-                .count()
-        })
+        let mut total = 0;
+        if let Some(sharded) = self.sharded.get() {
+            sharded.for_each_worker(|worker| {
+                total += lock(&worker.inner)
+                    .sockets
+                    .iter()
+                    .filter(|socket| !socket.done.is_cancelled())
+                    .count();
+            });
+        }
+        total
     }
 
     /// Overrides the active socket count and lifetime for tests.
     #[cfg(test)]
     pub(crate) fn configure(&self, active: usize, lifetime: Duration) {
-        self.with(|inner| {
+        let sharded = self.sharded();
+        let mut cfg = lock(&sharded.config);
+        cfg.active = active;
+        cfg.lifetime = lifetime;
+        sharded.for_each_worker(|worker| {
+            let mut inner = lock(&worker.inner);
             inner.active = active;
             inner.lifetime = lifetime;
         });
@@ -432,62 +538,120 @@ impl Pool {
     /// Overrides the per-socket exchange retirement budget for tests.
     #[cfg(test)]
     pub(crate) fn configure_budget(&self, max_exchanges: usize) {
-        self.with(|inner| {
-            inner.max_exchanges = max_exchanges;
+        let sharded = self.sharded();
+        let mut cfg = lock(&sharded.config);
+        cfg.max_exchanges = max_exchanges;
+        sharded.for_each_worker(|worker| {
+            lock(&worker.inner).max_exchanges = max_exchanges;
         });
     }
 
     /// Overrides the retransmission schedule for deterministic unit tests.
     #[cfg(test)]
     pub(crate) fn configure_retransmit(&self, initial_delay: Duration, max_retries: usize) {
-        self.with(|inner| {
-            inner.retransmit_override = Some((initial_delay, max_retries));
+        let sharded = self.sharded();
+        let mut cfg = lock(&sharded.config);
+        cfg.retransmit_override = Some((initial_delay, max_retries));
+        sharded.for_each_worker(|worker| {
+            lock(&worker.inner).retransmit_override = Some((initial_delay, max_retries));
         });
     }
 
     /// Current EWMA RTT estimate in microseconds (`0` if unmeasured).
     #[cfg(test)]
     pub(crate) fn ewma_rtt_us(&self) -> u64 {
-        self.ewma_rtt_us.load(Ordering::Relaxed)
+        let Some(sharded) = self.sharded.get() else {
+            return 0;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let rt_id = handle.id();
+            for slot in &sharded.shards {
+                if let Some((id, worker)) = slot.get() {
+                    if *id == rt_id {
+                        return worker.ewma_rtt_us.load(Ordering::Relaxed);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        let mut max_rtt = 0;
+        sharded.for_each_worker(|worker| {
+            max_rtt = max_rtt.max(worker.ewma_rtt_us.load(Ordering::Relaxed));
+        });
+        max_rtt
     }
 
-    /// Sockets opened over the pool's life.
+    /// Sockets opened over the pool's life across all worker shards.
     #[cfg(test)]
     pub(crate) fn opened(&self) -> usize {
-        self.with(|inner| inner.opened)
+        let mut total = 0;
+        if let Some(sharded) = self.sharded.get() {
+            sharded.for_each_worker(|worker| {
+                total += lock(&worker.inner).opened;
+            });
+        }
+        total
     }
 
-    /// Leases not yet dropped, summed over the pool's sockets.
+    /// Leases not yet dropped, summed over all worker shards.
     #[cfg(test)]
     pub(crate) fn live_leases(&self) -> usize {
-        self.with(|inner| {
-            inner
-                .sockets
-                .iter()
-                .filter_map(|socket| socket.shared.upgrade())
-                .map(|shared| lock(&shared.state).live)
-                .sum()
-        })
+        let mut total = 0;
+        if let Some(sharded) = self.sharded.get() {
+            sharded.for_each_worker(|worker| {
+                total += lock(&worker.inner)
+                    .sockets
+                    .iter()
+                    .filter_map(|socket| socket.shared.upgrade())
+                    .map(|shared| lock(&shared.state).live)
+                    .sum::<usize>();
+            });
+        }
+        total
     }
 
     /// A weak handle to every pooled socket, to observe its release.
     #[cfg(test)]
     pub(crate) fn weak_sockets(&self) -> Vec<std::sync::Weak<impl Sized + use<>>> {
-        self.with(|inner| {
-            inner
-                .sockets
-                .iter()
-                .map(|socket| socket.shared.clone())
-                .collect()
-        })
+        let mut out = Vec::new();
+        if let Some(sharded) = self.sharded.get() {
+            sharded.for_each_worker(|worker| {
+                out.extend(
+                    lock(&worker.inner)
+                        .sockets
+                        .iter()
+                        .map(|socket| socket.shared.clone()),
+                );
+            });
+        }
+        out
     }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
-        for socket in inner.iter().flat_map(|inner| &inner.sockets) {
-            socket.reader.abort();
+        if let Some(sharded) = self.sharded.get_mut() {
+            for slot in &mut sharded.shards {
+                if let Some((_, worker)) = slot.get_mut() {
+                    let inner = worker
+                        .inner
+                        .get_mut()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    for socket in &inner.sockets {
+                        socket.reader.abort();
+                    }
+                }
+            }
+            if let Some(worker) = sharded.overflow.get_mut() {
+                let inner = worker
+                    .inner
+                    .get_mut()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for socket in &inner.sockets {
+                    socket.reader.abort();
+                }
+            }
         }
     }
 }
@@ -1115,11 +1279,12 @@ pub(crate) async fn exchange(
 
     let endpoint = prepared.endpoint().address();
     let owner = prepared.owner_cancellation();
+    let shard = pool.current_shard();
     // A local socket setup failure is a `Connect` runtime failure that has
     // sent nothing; `Connect.side_effect()` is already `NotSent`. The lease is
     // registered before the send, so an immediate answer is never missed, and
     // it is released on every return and drop path below.
-    let lease = pool
+    let lease = shard
         .lease(endpoint, &owner)
         .map_err(|error| bind_error(&error))?;
 
@@ -1161,7 +1326,7 @@ pub(crate) async fn exchange(
     prepared
         .check_at(initial_sent_at, SideEffectState::Sent)
         .map_err(|error| diagnosed(error, lease.ignored()))?;
-    let (initial_delay, max_retries) = pool.retransmit_policy();
+    let (initial_delay, max_retries) = shard.retransmit_policy();
     let schedule = RetrySchedule {
         deadline_at,
         initial_sent_at,
@@ -1199,7 +1364,7 @@ pub(crate) async fn exchange(
     // A valid matching TC header is a successful UDP observation owned by the
     // response; the composite policy decides on TCP from it.
     if header.truncated {
-        pool.record_rtt(initial_sent_at.elapsed(), retransmits);
+        shard.record_rtt(initial_sent_at.elapsed(), retransmits);
         // The commit gate is the final decision before the owned observation.
         commit.before_commit().await;
         commit
@@ -1218,7 +1383,7 @@ pub(crate) async fn exchange(
     if validate_response(&datagram).is_err() {
         return Err(UpstreamError::MalformedResponse);
     }
-    pool.record_rtt(initial_sent_at.elapsed(), retransmits);
+    shard.record_rtt(initial_sent_at.elapsed(), retransmits);
     // Validation is complete; the commit gate is the single linearization
     // point against owner close, immediately before the owned response.
     commit.before_commit().await;
@@ -2478,5 +2643,85 @@ mod tests {
             );
             assert_eq!(upstream.udp_pool.live_leases(), 0);
         });
+    }
+
+    #[test]
+    fn multi_runtime_shards_isolate_sockets_and_close_cleanly() {
+        let (server, address) = bind_ipv4();
+        let server = Arc::new(server);
+        server
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set read timeout");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let responder = {
+            let server = Arc::clone(&server);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut buffer = vec![0u8; LEGAL_UDP_PAYLOAD];
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok((len, peer)) = server.recv_from(&mut buffer)
+                        && len >= 2
+                    {
+                        let _ = server.send_to(&response_wire(wire_id(&buffer[..len]), 7), peer);
+                    }
+                }
+            })
+        };
+
+        let upstream = Arc::new(single_socket_upstream(address));
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+        let (tx_done, rx_done) = std::sync::mpsc::channel();
+        let worker_upstream = Arc::clone(&upstream);
+        let worker = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("sibling runtime");
+            rt.block_on(async move {
+                let query = query_wire(0x5501);
+                let resp = worker_upstream
+                    .exchange(
+                        crate::ExchangeRequest::new(&query).unwrap(),
+                        short_context(2_000),
+                    )
+                    .await
+                    .expect("sibling exchange succeeds");
+                assert_eq!(resp.response_id(), 0x5501);
+                tx_ready.send(()).unwrap();
+                // Keep sibling runtime alive while main thread runs close()
+                // (mirrors BoundHost 3-phase graceful shutdown).
+                while rx_done.try_recv().is_err() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+        });
+
+        block_on(async {
+            let query = query_wire(0x5502);
+            let resp = upstream
+                .exchange(
+                    crate::ExchangeRequest::new(&query).unwrap(),
+                    short_context(2_000),
+                )
+                .await
+                .expect("main exchange succeeds");
+            assert_eq!(resp.response_id(), 0x5502);
+            rx_ready.recv_timeout(TEST_TIMEOUT).expect("sibling ready");
+            // Each current_thread runtime opened its own isolated shard socket
+            // (1 socket on main + 1 socket on sibling = 2 total).
+            assert_eq!(upstream.udp_pool.opened(), 2);
+            assert_eq!(upstream.udp_pool.open_sockets(), 2);
+
+            timeout(TEST_TIMEOUT, upstream.close())
+                .await
+                .expect("close completes across both runtime shards");
+            assert_eq!(upstream.udp_pool.open_sockets(), 0);
+            assert_eq!(upstream.udp_pool.live_leases(), 0);
+        });
+
+        let _ = tx_done.send(());
+        worker.join().expect("sibling worker joined");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        responder.join().expect("responder joined");
     }
 }

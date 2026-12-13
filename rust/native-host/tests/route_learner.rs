@@ -8,7 +8,6 @@
 
 use std::net::UdpSocket as StdUdpSocket;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -508,7 +507,7 @@ fn cached_learning_labels_follow_expiry_and_flush_in_every_execution_path() {
         };
         tree.write("config.yaml", &format!("{prefix}{extra}  - tag: entry\n    type: sequence\n    args:\n      - exec: $unified\n{entry}  - tag: listener\n    type: udp_server\n    args: {{enable_audit: true, entry: entry, listen: '127.0.0.1:{dns}'}}\n", dns=ports.dns));
         let compiled = compile(&tree);
-        let learner = Rc::clone(&compiled.local.learners[0].runtime);
+        let learner = std::sync::Arc::clone(&compiled.local.learners[0].runtime);
         let host = assemble(compiled);
         host.block_on(async {
             let (shutdown, task) = serve(&host).await;
@@ -663,7 +662,7 @@ fn the_mapper_merges_learned_facts_first_and_never_applies_its_default() {
     config(&tree, &ports, &upstream, "", "");
     let compiled = compile(&tree);
     let mapper = compiled.domain_mappers[0].clone();
-    let learner = Rc::clone(&compiled.local.learners[0].runtime);
+    let learner = std::sync::Arc::clone(&compiled.local.learners[0].runtime);
     let host = assemble(compiled);
     host.block_on(async {
         let (shutdown, task) = serve(&host).await;
@@ -720,7 +719,7 @@ fn show_save_flush_entries_and_status() {
     let upstream = Upstream::start();
     config(&tree, &ports, &upstream, "", "");
     let compiled = compile(&tree);
-    let learner = Rc::clone(&compiled.local.learners[0].runtime);
+    let learner = std::sync::Arc::clone(&compiled.local.learners[0].runtime);
     let host = assemble(compiled);
     host.block_on(async {
         let (shutdown, task) = serve(&host).await;

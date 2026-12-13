@@ -7,11 +7,10 @@
 //! through the plugin's API (`file`, usually `webinfo/requeryconfig.json`); its
 //! format is the reference one. See `docs/rust/contracts/native-requery.md`.
 
-use std::cell::{Cell, RefCell};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use atomdns_upstream_core::TransportCancellation;
@@ -270,11 +269,22 @@ fn next_run(scheduler: &SchedulerConfig, now: OffsetDateTime) -> Option<OffsetDa
 // ----- the plugin ----------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 enum Phase {
-    Running,
+    Running = 0,
     /// A newer view owns the file: nothing runs or writes any more.
-    Fenced,
-    Closed,
+    Fenced = 1,
+    Closed = 2,
+}
+
+impl Phase {
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Running,
+            1 => Self::Fenced,
+            _ => Self::Closed,
+        }
+    }
 }
 
 enum End {
@@ -297,33 +307,40 @@ pub struct Requery {
     /// The configuration root; relative source paths are read from here (the
     /// reference runs in it).
     root: PathBuf,
-    config: RefCell<Config>,
-    seq: Cell<u64>,
+    config: Mutex<Config>,
+    seq: AtomicU64,
     last_written: Arc<Mutex<u64>>,
-    phase: Cell<Phase>,
-    started: Cell<bool>,
+    phase: AtomicU8,
+    started: AtomicBool,
     /// Cancels everything this plugin runs (host stop, newer view).
     cancel: TransportCancellation,
     /// The running task's number and own token (a child of `cancel`).
-    task: RefCell<Option<(u64, TransportCancellation)>>,
+    task: Mutex<Option<(u64, TransportCancellation)>>,
     /// Numbers the tasks, so a finished one never clears its successor.
-    task_seq: Cell<u64>,
-    jobs: RefCell<tokio::task::JoinSet<()>>,
+    task_seq: AtomicU64,
+    jobs: Mutex<tokio::task::JoinSet<()>>,
     wake: tokio::sync::Notify,
-    env: RefCell<Option<Env>>,
-    fenced: Cell<bool>,
+    env: Mutex<Option<Env>>,
+    fenced: AtomicBool,
     /// Learned-route category tags: a `flush_rules` URL that flushes one of
     /// them is skipped (the caches are still flushed).
-    protected: RefCell<Vec<String>>,
+    protected: Mutex<Vec<String>>,
 }
 
 /// The compiled plugin: the executable-less handle the API looks up by tag.
 pub struct RequeryConfig {
     pub tag: String,
-    pub runtime: Rc<Requery>,
+    pub runtime: Arc<Requery>,
 }
 
 impl Requery {
+    fn load_phase(&self) -> Phase {
+        Phase::from_u8(self.phase.load(Ordering::Acquire))
+    }
+
+    fn lock_config(&self) -> std::sync::MutexGuard<'_, Config> {
+        self.config.lock().unwrap_or_else(PoisonError::into_inner)
+    }
     /// Validates `file` the way the reference does at load (a present file must
     /// parse); nothing is written until the host starts serving.
     pub(crate) fn load(
@@ -359,25 +376,28 @@ impl Requery {
             file,
             sequence,
             root,
-            config: RefCell::new(config),
-            seq: Cell::new(0),
+            config: Mutex::new(config),
+            seq: AtomicU64::new(0),
             last_written: Arc::new(Mutex::new(0)),
-            phase: Cell::new(Phase::Running),
-            started: Cell::new(false),
+            phase: AtomicU8::new(Phase::Running as u8),
+            started: AtomicBool::new(false),
             cancel: TransportCancellation::new(),
-            task: RefCell::new(None),
-            task_seq: Cell::new(0),
-            jobs: RefCell::new(tokio::task::JoinSet::new()),
+            task: Mutex::new(None),
+            task_seq: AtomicU64::new(0),
+            jobs: Mutex::new(tokio::task::JoinSet::new()),
             wake: tokio::sync::Notify::new(),
-            env: RefCell::new(None),
-            fenced: Cell::new(false),
-            protected: RefCell::new(Vec::new()),
+            env: Mutex::new(None),
+            fenced: AtomicBool::new(false),
+            protected: Mutex::new(Vec::new()),
         }
     }
 
     /// Names the learned-route category tags whose `flush` URLs are skipped.
     pub(crate) fn protect_flush(&self, tags: Vec<String>) {
-        *self.protected.borrow_mut() = tags;
+        *self
+            .protected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = tags;
     }
 
     /// A source path as the reference reads it: relative to the working
@@ -397,18 +417,21 @@ impl Requery {
     /// Loads the state file (creating it, applying defaults, recovering an
     /// interrupted run) and starts the scheduler. Called when the host (or a
     /// newly installed view) starts serving.
-    pub(crate) fn start(self: &Rc<Self>, api: &LocalApi) {
-        if self.started.replace(true) || self.phase.get() != Phase::Running {
+    pub(crate) fn start(self: &Arc<Self>, api: &LocalApi) {
+        if self.started.swap(true, Ordering::AcqRel) || self.load_phase() != Phase::Running {
             return;
         }
         if let Err(error) = self.load_for_service() {
             crate::diag::error_line!("{}: {error}", self.tag);
         }
-        *self.env.borrow_mut() = Some(Env { api: api.clone() });
-        let this = Rc::clone(self);
-        self.jobs.borrow_mut().spawn_local(async move {
-            this.scheduler().await;
-        });
+        *self.env.lock().unwrap_or_else(PoisonError::into_inner) = Some(Env { api: api.clone() });
+        let this = Arc::clone(self);
+        self.jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spawn_local(async move {
+                this.scheduler().await;
+            });
     }
 
     fn load_for_service(&self) -> Result<(), String> {
@@ -420,7 +443,7 @@ impl Requery {
                 let mut config = Config::default();
                 config.status.task_state = "idle".to_owned();
                 config.execution_settings.date_range_days = 30;
-                *self.config.borrow_mut() = config;
+                *self.lock_config() = config;
                 return self.persist_blocking();
             }
         };
@@ -450,7 +473,7 @@ impl Requery {
             config.status.last_run_end_time = GoTime(Some(self.now()));
             changed = true;
         }
-        *self.config.borrow_mut() = config;
+        *self.lock_config() = config;
         if changed {
             self.persist_blocking()?;
         }
@@ -461,18 +484,23 @@ impl Requery {
     /// interruption synchronously and never write again, so the new view
     /// loads a settled file.
     pub(crate) fn fence(&self) {
-        if self.phase.get() != Phase::Running {
+        if self.load_phase() != Phase::Running {
             return;
         }
-        self.phase.set(Phase::Fenced);
-        self.fenced.set(true);
+        self.phase.store(Phase::Fenced as u8, Ordering::Release);
+        self.fenced.store(true, Ordering::Release);
         self.cancel.cancel();
-        if !self.started.get() {
+        if !self.started.load(Ordering::Acquire) {
             return;
         }
-        let interrupted = self.task.borrow_mut().take().is_some();
+        let interrupted = self
+            .task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .is_some();
         {
-            let mut config = self.config.borrow_mut();
+            let mut config = self.lock_config();
             if interrupted || config.status.task_state == "running" {
                 config.status.task_state = "cancelled".to_owned();
                 config.status.last_error = "task cancelled by host shutdown".to_owned();
@@ -487,18 +515,19 @@ impl Requery {
     /// Stops the scheduler and a running task (joined; the task records its
     /// interruption).
     pub(crate) async fn close(&self) {
-        self.phase.set(Phase::Closed);
+        self.phase.store(Phase::Closed as u8, Ordering::Release);
         self.cancel.cancel();
-        let mut jobs = std::mem::take(&mut *self.jobs.borrow_mut());
+        let mut jobs = std::mem::take(
+            &mut *self.jobs.lock().unwrap_or_else(PoisonError::into_inner),
+        );
         while jobs.join_next().await.is_some() {}
     }
 
     // ----- persistence ---------------------------------------------------------
 
     fn encoded(&self) -> (u64, Vec<u8>) {
-        let seq = self.seq.get() + 1;
-        self.seq.set(seq);
-        (seq, marshal_indent(&*self.config.borrow()))
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        (seq, marshal_indent(&*self.lock_config()))
     }
 
     fn write_snapshot(
@@ -528,7 +557,7 @@ impl Requery {
     /// previous file.
     async fn persist(&self) -> Result<(), String> {
         // A newer view owns the file now.
-        if self.fenced.get() {
+        if self.fenced.load(Ordering::Acquire) {
             return Ok(());
         }
         let (seq, bytes) = self.encoded();
@@ -542,24 +571,23 @@ impl Requery {
     // ----- the task ------------------------------------------------------------
 
     fn running(&self) -> bool {
-        self.config.borrow().status.task_state == "running"
+        self.lock_config().status.task_state == "running"
     }
 
     /// Starts a task unless one is running. `Err(true)` is the conflict,
     /// `Err(false)` a failure (the message is logged or returned by the caller).
-    async fn begin(self: &Rc<Self>) -> Result<(), BeginError> {
-        if self.phase.get() != Phase::Running {
+    async fn begin(self: &Arc<Self>) -> Result<(), BeginError> {
+        if self.load_phase() != Phase::Running {
             return Err(BeginError::Failed("the host is stopping".to_owned()));
         }
         if self.running() {
             return Err(BeginError::Conflict);
         }
         let token = self.cancel.child_token();
-        let id = self.task_seq.get() + 1;
-        self.task_seq.set(id);
-        let before = self.config.borrow().status.clone();
+        let id = self.task_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let before = self.lock_config().status.clone();
         {
-            let mut config = self.config.borrow_mut();
+            let mut config = self.lock_config();
             config.status.task_state = "running".to_owned();
             config.status.last_run_start_time = GoTime(Some(self.now()));
             config.status.last_run_end_time = GoTime(None);
@@ -568,10 +596,10 @@ impl Requery {
             config.status.last_error.clear();
             config.status.progress = Progress::default();
         }
-        *self.task.borrow_mut() = Some((id, token.clone()));
+        *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, token.clone()));
         if let Err(error) = self.persist().await {
             self.release_task(id);
-            let mut config = self.config.borrow_mut();
+            let mut config = self.lock_config();
             config.status = before;
             config.status.task_state = "idle".to_owned();
             return Err(BeginError::Failed(format!(
@@ -580,10 +608,10 @@ impl Requery {
         }
         // The host may have stopped while the state was being written; nothing
         // may start then (`close` has already joined its jobs).
-        if self.phase.get() != Phase::Running {
+        if self.load_phase() != Phase::Running {
             self.release_task(id);
             {
-                let mut config = self.config.borrow_mut();
+                let mut config = self.lock_config();
                 config.status.task_state = "cancelled".to_owned();
                 config.status.last_error = "task cancelled by host shutdown".to_owned();
                 config.status.last_run_end_time = GoTime(Some(self.now()));
@@ -591,8 +619,8 @@ impl Requery {
             let _ = self.persist().await;
             return Err(BeginError::Failed("the host is stopping".to_owned()));
         }
-        let this = Rc::clone(self);
-        let mut jobs = self.jobs.borrow_mut();
+        let this = Arc::clone(self);
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         while jobs.try_join_next().is_some() {}
         jobs.spawn_local(async move { this.run_task(id, token).await });
         Ok(())
@@ -600,20 +628,20 @@ impl Requery {
 
     /// Forgets task `id` unless a newer task already replaced it.
     fn release_task(&self, id: u64) {
-        let mut task = self.task.borrow_mut();
+        let mut task = self.task.lock().unwrap_or_else(PoisonError::into_inner);
         if task.as_ref().is_some_and(|(current, _)| *current == id) {
             *task = None;
         }
     }
 
-    async fn run_task(self: Rc<Self>, id: u64, token: TransportCancellation) {
+    async fn run_task(self: Arc<Self>, id: u64, token: TransportCancellation) {
         let mut end = self.task_steps(&token).await;
         // A host stop outranks whatever step it interrupted.
         if self.cancel.is_cancelled() && matches!(end, End::Failed(_)) {
             end = End::Cancelled;
         }
         {
-            let mut config = self.config.borrow_mut();
+            let mut config = self.lock_config();
             match end {
                 End::Failed(message) => {
                     crate::diag::error_line!("{}: task failed: {message}", self.tag);
@@ -642,9 +670,9 @@ impl Requery {
         self.release_task(id);
     }
 
-    async fn task_steps(self: &Rc<Self>, token: &TransportCancellation) -> End {
+    async fn task_steps(self: &Arc<Self>, token: &TransportCancellation) -> End {
         let (save, flush, sources, limit_days, qps, resolver, delay) = {
-            let config = self.config.borrow();
+            let config = self.lock_config();
             let settings = &config.execution_settings;
             (
                 config.url_actions.save_rules.clone().unwrap_or_default(),
@@ -689,14 +717,14 @@ impl Requery {
                 "{}: skipping {skipped} flush_rules URL(s) that flush learned routes",
                 self.tag
             );
-            self.config.borrow_mut().status.skipped_flush_urls =
+            self.lock_config().status.skipped_flush_urls =
                 i64::try_from(skipped).unwrap_or(i64::MAX);
         }
         if let Err(error) = self.call_urls(token, &flush, delay).await {
             return End::Failed(format!("failed during flush_rules step: {error}"));
         }
         {
-            let mut config = self.config.borrow_mut();
+            let mut config = self.lock_config();
             config.status.last_run_domain_count = i64::try_from(domains.len()).unwrap_or(i64::MAX);
             config.status.progress.total = i64::try_from(domains.len()).unwrap_or(i64::MAX);
         }
@@ -713,8 +741,16 @@ impl Requery {
     /// The `flush_rules` URLs to call, and how many were dropped because they
     /// are `/plugins/<tag>/flush` on this host for a learned-route category.
     fn split_flush(&self, urls: Vec<String>) -> (Vec<String>, usize) {
-        let api = self.env.borrow().as_ref().and_then(|env| env.api.api);
-        let protected = self.protected.borrow();
+        let api = self
+            .env
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|env| env.api.api);
+        let protected = self
+            .protected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if protected.is_empty() {
             return (urls, 0);
         }
@@ -749,7 +785,8 @@ impl Requery {
     ) -> Result<(), String> {
         let api = self
             .env
-            .borrow()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|env| env.api.clone())
             .ok_or_else(|| "the plugin is not running".to_owned())?;
@@ -815,10 +852,15 @@ impl Requery {
         // A `resolver: $sequence` runs inside this process (no socket); the
         // state file's `resolver_address` is the fallback for a plain UDP one.
         let address = match &self.sequence {
-            Some(tag) => self.env.borrow().as_ref().map(|env| Asker::Sequence {
-                api: env.api.clone(),
-                tag: tag.clone(),
-            }),
+            Some(tag) => self
+                .env
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map(|env| Asker::Sequence {
+                    api: env.api.clone(),
+                    tag: tag.clone(),
+                }),
             None => tokio::net::lookup_host(resolver)
                 .await
                 .ok()
@@ -875,7 +917,7 @@ impl Requery {
                 break;
             }
             let processed = index + 1;
-            self.config.borrow_mut().status.progress.processed =
+            self.lock_config().status.progress.processed =
                 i64::try_from(processed).unwrap_or(i64::MAX);
             // Fewer writes: every hundredth name and the last.
             if processed % 100 == 0 || processed == total {
@@ -891,9 +933,9 @@ impl Requery {
 
     // ----- the scheduler -------------------------------------------------------
 
-    async fn scheduler(self: Rc<Self>) {
+    async fn scheduler(self: Arc<Self>) {
         loop {
-            let planned = next_run(&self.config.borrow().scheduler, self.now());
+            let planned = next_run(&self.lock_config().scheduler, self.now());
             let Some(planned) = planned else {
                 tokio::select! {
                     biased;
@@ -939,7 +981,7 @@ impl Requery {
 
     /// `/plugins/<tag>/` + `action`: `GET ""`, `GET status`, `POST trigger`,
     /// `POST cancel`, `POST scheduler/config`, `GET stats/source_file_counts`.
-    pub(crate) async fn handle(self: &Rc<Self>, method: &str, action: &str, body: &[u8]) -> Reply {
+    pub(crate) async fn handle(self: &Arc<Self>, method: &str, action: &str, body: &[u8]) -> Reply {
         let allowed = match action {
             "" | "status" | "stats/source_file_counts" => "GET",
             "trigger" | "cancel" | "scheduler/config" => "POST",
@@ -948,12 +990,12 @@ impl Requery {
         if method != allowed {
             return plain_reply(405, None, "");
         }
-        if method == "POST" && self.phase.get() != Phase::Running {
+        if method == "POST" && self.load_phase() != Phase::Running {
             return plain_reply(503, Some(TEXT), "host is applying configuration\n");
         }
         match action {
-            "" => json_reply(200, &*self.config.borrow()),
-            "status" => json_reply(200, &self.config.borrow().status),
+            "" => json_reply(200, &*self.lock_config()),
+            "status" => json_reply(200, &self.lock_config().status),
             "trigger" => match self.begin().await {
                 Ok(()) => success_reply("A new task has been started."),
                 Err(BeginError::Conflict) => error_reply(409, "A task is already running."),
@@ -962,7 +1004,12 @@ impl Requery {
                 }
             },
             "cancel" => {
-                let token = self.task.borrow().as_ref().map(|(_, token)| token.clone());
+                let token = self
+                    .task
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .map(|(_, token)| token.clone());
                 match token {
                     Some(token) if self.running() => {
                         token.cancel();
@@ -991,9 +1038,9 @@ impl Requery {
         let Ok(payload) = serde_json::from_slice::<Payload>(body) else {
             return error_reply(400, "Invalid JSON body");
         };
-        let before = self.config.borrow().clone();
+        let before = self.lock_config().clone();
         {
-            let mut config = self.config.borrow_mut();
+            let mut config = self.lock_config();
             config.scheduler = SchedulerConfig {
                 enabled: payload.enabled,
                 start_datetime: payload.start_datetime,
@@ -1006,17 +1053,18 @@ impl Requery {
         }
         if self.persist().await.is_err() {
             // The file keeps the previous settings, and so does the memory.
-            let status = self.config.borrow().status.clone();
-            *self.config.borrow_mut() = Config { status, ..before };
+            let mut config = self.lock_config();
+            let status = config.status.clone();
+            *config = Config { status, ..before };
             return error_reply(500, "Failed to save updated config");
         }
         self.wake.notify_one();
         success_reply("Scheduler configuration updated successfully.")
     }
 
-    async fn source_file_counts(self: &Rc<Self>) -> Reply {
+    async fn source_file_counts(self: &Arc<Self>) -> Reply {
         let (save, sources, delay) = {
-            let config = self.config.borrow();
+            let config = self.lock_config();
             (
                 config.url_actions.save_rules.clone().unwrap_or_default(),
                 config
@@ -1063,7 +1111,7 @@ impl Requery {
     #[doc(hidden)]
     #[must_use]
     pub fn task_state(&self) -> String {
-        self.config.borrow().status.task_state.clone()
+        self.lock_config().status.task_state.clone()
     }
 }
 

@@ -1177,7 +1177,7 @@ impl Upstream {
         let commit = self.response_commit();
         match prepared.endpoint().transport() {
             Transport::Udp => udp::exchange(&prepared, &commit, &self.udp_pool).await,
-            Transport::Tcp => tcp::exchange(&prepared, &commit).await,
+            Transport::Tcp => Box::pin(tcp::exchange(&prepared, &commit)).await,
             // Slice 0 placeholder: the QUIC one-shot driver lands in Slice 1.
             // Reporting `Connect` (`NotSent`) is truthful — no QUIC connection
             // can be established yet — and keeps this arm from ever

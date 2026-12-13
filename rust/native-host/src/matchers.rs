@@ -1,6 +1,6 @@
 #[cfg(test)]
 use std::net::{IpAddr, Ipv4Addr};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use atomdns_dns_core::observe_answer_addresses;
 #[cfg(test)]
@@ -152,10 +152,10 @@ impl Matcher for HasResponseMatcher {
 
 /// Read-only peer matcher, independent of ECS and audit capture.
 pub(crate) struct ClientIpMatcher {
-    prefixes: Vec<Rc<IpListHandle>>,
+    prefixes: Vec<Arc<IpListHandle>>,
 }
 impl ClientIpMatcher {
-    pub(crate) fn new(prefixes: Vec<Rc<IpListHandle>>) -> Self {
+    pub(crate) fn new(prefixes: Vec<Arc<IpListHandle>>) -> Self {
         Self { prefixes }
     }
 }
@@ -175,19 +175,19 @@ impl Matcher for ClientIpMatcher {
 /// Answer-only response-IP matcher over immutable startup prefix snapshots.
 #[allow(dead_code)]
 pub(crate) struct ResponseIpMatcher {
-    prefixes: Vec<Rc<IpListHandle>>,
+    prefixes: Vec<Arc<IpListHandle>>,
     require_all: bool,
 }
 
 impl ResponseIpMatcher {
-    pub(crate) fn new(prefixes: Vec<Rc<IpListHandle>>) -> Self {
+    pub(crate) fn new(prefixes: Vec<Arc<IpListHandle>>) -> Self {
         Self {
             prefixes,
             require_all: false,
         }
     }
 
-    pub(crate) fn all(prefixes: Vec<Rc<IpListHandle>>) -> Self {
+    pub(crate) fn all(prefixes: Vec<Arc<IpListHandle>>) -> Self {
         Self {
             prefixes,
             require_all: true,
@@ -199,7 +199,7 @@ impl ResponseIpMatcher {
         prefixes.append(IpAddr::V4(address), 32);
         prefixes.rebuild();
         Self {
-            prefixes: vec![Rc::new(IpListHandle::new(Rc::new(prefixes)))],
+            prefixes: vec![Arc::new(IpListHandle::new(Arc::new(prefixes)))],
             require_all: false,
         }
     }

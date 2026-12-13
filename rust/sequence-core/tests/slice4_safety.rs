@@ -1,6 +1,4 @@
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use atomdns_dns_core::{QueryHeader, QuestionInfo};
@@ -46,14 +44,14 @@ fn fixture_exec(name: &str) -> ExecutableSpec {
 
 struct RecordingExecutor {
     label: &'static str,
-    calls: Rc<RefCell<Vec<&'static str>>>,
+    calls: Arc<Mutex<Vec<&'static str>>>,
     outcome: ExecutorOutcome,
     error: Option<ExecutorError>,
 }
 
 impl Executor for RecordingExecutor {
     fn execute(&self, _state: &mut ExecutionState) -> Result<ExecutorOutcome, ExecutorError> {
-        self.calls.borrow_mut().push(self.label);
+        self.calls.lock().unwrap().push(self.label);
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
@@ -61,12 +59,12 @@ impl Executor for RecordingExecutor {
     }
 }
 
-fn fixture(name: &str, label: &'static str, calls: &Rc<RefCell<Vec<&'static str>>>) -> FixtureSpec {
+fn fixture(name: &str, label: &'static str, calls: &Arc<Mutex<Vec<&'static str>>>) -> FixtureSpec {
     FixtureSpec::new(
         name,
         Box::new(RecordingExecutor {
             label,
-            calls: Rc::clone(calls),
+            calls: Arc::clone(calls),
             outcome: ExecutorOutcome::Continue,
             error: None,
         }),
@@ -76,14 +74,14 @@ fn fixture(name: &str, label: &'static str, calls: &Rc<RefCell<Vec<&'static str>
 fn outcome_fixture(
     name: &str,
     label: &'static str,
-    calls: &Rc<RefCell<Vec<&'static str>>>,
+    calls: &Arc<Mutex<Vec<&'static str>>>,
     outcome: ExecutorOutcome,
 ) -> FixtureSpec {
     FixtureSpec::new(
         name,
         Box::new(RecordingExecutor {
             label,
-            calls: Rc::clone(calls),
+            calls: Arc::clone(calls),
             outcome,
             error: None,
         }),
@@ -93,13 +91,13 @@ fn outcome_fixture(
 fn error_fixture(
     name: &str,
     label: &'static str,
-    calls: &Rc<RefCell<Vec<&'static str>>>,
+    calls: &Arc<Mutex<Vec<&'static str>>>,
 ) -> FixtureSpec {
     FixtureSpec::new(
         name,
         Box::new(RecordingExecutor {
             label,
-            calls: Rc::clone(calls),
+            calls: Arc::clone(calls),
             outcome: ExecutorOutcome::Continue,
             error: Some(ExecutorError::new("ordinary executor error")),
         }),
@@ -108,7 +106,7 @@ fn error_fixture(
 
 #[test]
 fn one_fuel_unit_runs_one_fixture_executable_dispatch() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -125,7 +123,7 @@ fn one_fuel_unit_runs_one_fixture_executable_dispatch() {
         execute(&program, entry(&program), &mut state, &mut control),
         Ok(ExecutionCompletion::Completed)
     );
-    assert_eq!(&*calls.borrow(), &["fixture"]);
+    assert_eq!(&*calls.lock().unwrap(), &["fixture"]);
     assert_eq!(control.remaining_fuel, 0);
 }
 
@@ -139,7 +137,7 @@ impl Matcher for AlwaysMatcher {
 
 #[test]
 fn one_fuel_unit_is_consumed_per_matcher_and_executable_dispatch() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -163,13 +161,13 @@ fn one_fuel_unit_is_consumed_per_matcher_and_executable_dispatch() {
         execute(&program, entry(&program), &mut state, &mut control),
         Ok(ExecutionCompletion::Completed)
     );
-    assert_eq!(&*calls.borrow(), &["fixture"]);
+    assert_eq!(&*calls.lock().unwrap(), &["fixture"]);
     assert_eq!(control.remaining_fuel, 0);
 }
 
 #[test]
 fn try_fixture_has_an_exact_child_dispatch_charge() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -193,7 +191,7 @@ fn try_fixture_has_an_exact_child_dispatch_charge() {
         ),
         Err(ExecutionError::BudgetExceeded)
     );
-    assert!(calls.borrow().is_empty());
+    assert!(calls.lock().unwrap().is_empty());
     assert_eq!(one_fuel_control.remaining_fuel, 0);
 
     let mut two_fuel_state = state();
@@ -207,13 +205,13 @@ fn try_fixture_has_an_exact_child_dispatch_charge() {
         ),
         Ok(ExecutionCompletion::Completed)
     );
-    assert_eq!(&*calls.borrow(), &["fixture"]);
+    assert_eq!(&*calls.lock().unwrap(), &["fixture"]);
     assert_eq!(two_fuel_control.remaining_fuel, 0);
 }
 
 #[test]
 fn try_fixture_boundary_preserves_budget_error_and_exit_priority() {
-    let error_calls = Rc::new(RefCell::new(Vec::new()));
+    let error_calls = Arc::new(Mutex::new(Vec::new()));
     let error_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -237,7 +235,7 @@ fn try_fixture_boundary_preserves_budget_error_and_exit_priority() {
         ),
         Err(ExecutionError::BudgetExceeded)
     );
-    assert!(error_calls.borrow().is_empty());
+    assert!(error_calls.lock().unwrap().is_empty());
     assert_eq!(budget_error_control.remaining_fuel, 0);
 
     let mut ordinary_error_state = state();
@@ -253,10 +251,10 @@ fn try_fixture_boundary_preserves_budget_error_and_exit_priority() {
             "ordinary executor error".to_owned(),
         )))
     );
-    assert_eq!(&*error_calls.borrow(), &["error"]);
+    assert_eq!(&*error_calls.lock().unwrap(), &["error"]);
     assert_eq!(ordinary_error_control.remaining_fuel, 0);
 
-    let exit_calls = Rc::new(RefCell::new(Vec::new()));
+    let exit_calls = Arc::new(Mutex::new(Vec::new()));
     let exit_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -285,7 +283,7 @@ fn try_fixture_boundary_preserves_budget_error_and_exit_priority() {
         ),
         Err(ExecutionError::BudgetExceeded)
     );
-    assert!(exit_calls.borrow().is_empty());
+    assert!(exit_calls.lock().unwrap().is_empty());
 
     let mut caught_exit_state = state();
     let mut caught_exit_control = ExecutionControl::with_fuel(2);
@@ -298,13 +296,13 @@ fn try_fixture_boundary_preserves_budget_error_and_exit_priority() {
         ),
         Ok(ExecutionCompletion::Completed)
     );
-    assert_eq!(&*exit_calls.borrow(), &["exit"]);
+    assert_eq!(&*exit_calls.lock().unwrap(), &["exit"]);
     assert_eq!(caught_exit_control.remaining_fuel, 0);
 }
 
 #[test]
 fn try_fixture_cancellation_is_checked_at_the_child_boundary() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let token = CancellationToken::new();
     token.cancel();
     let program = ProgramSpec::new(
@@ -325,13 +323,13 @@ fn try_fixture_cancellation_is_checked_at_the_child_boundary() {
         execute(&program, entry(&program), &mut state, &mut control),
         Err(ExecutionError::Cancelled)
     );
-    assert!(calls.borrow().is_empty());
+    assert!(calls.lock().unwrap().is_empty());
     assert_eq!(control.remaining_fuel, 1);
 }
 
 fn inline_try_program(
     child_rules: Vec<RuleSpec>,
-    calls: &Rc<RefCell<Vec<&'static str>>>,
+    calls: &Arc<Mutex<Vec<&'static str>>>,
 ) -> atomdns_sequence_core::ValidatedProgram {
     ProgramSpec::new(
         vec![
@@ -363,7 +361,7 @@ fn inline_try_program(
 
 #[test]
 fn inline_try_propagates_child_budget_exhaustion() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = inline_try_program(
         vec![RuleSpec::unconditional(Some(vec![fixture_exec("child")]))],
         &calls,
@@ -374,13 +372,13 @@ fn inline_try_propagates_child_budget_exhaustion() {
         execute(&program, entry(&program), &mut state, &mut control),
         Err(ExecutionError::BudgetExceeded)
     );
-    assert_eq!(&*calls.borrow(), &["exec1"]);
+    assert_eq!(&*calls.lock().unwrap(), &["exec1"]);
     assert_eq!(control.remaining_fuel, 0);
 }
 
 #[test]
 fn inline_try_propagates_child_cancellation() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let token = CancellationToken::new();
     let program = ProgramSpec::new(
         vec![
@@ -411,7 +409,7 @@ fn inline_try_propagates_child_cancellation() {
                 "cancel",
                 Box::new(CancellingExecutor {
                     label: "cancel",
-                    calls: Rc::clone(&calls),
+                    calls: Arc::clone(&calls),
                     token: token.clone(),
                 }),
             ),
@@ -429,18 +427,18 @@ fn inline_try_propagates_child_cancellation() {
         execute(&program, entry(&program), &mut state, &mut control),
         Err(ExecutionError::Cancelled)
     );
-    assert_eq!(&*calls.borrow(), &["exec1", "cancel"]);
+    assert_eq!(&*calls.lock().unwrap(), &["exec1", "cancel"]);
 }
 
 struct CancellingExecutor {
     label: &'static str,
-    calls: Rc<RefCell<Vec<&'static str>>>,
+    calls: Arc<Mutex<Vec<&'static str>>>,
     token: CancellationToken,
 }
 
 impl Executor for CancellingExecutor {
     fn execute(&self, _state: &mut ExecutionState) -> Result<ExecutorOutcome, ExecutorError> {
-        self.calls.borrow_mut().push(self.label);
+        self.calls.lock().unwrap().push(self.label);
         self.token.cancel();
         Ok(ExecutorOutcome::Continue)
     }
@@ -448,14 +446,14 @@ impl Executor for CancellingExecutor {
 
 struct ExternallyCancelledExecutor {
     label: &'static str,
-    calls: Rc<RefCell<Vec<&'static str>>>,
+    calls: Arc<Mutex<Vec<&'static str>>>,
     entered: Arc<Barrier>,
     released: Arc<Barrier>,
 }
 
 impl Executor for ExternallyCancelledExecutor {
     fn execute(&self, _state: &mut ExecutionState) -> Result<ExecutorOutcome, ExecutorError> {
-        self.calls.borrow_mut().push(self.label);
+        self.calls.lock().unwrap().push(self.label);
         self.entered.wait();
         self.released.wait();
         Ok(ExecutorOutcome::Continue)
@@ -464,7 +462,7 @@ impl Executor for ExternallyCancelledExecutor {
 
 #[test]
 fn shared_cancellation_token_is_observed_at_the_next_dispatch_boundary() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let token = CancellationToken::new();
     let entered = Arc::new(Barrier::new(2));
     let released = Arc::new(Barrier::new(2));
@@ -489,7 +487,7 @@ fn shared_cancellation_token_is_observed_at_the_next_dispatch_boundary() {
                 "cancel",
                 Box::new(ExternallyCancelledExecutor {
                     label: "cancel",
-                    calls: Rc::clone(&calls),
+                    calls: Arc::clone(&calls),
                     entered,
                     released,
                 }),
@@ -507,7 +505,7 @@ fn shared_cancellation_token_is_observed_at_the_next_dispatch_boundary() {
         Err(ExecutionError::Cancelled)
     );
     canceller.join().expect("cancellation thread completes");
-    assert_eq!(&*calls.borrow(), &["cancel"]);
+    assert_eq!(&*calls.lock().unwrap(), &["cancel"]);
     assert!(token.is_cancelled());
     assert_eq!(control.remaining_fuel, 9);
 }
@@ -617,7 +615,7 @@ fn nested_try_reuses_root_fuel_without_resetting() {
 
 #[test]
 fn nested_try_observes_the_same_cancellation_token() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let token = CancellationToken::new();
     let program = ProgramSpec::new(
         vec![
@@ -649,7 +647,7 @@ fn nested_try_observes_the_same_cancellation_token() {
                 "cancel",
                 Box::new(CancellingExecutor {
                     label: "cancel",
-                    calls: Rc::clone(&calls),
+                    calls: Arc::clone(&calls),
                     token: token.clone(),
                 }),
             ),
@@ -666,7 +664,7 @@ fn nested_try_observes_the_same_cancellation_token() {
         execute(&program, entry(&program), &mut state, &mut control),
         Err(ExecutionError::Cancelled)
     );
-    assert_eq!(&*calls.borrow(), &["cancel"]);
+    assert_eq!(&*calls.lock().unwrap(), &["cancel"]);
 }
 
 struct ErrorMatcher;
@@ -679,7 +677,7 @@ impl Matcher for ErrorMatcher {
 
 #[test]
 fn execution_priority_is_cancelled_then_budget_then_ordinary_error_then_exit() {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let error_program = error_program(&calls);
 
     let token = CancellationToken::new();
@@ -695,7 +693,7 @@ fn execution_priority_is_cancelled_then_budget_then_ordinary_error_then_exit() {
         ),
         Err(ExecutionError::Cancelled)
     );
-    assert!(calls.borrow().is_empty());
+    assert!(calls.lock().unwrap().is_empty());
 
     let mut budget_state = state();
     let mut budget_control = ExecutionControl::with_fuel(0);
@@ -708,7 +706,7 @@ fn execution_priority_is_cancelled_then_budget_then_ordinary_error_then_exit() {
         ),
         Err(ExecutionError::BudgetExceeded)
     );
-    assert!(calls.borrow().is_empty());
+    assert!(calls.lock().unwrap().is_empty());
 
     let mut error_state = state();
     let mut error_control = ExecutionControl::with_fuel(1);
@@ -723,7 +721,7 @@ fn execution_priority_is_cancelled_then_budget_then_ordinary_error_then_exit() {
             "ordinary executor error".to_owned(),
         )))
     );
-    assert_eq!(&*calls.borrow(), &["error"]);
+    assert_eq!(&*calls.lock().unwrap(), &["error"]);
 
     let matcher_program = matcher_error_program();
     let mut matcher_state = state();
@@ -778,11 +776,11 @@ fn execution_priority_is_cancelled_then_budget_then_ordinary_error_then_exit() {
         ),
         Ok(ExecutionCompletion::Exited)
     );
-    assert_eq!(&*calls.borrow(), &["error", "exit"]);
+    assert_eq!(&*calls.lock().unwrap(), &["error", "exit"]);
 }
 
 fn error_program(
-    calls: &Rc<RefCell<Vec<&'static str>>>,
+    calls: &Arc<Mutex<Vec<&'static str>>>,
 ) -> atomdns_sequence_core::ValidatedProgram {
     ProgramSpec::new(
         vec![SequenceSpec::new(
@@ -814,7 +812,7 @@ fn matcher_error_program() -> atomdns_sequence_core::ValidatedProgram {
     .expect("valid matcher error program")
 }
 
-fn exit_program(calls: &Rc<RefCell<Vec<&'static str>>>) -> atomdns_sequence_core::ValidatedProgram {
+fn exit_program(calls: &Arc<Mutex<Vec<&'static str>>>) -> atomdns_sequence_core::ValidatedProgram {
     ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1113,7 +1111,7 @@ fn program_contract_snapshot() -> Phase3bProgramSnapshot {
 }
 
 fn no_exec_contract_snapshot() -> (ContractCheck, ContractCheck, ContractCheck) {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1132,7 +1130,7 @@ fn no_exec_contract_snapshot() -> (ContractCheck, ContractCheck, ContractCheck) 
     .validate()
     .expect("valid no-exec normalization program");
     let (result, _, _) = run_with_fuel(&program, 20);
-    let log = calls.borrow().clone();
+    let log = calls.lock().unwrap().clone();
     let main = program.sequence(entry(&program)).expect("validated main");
     (
         check(
@@ -1146,7 +1144,7 @@ fn no_exec_contract_snapshot() -> (ContractCheck, ContractCheck, ContractCheck) 
 }
 
 fn inline_order_contract_snapshot() -> Vec<&'static str> {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1165,13 +1163,13 @@ fn inline_order_contract_snapshot() -> Vec<&'static str> {
     .expect("valid inline order program");
     let (result, _, _) = run_with_fuel(&program, 20);
     assert_eq!(result, Ok(ExecutionCompletion::Completed));
-    let log = calls.borrow().clone();
+    let log = calls.lock().unwrap().clone();
     log[..2].to_vec()
 }
 
 fn repeated_program_contract_snapshot() -> (Vec<&'static str>, Vec<&'static str>, Vec<&'static str>)
 {
-    let matcher_calls = Rc::new(RefCell::new(Vec::new()));
+    let matcher_calls = Arc::new(Mutex::new(Vec::new()));
     let matcher_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1189,9 +1187,9 @@ fn repeated_program_contract_snapshot() -> (Vec<&'static str>, Vec<&'static str>
     .expect("valid repeated matcher program");
     let (matcher_result, _, _) = run_with_fuel(&matcher_program, 20);
     assert_eq!(matcher_result, Ok(ExecutionCompletion::Completed));
-    let matcher_order = matcher_calls.borrow().clone();
+    let matcher_order = matcher_calls.lock().unwrap().clone();
 
-    let executable_calls = Rc::new(RefCell::new(Vec::new()));
+    let executable_calls = Arc::new(Mutex::new(Vec::new()));
     let executable_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1206,7 +1204,7 @@ fn repeated_program_contract_snapshot() -> (Vec<&'static str>, Vec<&'static str>
     .expect("valid repeated executable program");
     let (executable_result, _, _) = run_with_fuel(&executable_program, 20);
     assert_eq!(executable_result, Ok(ExecutionCompletion::Completed));
-    let executable_order = executable_calls.borrow().clone();
+    let executable_order = executable_calls.lock().unwrap().clone();
     (matcher_order, executable_order.clone(), executable_order)
 }
 
@@ -1219,7 +1217,7 @@ fn symbolic_program_contract_snapshot() -> (ContractCheck, ContractCheck, Contra
 }
 
 fn synthetic_inline_snapshot() -> ContractCheck {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let inline_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1264,7 +1262,7 @@ fn synthetic_inline_snapshot() -> ContractCheck {
 }
 
 fn typed_namespace_snapshot() -> ContractCheck {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let typed_program = ProgramSpec::new(
         vec![
             SequenceSpec::new(
@@ -1332,7 +1330,7 @@ fn deterministic_validation_failure_snapshot() -> ContractCheck {
 
 struct SnapshotMatcher {
     label: &'static str,
-    calls: Rc<RefCell<Vec<&'static str>>>,
+    calls: Arc<Mutex<Vec<&'static str>>>,
     matched: bool,
     mutation: Option<StateMutation>,
     error: bool,
@@ -1340,7 +1338,7 @@ struct SnapshotMatcher {
 
 impl Matcher for SnapshotMatcher {
     fn evaluate(&self, _state: &ExecutionState) -> Result<MatchOutcome, MatcherError> {
-        self.calls.borrow_mut().push(self.label);
+        self.calls.lock().unwrap().push(self.label);
         if self.error {
             return Err(MatcherError::new("snapshot matcher error"));
         }
@@ -1350,7 +1348,7 @@ impl Matcher for SnapshotMatcher {
 
 fn snapshot_matcher(
     label: &'static str,
-    calls: &Rc<RefCell<Vec<&'static str>>>,
+    calls: &Arc<Mutex<Vec<&'static str>>>,
     matched: bool,
     mutation: Option<StateMutation>,
     error: Option<bool>,
@@ -1358,7 +1356,7 @@ fn snapshot_matcher(
     MatcherSpecInput::new(
         Box::new(SnapshotMatcher {
             label,
-            calls: Rc::clone(calls),
+            calls: Arc::clone(calls),
             matched,
             mutation,
             error: error.unwrap_or(false),
@@ -1369,13 +1367,13 @@ fn snapshot_matcher(
 }
 
 fn snapshot_reverse_matcher(
-    calls: &Rc<RefCell<Vec<&'static str>>>,
+    calls: &Arc<Mutex<Vec<&'static str>>>,
     metadata: DispatchMetadata,
 ) -> MatcherSpecInput {
     MatcherSpecInput::new(
         Box::new(SnapshotMatcher {
             label: "reverse",
-            calls: Rc::clone(calls),
+            calls: Arc::clone(calls),
             matched: true,
             mutation: Some(StateMutation::AddMark(49)),
             error: false,
@@ -1387,13 +1385,13 @@ fn snapshot_reverse_matcher(
 
 fn snapshot_metadata_matcher(
     label: &'static str,
-    calls: &Rc<RefCell<Vec<&'static str>>>,
+    calls: &Arc<Mutex<Vec<&'static str>>>,
     metadata: DispatchMetadata,
 ) -> MatcherSpecInput {
     MatcherSpecInput::new(
         Box::new(SnapshotMatcher {
             label,
-            calls: Rc::clone(calls),
+            calls: Arc::clone(calls),
             matched: true,
             mutation: None,
             error: false,
@@ -1404,7 +1402,7 @@ fn snapshot_metadata_matcher(
 }
 
 fn metadata_label_for_qtype(qtype: u16, metadata: DispatchMetadata) -> Option<String> {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1447,7 +1445,7 @@ fn matcher_contract_snapshot() -> Phase3bMatcherSnapshot {
 }
 
 fn matcher_order_snapshot() -> Vec<&'static str> {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1465,11 +1463,11 @@ fn matcher_order_snapshot() -> Vec<&'static str> {
     .expect("valid matcher order program");
     let (result, _, _) = run_with_fuel(&program, 2);
     assert_eq!(result, Ok(ExecutionCompletion::Completed));
-    calls.borrow().clone()
+    calls.lock().unwrap().clone()
 }
 
 fn matcher_short_circuit_snapshot() -> (ContractCheck, ContractCheck, ContractCheck) {
-    let false_calls = Rc::new(RefCell::new(Vec::new()));
+    let false_calls = Arc::new(Mutex::new(Vec::new()));
     let false_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1488,10 +1486,10 @@ fn matcher_short_circuit_snapshot() -> (ContractCheck, ContractCheck, ContractCh
     let (false_result, _, _) = run_with_fuel(&false_program, 1);
     let false_short_circuit = check(
         false_result == Ok(ExecutionCompletion::Completed)
-            && false_calls.borrow().as_slice() == ["false"],
+            && false_calls.lock().unwrap().as_slice() == ["false"],
     );
 
-    let error_calls = Rc::new(RefCell::new(Vec::new()));
+    let error_calls = Arc::new(Mutex::new(Vec::new()));
     let error_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1513,10 +1511,10 @@ fn matcher_short_circuit_snapshot() -> (ContractCheck, ContractCheck, ContractCh
             error_result,
             Err(ExecutionError::Matcher(MatcherError::Failed(message)))
                 if message == "snapshot matcher error"
-        ) && error_calls.borrow().as_slice() == ["before", "error"],
+        ) && error_calls.lock().unwrap().as_slice() == ["before", "error"],
     );
 
-    let mutation_calls = Rc::new(RefCell::new(Vec::new()));
+    let mutation_calls = Arc::new(Mutex::new(Vec::new()));
     let mutation_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1553,7 +1551,7 @@ fn matcher_short_circuit_snapshot() -> (ContractCheck, ContractCheck, ContractCh
 }
 
 fn reverse_matcher_snapshot() -> (ContractCheck, ContractCheck) {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1592,7 +1590,7 @@ fn routing_matcher_snapshot() -> (Option<String>, Option<String>, Vec<String>, C
         .collect::<Option<Vec<_>>>()
         .expect("switch5 labels");
 
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1633,7 +1631,7 @@ fn routing_matcher_snapshot() -> (Option<String>, Option<String>, Vec<String>, C
 }
 
 fn root_goto_snapshot() -> Vec<&'static str> {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![
             SequenceSpec::new(
@@ -1659,11 +1657,11 @@ fn root_goto_snapshot() -> Vec<&'static str> {
     .expect("valid root goto program");
     let (result, _, _) = run_with_fuel(&program, 20);
     assert_eq!(result, Ok(ExecutionCompletion::Completed));
-    calls.borrow().clone()
+    calls.lock().unwrap().clone()
 }
 
 fn root_jump_snapshot() -> Vec<&'static str> {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![
             SequenceSpec::new(
@@ -1689,11 +1687,11 @@ fn root_jump_snapshot() -> Vec<&'static str> {
     .expect("valid root jump program");
     let (result, _, _) = run_with_fuel(&program, 20);
     assert_eq!(result, Ok(ExecutionCompletion::Completed));
-    calls.borrow().clone()
+    calls.lock().unwrap().clone()
 }
 
 fn try_sequence_snapshot() -> (Vec<&'static str>, Vec<&'static str>) {
-    let normal_calls = Rc::new(RefCell::new(Vec::new()));
+    let normal_calls = Arc::new(Mutex::new(Vec::new()));
     let normal_program = ProgramSpec::new(
         vec![
             SequenceSpec::new(
@@ -1719,9 +1717,9 @@ fn try_sequence_snapshot() -> (Vec<&'static str>, Vec<&'static str>) {
     .expect("valid try normal program");
     let (normal_result, _, _) = run_with_fuel(&normal_program, 20);
     assert_eq!(normal_result, Ok(ExecutionCompletion::Completed));
-    let try_normal_log = normal_calls.borrow().clone();
+    let try_normal_log = normal_calls.lock().unwrap().clone();
 
-    let exit_calls = Rc::new(RefCell::new(Vec::new()));
+    let exit_calls = Arc::new(Mutex::new(Vec::new()));
     let exit_program = ProgramSpec::new(
         vec![
             SequenceSpec::new(
@@ -1744,13 +1742,13 @@ fn try_sequence_snapshot() -> (Vec<&'static str>, Vec<&'static str>) {
     .expect("valid try exit program");
     let (exit_result, _, _) = run_with_fuel(&exit_program, 20);
     assert_eq!(exit_result, Ok(ExecutionCompletion::Completed));
-    let try_exit_log = exit_calls.borrow().clone();
+    let try_exit_log = exit_calls.lock().unwrap().clone();
 
     (try_normal_log, try_exit_log)
 }
 
 fn try_fixture_snapshot() -> (Vec<&'static str>, bool) {
-    let fixture_calls = Rc::new(RefCell::new(Vec::new()));
+    let fixture_calls = Arc::new(Mutex::new(Vec::new()));
     let fixture_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1770,9 +1768,9 @@ fn try_fixture_snapshot() -> (Vec<&'static str>, bool) {
     .expect("valid try fixture program");
     let (fixture_result, _, _) = run_with_fuel(&fixture_program, 20);
     assert_eq!(fixture_result, Ok(ExecutionCompletion::Completed));
-    let try_fixture_log = fixture_calls.borrow().clone();
+    let try_fixture_log = fixture_calls.lock().unwrap().clone();
 
-    let error_calls = Rc::new(RefCell::new(Vec::new()));
+    let error_calls = Arc::new(Mutex::new(Vec::new()));
     let error_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1789,7 +1787,7 @@ fn try_fixture_snapshot() -> (Vec<&'static str>, bool) {
         error_result,
         Err(ExecutionError::Executor(ExecutorError::Failed(message)))
             if message == "ordinary executor error"
-    ) && error_calls.borrow().as_slice() == ["error"];
+    ) && error_calls.lock().unwrap().as_slice() == ["error"];
 
     (try_fixture_log, try_ordinary_error_propagates)
 }
@@ -1852,7 +1850,7 @@ fn root_reject_rcode(executable: ExecutableSpec) -> u16 {
 }
 
 fn inline_terminal_log(terminal: ExecutableSpec) -> (ExecutionCompletion, Vec<&'static str>) {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1876,12 +1874,12 @@ fn inline_terminal_log(terminal: ExecutableSpec) -> (ExecutionCompletion, Vec<&'
     let (result, _, _) = run_with_fuel(&program, 20);
     (
         result.expect("inline terminal completion"),
-        calls.borrow().clone(),
+        calls.lock().unwrap().clone(),
     )
 }
 
 fn inline_fallthrough_snapshot() -> Vec<&'static str> {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1900,11 +1898,11 @@ fn inline_fallthrough_snapshot() -> Vec<&'static str> {
     .expect("valid inline fall-through program");
     let (result, _, _) = run_with_fuel(&program, 20);
     assert_eq!(result, Ok(ExecutionCompletion::Completed));
-    calls.borrow().clone()
+    calls.lock().unwrap().clone()
 }
 
 fn inline_jump_snapshot() -> Vec<&'static str> {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![
             SequenceSpec::new(
@@ -1936,11 +1934,11 @@ fn inline_jump_snapshot() -> Vec<&'static str> {
     .expect("valid inline jump program");
     let (result, _, _) = run_with_fuel(&program, 30);
     assert_eq!(result, Ok(ExecutionCompletion::Completed));
-    calls.borrow().clone()
+    calls.lock().unwrap().clone()
 }
 
 fn inline_goto_snapshot() -> Vec<&'static str> {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![
             SequenceSpec::new(
@@ -1972,11 +1970,11 @@ fn inline_goto_snapshot() -> Vec<&'static str> {
     .expect("valid inline goto program");
     let (result, _, _) = run_with_fuel(&program, 30);
     assert_eq!(result, Ok(ExecutionCompletion::Completed));
-    calls.borrow().clone()
+    calls.lock().unwrap().clone()
 }
 
 fn inline_exit_snapshot() -> ExecutionCompletion {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -1998,12 +1996,12 @@ fn inline_exit_snapshot() -> ExecutionCompletion {
     .validate()
     .expect("valid inline exit program");
     let (result, _, _) = run_with_fuel(&program, 20);
-    assert_eq!(&*calls.borrow(), &["exec1"]);
+    assert_eq!(&*calls.lock().unwrap(), &["exec1"]);
     result.expect("inline exit completion")
 }
 
 fn inline_try_continuation_snapshot(exit_child: bool) -> Vec<&'static str> {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let child_rule = if exit_child {
         RuleSpec::unconditional(Some(vec![ExecutableSpec::Exit]))
     } else {
@@ -2037,11 +2035,11 @@ fn inline_try_continuation_snapshot(exit_child: bool) -> Vec<&'static str> {
     .expect("valid inline try continuation program");
     let (result, _, _) = run_with_fuel(&program, 30);
     assert_eq!(result, Ok(ExecutionCompletion::Completed));
-    calls.borrow().clone()
+    calls.lock().unwrap().clone()
 }
 
 fn safety_contract_snapshot() -> Phase3bSafetySnapshot {
-    let direct_calls = Rc::new(RefCell::new(Vec::new()));
+    let direct_calls = Arc::new(Mutex::new(Vec::new()));
     let direct_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -2053,9 +2051,9 @@ fn safety_contract_snapshot() -> Phase3bSafetySnapshot {
     .expect("valid direct fuel program");
     let (direct_result, direct_fixture_remaining_fuel, _) = run_with_fuel(&direct_program, 1);
     assert_eq!(direct_result, Ok(ExecutionCompletion::Completed));
-    assert_eq!(&*direct_calls.borrow(), &["fixture"]);
+    assert_eq!(&*direct_calls.lock().unwrap(), &["fixture"]);
 
-    let try_calls = Rc::new(RefCell::new(Vec::new()));
+    let try_calls = Arc::new(Mutex::new(Vec::new()));
     let try_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -2069,7 +2067,7 @@ fn safety_contract_snapshot() -> Phase3bSafetySnapshot {
     .expect("valid try fuel program");
     let (try_result, try_fixture_remaining_fuel, _) = run_with_fuel(&try_program, 2);
     assert_eq!(try_result, Ok(ExecutionCompletion::Completed));
-    assert_eq!(&*try_calls.borrow(), &["fixture"]);
+    assert_eq!(&*try_calls.lock().unwrap(), &["fixture"]);
 
     let (try_fixture_budget, try_fixture_ordinary_error, try_fixture_exit) =
         try_fixture_safety_results();
@@ -2079,7 +2077,7 @@ fn safety_contract_snapshot() -> Phase3bSafetySnapshot {
     let nested_try_cancelled = nested_try_cancelled_result();
     let external_cancel = external_cancel_result();
 
-    let budget_calls = Rc::new(RefCell::new(Vec::new()));
+    let budget_calls = Arc::new(Mutex::new(Vec::new()));
     let budget_program = inline_try_program(
         vec![RuleSpec::unconditional(Some(vec![fixture_exec("child")]))],
         &budget_calls,
@@ -2103,7 +2101,7 @@ fn safety_contract_snapshot() -> Phase3bSafetySnapshot {
         nested_try_cancelled,
         external_cancel,
         inline_budget: inline_budget.expect_err("inline budget must propagate"),
-        inline_budget_log: budget_calls.borrow().clone(),
+        inline_budget_log: budget_calls.lock().unwrap().clone(),
         inline_cancelled,
         inline_cancelled_log,
         priority_cancelled,
@@ -2114,7 +2112,7 @@ fn safety_contract_snapshot() -> Phase3bSafetySnapshot {
 }
 
 fn try_fixture_safety_results() -> (ExecutionError, ExecutionError, ExecutionCompletion) {
-    let error_calls = Rc::new(RefCell::new(Vec::new()));
+    let error_calls = Arc::new(Mutex::new(Vec::new()));
     let error_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -2127,13 +2125,13 @@ fn try_fixture_safety_results() -> (ExecutionError, ExecutionError, ExecutionCom
     .validate()
     .expect("valid try fixture error program");
     let (budget_result, _, _) = run_with_fuel(&error_program, 1);
-    assert!(error_calls.borrow().is_empty());
+    assert!(error_calls.lock().unwrap().is_empty());
     let try_fixture_budget = budget_result.expect_err("try fixture budget");
     let (error_result, _, _) = run_with_fuel(&error_program, 2);
-    assert_eq!(&*error_calls.borrow(), &["error"]);
+    assert_eq!(&*error_calls.lock().unwrap(), &["error"]);
     let try_fixture_ordinary_error = error_result.expect_err("try fixture ordinary error");
 
-    let exit_calls = Rc::new(RefCell::new(Vec::new()));
+    let exit_calls = Arc::new(Mutex::new(Vec::new()));
     let exit_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",
@@ -2151,7 +2149,7 @@ fn try_fixture_safety_results() -> (ExecutionError, ExecutionError, ExecutionCom
     .validate()
     .expect("valid try fixture exit program");
     let (exit_result, _, _) = run_with_fuel(&exit_program, 2);
-    assert_eq!(&*exit_calls.borrow(), &["exit"]);
+    assert_eq!(&*exit_calls.lock().unwrap(), &["exit"]);
     (
         try_fixture_budget,
         try_fixture_ordinary_error,
@@ -2160,7 +2158,7 @@ fn try_fixture_safety_results() -> (ExecutionError, ExecutionError, ExecutionCom
 }
 
 fn try_fixture_cancelled_result() -> ExecutionError {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let token = CancellationToken::new();
     token.cancel();
     let program = ProgramSpec::new(
@@ -2175,7 +2173,7 @@ fn try_fixture_cancelled_result() -> ExecutionError {
     .validate()
     .expect("valid try fixture cancellation program");
     let (result, _, _) = run_with_token(&program, 1, token);
-    assert!(calls.borrow().is_empty());
+    assert!(calls.lock().unwrap().is_empty());
     result.expect_err("try fixture cancellation")
 }
 
@@ -2258,7 +2256,7 @@ fn nested_try_cycle_result() -> ExecutionError {
 }
 
 fn nested_try_cancelled_result() -> ExecutionError {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let token = CancellationToken::new();
     let program = ProgramSpec::new(
         vec![
@@ -2287,7 +2285,7 @@ fn nested_try_cancelled_result() -> ExecutionError {
                 "cancel",
                 Box::new(CancellingExecutor {
                     label: "cancel",
-                    calls: Rc::clone(&calls),
+                    calls: Arc::clone(&calls),
                     token: token.clone(),
                 }),
             ),
@@ -2297,12 +2295,12 @@ fn nested_try_cancelled_result() -> ExecutionError {
     .validate()
     .expect("valid nested try cancellation program");
     let (result, _, _) = run_with_token(&program, 20, token);
-    assert_eq!(&*calls.borrow(), &["cancel"]);
+    assert_eq!(&*calls.lock().unwrap(), &["cancel"]);
     result.expect_err("nested try cancellation")
 }
 
 fn external_cancel_result() -> ExecutionError {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let token = CancellationToken::new();
     let entered = Arc::new(Barrier::new(2));
     let released = Arc::new(Barrier::new(2));
@@ -2327,7 +2325,7 @@ fn external_cancel_result() -> ExecutionError {
                 "cancel",
                 Box::new(ExternallyCancelledExecutor {
                     label: "cancel",
-                    calls: Rc::clone(&calls),
+                    calls: Arc::clone(&calls),
                     entered,
                     released,
                 }),
@@ -2339,12 +2337,12 @@ fn external_cancel_result() -> ExecutionError {
     .expect("valid external cancellation program");
     let (result, _, _) = run_with_token(&program, 10, token);
     canceller.join().expect("cancellation thread completes");
-    assert_eq!(&*calls.borrow(), &["cancel"]);
+    assert_eq!(&*calls.lock().unwrap(), &["cancel"]);
     result.expect_err("external cancellation")
 }
 
 fn inline_cancel_result() -> (ExecutionError, Vec<&'static str>) {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let token = CancellationToken::new();
     let program = ProgramSpec::new(
         vec![
@@ -2375,7 +2373,7 @@ fn inline_cancel_result() -> (ExecutionError, Vec<&'static str>) {
                 "cancel",
                 Box::new(CancellingExecutor {
                     label: "cancel",
-                    calls: Rc::clone(&calls),
+                    calls: Arc::clone(&calls),
                     token: token.clone(),
                 }),
             ),
@@ -2389,7 +2387,7 @@ fn inline_cancel_result() -> (ExecutionError, Vec<&'static str>) {
     let (result, _, _) = run_with_token(&program, 20, token);
     (
         result.expect_err("inline cancellation"),
-        calls.borrow().clone(),
+        calls.lock().unwrap().clone(),
     )
 }
 
@@ -2399,7 +2397,7 @@ fn priority_results() -> (
     ExecutionError,
     ExecutionCompletion,
 ) {
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let error_program = ProgramSpec::new(
         vec![SequenceSpec::new(
             "main",

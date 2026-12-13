@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use atomdns_matcher_core::MixMatcher;
@@ -401,7 +401,7 @@ pub struct SleepConfig {
 #[derive(Default)]
 pub struct LocalPlugins {
     pub rewrites: Vec<RewriteConfig>,
-    pub webinfos: Vec<Rc<WebInfo>>,
+    pub webinfos: Vec<Arc<WebInfo>>,
     pub domain_outputs: Vec<DomainOutputConfig>,
     pub requeries: Vec<RequeryConfig>,
     pub learners: Vec<crate::route_learner::RouteLearnerConfig>,
@@ -478,7 +478,7 @@ pub enum PreferenceFamily {
 pub struct PreferenceConfig {
     pub executable: ExecutableId,
     pub family: PreferenceFamily,
-    pub(crate) evidence: Rc<RefCell<BTreeMap<String, Instant>>>,
+    pub(crate) evidence: Arc<Mutex<BTreeMap<String, Instant>>>,
     pub(crate) clock: PreferenceClock,
 }
 
@@ -487,22 +487,22 @@ pub struct PreferenceConfig {
 /// changing DNS/cache wall-clock behavior.
 #[derive(Clone)]
 pub(crate) struct PreferenceClock {
-    now: Rc<dyn Fn() -> Instant>,
+    now: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
 impl PreferenceClock {
     pub(crate) fn system() -> Self {
         Self {
-            now: Rc::new(Instant::now),
+            now: Arc::new(Instant::now),
         }
     }
 
     #[allow(dead_code)]
     pub(crate) fn from_fn<F>(now: F) -> Self
     where
-        F: Fn() -> Instant + 'static,
+        F: Fn() -> Instant + Send + Sync + 'static,
     {
-        Self { now: Rc::new(now) }
+        Self { now: Arc::new(now) }
     }
 
     pub(crate) fn now(&self) -> Instant {
@@ -556,7 +556,7 @@ pub struct DomainSetConfig {
     /// tag or source path. Cache dependency closure uses this instead of
     /// invalidating every cache when any managed rule file changes.
     pub(crate) semantic_sha256: String,
-    pub managed: Option<Rc<ManagedDomainSet>>,
+    pub managed: Option<Arc<ManagedDomainSet>>,
     /// Why a query-only or conflicting shape is not a management target. The
     /// bounded API reports this explicitly instead of guessing.
     pub ineligible_reason: Option<String>,
@@ -609,10 +609,12 @@ pub struct CompiledConfig {
     /// means the compiler cannot prove reuse safe for that cache owner.
     pub(crate) cache_dependencies: Vec<Option<String>>,
     pub(crate) response_identities: std::collections::HashMap<(usize, usize), std::sync::Arc<str>>,
-    /// Generation-local shared `ip:port` strings for upstream peers (pre-populated
-    /// with configured endpoints and bounded to [`PEER_LABELS_CAP`] entries).
-    /// Only borrowed synchronously inside [`CompiledConfig::peer_text`], never across `.await`.
-    pub(crate) peer_labels: RefCell<Vec<(SocketAddr, SharedStr)>>,
+    /// Pre-populated immutable `ip:port` strings for configured upstream peers
+    /// (lock-free hot lookup).
+    pub(crate) fixed_peer_labels: Vec<(SocketAddr, SharedStr)>,
+    /// Additional dynamically discovered (e.g. bootstrapped) upstream peers,
+    /// bounded so `fixed_peer_labels.len() + dynamic_peer_labels.len() <= PEER_LABELS_CAP`.
+    pub(crate) dynamic_peer_labels: Mutex<Vec<(SocketAddr, SharedStr)>>,
     /// Ordered listener inventory. `listener` remains the primary helper view.
     pub listeners: Vec<ListenerConfig>,
     pub response_policies: Vec<ResponsePolicyConfig>,
@@ -653,12 +655,12 @@ pub struct CompiledConfig {
     pub api: Option<ApiConfig>,
     pub program: ValidatedProgram,
     /// Management state of the rule providers and their `domain_mapper`s.
-    pub(crate) rule_sources: Rc<crate::rule_sources::RuleSources>,
+    pub(crate) rule_sources: Arc<crate::rule_sources::RuleSources>,
 }
 
 pub struct ResponseIpRuleConfig {
     pub source_path: String,
-    pub prefixes: Vec<Rc<crate::policy::IpListHandle>>,
+    pub prefixes: Vec<Arc<crate::policy::IpListHandle>>,
 }
 
 const PEER_LABELS_CAP: usize = 64;
@@ -666,7 +668,7 @@ const PEER_LABELS_CAP: usize = 64;
 pub(crate) fn initial_peer_labels(
     forwards: &[ForwardConfig],
     definitions: &[ForwardDefinitionConfig],
-) -> RefCell<Vec<(SocketAddr, SharedStr)>> {
+) -> Vec<(SocketAddr, SharedStr)> {
     let mut labels: Vec<(SocketAddr, SharedStr)> = Vec::new();
     let mut insert = |peer: SocketAddr| {
         if labels.len() >= PEER_LABELS_CAP || labels.iter().any(|(addr, _)| *addr == peer) {
@@ -684,31 +686,33 @@ pub(crate) fn initial_peer_labels(
             }
         }
     }
-    RefCell::new(labels)
+    labels
 }
 
 impl CompiledConfig {
     /// Returns the formatted `ip:port` text for an upstream peer, reusing a
     /// generation-local shared label table bounded to [`PEER_LABELS_CAP`] entries.
     ///
-    /// Borrows `self.peer_labels` only synchronously within this call; callers
-    /// never hold a borrow guard across an `.await`.
+    /// Configured endpoints hit the immutable `fixed_peer_labels` table with zero
+    /// locking; dynamic bootstrapped peers fall back to `dynamic_peer_labels`.
     #[must_use]
     pub(crate) fn peer_text(&self, peer: SocketAddr) -> SharedStr {
         if let Some((_, label)) = self
-            .peer_labels
-            .borrow()
+            .fixed_peer_labels
             .iter()
             .find(|(addr, _)| *addr == peer)
         {
             return label.clone();
         }
-        let label = SharedStr::from(peer.to_string());
-        let mut labels = self.peer_labels.borrow_mut();
+        let mut labels = self
+            .dynamic_peer_labels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some((_, existing)) = labels.iter().find(|(addr, _)| *addr == peer) {
             return existing.clone();
         }
-        if labels.len() < PEER_LABELS_CAP {
+        let label = SharedStr::from(peer.to_string());
+        if self.fixed_peer_labels.len() + labels.len() < PEER_LABELS_CAP {
             labels.push((peer, label.clone()));
         }
         label
@@ -2011,7 +2015,7 @@ struct PluginCatalog<'a> {
     /// The direct matcher of each referenced `adguard_rule`, built once and
     /// shared by every reference (a hot reload republishes it).
     adguard_direct:
-        &'a RefCell<BTreeMap<String, Rc<crate::rule_sources::Live<providers::Filtered>>>>,
+        &'a RefCell<BTreeMap<String, Arc<crate::rule_sources::Live<providers::Filtered>>>>,
     fast_marks: &'a [(String, FastMarkConfig)],
     /// Every `feature_flag` with this generation's value.
     flags: &'a [flags::Flag],
@@ -2052,13 +2056,13 @@ impl PluginCatalog<'_> {
     fn adguard_matcher(&self, tag: &str) -> Option<Result<DomainSetHandle, String>> {
         let rules = self.adguard_rules.get(tag)?;
         if let Some(live) = self.adguard_direct.borrow().get(tag) {
-            return Some(Ok(DomainSetHandle::Filtered(Rc::clone(live))));
+            return Some(Ok(DomainSetHandle::Filtered(Arc::clone(live))));
         }
         Some(rules.filtered(tag).map(|filtered| {
-            let live = Rc::new(crate::rule_sources::Live::new(filtered));
+            let live = Arc::new(crate::rule_sources::Live::new(filtered));
             self.adguard_direct
                 .borrow_mut()
-                .insert(tag.to_owned(), Rc::clone(&live));
+                .insert(tag.to_owned(), Arc::clone(&live));
             DomainSetHandle::Filtered(live)
         }))
     }
@@ -2201,7 +2205,7 @@ fn compile_definitions(
         });
         let (managed, ineligible_reason, handle) = match (set.candidate, conflicting_tags) {
             (Some(candidate), None) => {
-                let provider = Rc::new(ManagedDomainSet::new(
+                let provider = Arc::new(ManagedDomainSet::new(
                     set.tag.clone(),
                     candidate.file,
                     candidate.source_path,
@@ -2209,7 +2213,7 @@ fn compile_definitions(
                     set.matcher,
                 ));
                 (
-                    Some(Rc::clone(&provider)),
+                    Some(Arc::clone(&provider)),
                     None,
                     DomainSetHandle::Managed(provider),
                 )
@@ -2221,9 +2225,9 @@ fn compile_definitions(
                     candidate.file.display(),
                     others.join(", ")
                 )),
-                DomainSetHandle::Fixed(Rc::new(set.matcher)),
+                DomainSetHandle::Fixed(Arc::new(set.matcher)),
             ),
-            (None, _) => (None, None, DomainSetHandle::Fixed(Rc::new(set.matcher))),
+            (None, _) => (None, None, DomainSetHandle::Fixed(Arc::new(set.matcher))),
         };
         domain_sets.push((set.tag.clone(), handle.clone()));
         domain_set_configs.push(DomainSetConfig {
@@ -2244,8 +2248,8 @@ fn compile_definitions(
     let mut flow_setters = Vec::new();
     let mut tag_setters = Vec::new();
     let named_sleeps = RefCell::new(Vec::new());
-    let mut rewrites: Vec<(String, Rc<Rewrite>)> = Vec::new();
-    let mut webinfos: Vec<Rc<WebInfo>> = Vec::new();
+    let mut rewrites: Vec<(String, Arc<Rewrite>)> = Vec::new();
+    let mut webinfos: Vec<Arc<WebInfo>> = Vec::new();
     let mut pending_outputs: Vec<PendingOutput> = Vec::new();
     let mut pending_learners: Vec<PendingLearner> = Vec::new();
     let mut pending_rules: Vec<usize> = Vec::new();
@@ -2256,7 +2260,7 @@ fn compile_definitions(
     let mut listeners = Vec::new();
     let mut provider_rules: BTreeMap<String, providers::ProviderRules> = BTreeMap::new();
     let mut adguard_rules: BTreeMap<String, providers::AdguardRules> = BTreeMap::new();
-    let mut rule_providers: Vec<Rc<crate::rule_sources::Provider>> = Vec::new();
+    let mut rule_providers: Vec<Arc<crate::rule_sources::Provider>> = Vec::new();
     for (index, plugin) in definitions.iter().enumerate() {
         match kinds[index].1 {
             PluginKind::Ecs => {
@@ -2280,7 +2284,7 @@ fn compile_definitions(
                 let path = format!("{}.args", plugin.source_path);
                 let policy = if kinds[index].1 == PluginKind::Hosts {
                     let mut candidate_inputs = candidate_inputs.borrow_mut();
-                    ResponsePolicy::Hosts(Rc::new(policy::hosts_with_inputs(
+                    ResponsePolicy::Hosts(Arc::new(policy::hosts_with_inputs(
                         &inline,
                         &files,
                         &path,
@@ -2288,7 +2292,7 @@ fn compile_definitions(
                     )?))
                 } else {
                     let mut candidate_inputs = candidate_inputs.borrow_mut();
-                    ResponsePolicy::Redirect(Rc::new(policy::redirects_with_inputs(
+                    ResponsePolicy::Redirect(Arc::new(policy::redirects_with_inputs(
                         &inline,
                         &files,
                         &path,
@@ -2359,7 +2363,7 @@ fn compile_definitions(
                     management: Some(crate::managed_ip::ManagedIpSet::new(
                         &inline,
                         &files,
-                        Rc::clone(&prefixes),
+                        Arc::clone(&prefixes),
                     )),
                     prefixes,
                 });
@@ -2372,8 +2376,8 @@ fn compile_definitions(
                     PluginKind::DomainSetLight => {
                         let spec = providers::light_spec(plugin)?;
                         let rules = providers::load_light(&spec, inputs.as_mut())?;
-                        rule_providers.push(Rc::new(Provider::light(spec)));
-                        Rc::new(rules)
+                        rule_providers.push(Arc::new(Provider::light(spec)));
+                        Arc::new(rules)
                     }
                     PluginKind::SdSetLight => {
                         let spec = providers::manifest_spec(plugin, providers::Schema::Sd)?;
@@ -2381,8 +2385,8 @@ fn compile_definitions(
                         let (rules, counts) =
                             providers::load_sd(&spec, &manifest.entries, inputs.as_mut());
                         rule_providers
-                            .push(Rc::new(Provider::manifest(spec, manifest, counts, None)));
-                        Rc::new(rules)
+                            .push(Arc::new(Provider::manifest(spec, manifest, counts, None)));
+                        Arc::new(rules)
                     }
                     _ => {
                         let spec = providers::manifest_spec(plugin, providers::Schema::Adguard)?;
@@ -2393,10 +2397,10 @@ fn compile_definitions(
                             false,
                             inputs.as_mut(),
                         );
-                        let deny = Rc::clone(&rules.deny);
+                        let deny = Arc::clone(&rules.deny);
                         adguard_rules.insert(plugin.tag.clone(), rules);
                         rule_providers
-                            .push(Rc::new(Provider::manifest(spec, manifest, counts, None)));
+                            .push(Arc::new(Provider::manifest(spec, manifest, counts, None)));
                         deny
                     }
                 };
@@ -2407,13 +2411,13 @@ fn compile_definitions(
                 let spec = providers::manifest_spec(plugin, providers::Schema::Si)?;
                 let manifest = providers::read_manifest(&spec, inputs.as_mut())?;
                 let (list, counts) = providers::load_si(&spec, &manifest.entries, inputs.as_mut());
-                let handle = Rc::new(crate::policy::IpListHandle::new(Rc::new(list)));
+                let handle = Arc::new(crate::policy::IpListHandle::new(Arc::new(list)));
                 ip_sets.push(IpSetConfig {
                     tag: plugin.tag.clone(),
-                    prefixes: Rc::clone(&handle),
+                    prefixes: Arc::clone(&handle),
                     management: None,
                 });
-                rule_providers.push(Rc::new(crate::rule_sources::Provider::manifest(
+                rule_providers.push(Arc::new(crate::rule_sources::Provider::manifest(
                     spec,
                     manifest,
                     counts,
@@ -2442,7 +2446,7 @@ fn compile_definitions(
             PluginKind::Rewrite => {
                 let (rewrite, files) = compile_rewrite(plugin)?;
                 known_artifacts.extend(files);
-                rewrites.push((plugin.tag.clone(), Rc::new(rewrite)));
+                rewrites.push((plugin.tag.clone(), Arc::new(rewrite)));
             }
             // Validated and resolved by the settings overlay before compiling.
             PluginKind::Socks5Proxy | PluginKind::EcsAddress => {}
@@ -2451,7 +2455,7 @@ fn compile_definitions(
                 known_artifacts.push(file);
                 requeries.push(RequeryConfig {
                     tag: plugin.tag.clone(),
-                    runtime: Rc::new(requery),
+                    runtime: Arc::new(requery),
                 });
             }
             PluginKind::DomainOutput => {
@@ -2469,7 +2473,7 @@ fn compile_definitions(
             PluginKind::WebInfo => {
                 let (webinfo, file) = compile_webinfo(plugin)?;
                 known_artifacts.push(file);
-                webinfos.push(Rc::new(webinfo));
+                webinfos.push(Arc::new(webinfo));
             }
             PluginKind::Fallback => {
                 fallback_definitions.push(compile_fallback(plugin)?);
@@ -2532,7 +2536,7 @@ fn compile_definitions(
     // Mappers compile after every provider is loaded, so a rule may name a
     // provider declared later without changing the result.
     let mut domain_mappers: Vec<DomainMapperConfig> = Vec::new();
-    let mut mapper_slots: Vec<Rc<crate::rule_sources::MapperSlot>> = Vec::new();
+    let mut mapper_slots: Vec<Arc<crate::rule_sources::MapperSlot>> = Vec::new();
     {
         let provider_kinds: Vec<(String, String)> = definitions
             .iter()
@@ -2553,23 +2557,23 @@ fn compile_definitions(
                     provider_rules.get(tag).map(|rules| rules.as_slice())
                 })?;
                 let mapper = spec.config(matcher);
-                mapper_slots.push(Rc::new(crate::rule_sources::MapperSlot::new(
+                mapper_slots.push(Arc::new(crate::rule_sources::MapperSlot::new(
                     spec,
-                    Rc::clone(&mapper.matcher),
+                    Arc::clone(&mapper.matcher),
                 )));
                 domain_mappers.push(mapper);
             }
         }
     }
     drop(provider_rules);
-    let mut domain_outputs: Vec<(String, Rc<DomainOutput>)> = Vec::new();
+    let mut domain_outputs: Vec<(String, Arc<DomainOutput>)> = Vec::new();
     for pending in pending_outputs {
         domain_outputs.push((
             pending.tag.clone(),
-            Rc::new(DomainOutput::new(&pending.tag, pending.settings)),
+            Arc::new(DomainOutput::new(&pending.tag, pending.settings)),
         ));
     }
-    let mut learners: Vec<(String, Rc<crate::route_learner::RouteLearner>)> = Vec::new();
+    let mut learners: Vec<(String, Arc<crate::route_learner::RouteLearner>)> = Vec::new();
     for pending in pending_learners {
         for spec in &pending.settings.categories {
             let taken = kinds.iter().any(|(tag, _, _)| *tag == spec.tag)
@@ -2586,7 +2590,7 @@ fn compile_definitions(
                 ));
             }
         }
-        let learner = Rc::new(crate::route_learner::RouteLearner::new(
+        let learner = Arc::new(crate::route_learner::RouteLearner::new(
             &pending.tag,
             pending.settings,
         ));
@@ -2604,7 +2608,7 @@ fn compile_definitions(
             })?;
         if !mapper
             .learner
-            .set(Rc::clone(&learner), mapper.default_tag())
+            .set(Arc::clone(&learner), mapper.default_tag())
         {
             return Err(ConfigError::new(
                 format!("{}.args.target_mapper", pending.path),
@@ -2638,12 +2642,12 @@ fn compile_definitions(
         sleeps: &named_sleeps,
         quick_caches: &quick_caches,
     };
-    let mut route_learns: Vec<(String, Rc<crate::route_learner::RouteLearn>)> = Vec::new();
+    let mut route_learns: Vec<(String, Arc<crate::route_learner::RouteLearn>)> = Vec::new();
     for index in pending_rules {
         let plugin = &definitions[index];
         route_learns.push((
             plugin.tag.clone(),
-            Rc::new(compile_route_learn(plugin, &learners, &catalog)?),
+            Arc::new(compile_route_learn(plugin, &learners, &catalog)?),
         ));
     }
     let mut sequences = Vec::new();
@@ -2925,7 +2929,7 @@ fn compile_definitions(
             Ok(PreferenceConfig {
                 executable: external_id(&program, &name, "$.plugins.sequence.args")?,
                 family,
-                evidence: Rc::new(RefCell::new(BTreeMap::new())),
+                evidence: Arc::new(Mutex::new(BTreeMap::new())),
                 clock: PreferenceClock::system(),
             })
         })
@@ -3035,7 +3039,7 @@ fn compile_definitions(
     }
     for (tag, live) in adguard_direct.borrow().iter() {
         if let Some(provider) = rule_providers.iter().find(|p| p.tag == *tag) {
-            provider.attach_filtered(Rc::clone(live));
+            provider.attach_filtered(Arc::clone(live));
         }
     }
     // Decide eligibility only after every sequence (including anonymous &file
@@ -3059,7 +3063,7 @@ fn compile_definitions(
             management.reason = Some("the file is shared with other configuration readers".into());
         }
     }
-    let peer_labels = initial_peer_labels(&compiled_forwards, &forward_compiler.definitions);
+    let fixed_peer_labels = initial_peer_labels(&compiled_forwards, &forward_compiler.definitions);
     let compiled = CompiledConfig {
         ui_base: None,
         settings: settings::Settings::default(),
@@ -3072,7 +3076,8 @@ fn compile_definitions(
         generation: 0,
         cache_dependencies: Vec::new(),
         response_identities,
-        peer_labels,
+        fixed_peer_labels,
+        dynamic_peer_labels: Mutex::new(Vec::new()),
         listeners: listeners
             .into_iter()
             .map(|(listener, _)| listener)
@@ -3110,7 +3115,7 @@ fn compile_definitions(
         pending_ip_seeds,
         api,
         program,
-        rule_sources: Rc::new(crate::rule_sources::RuleSources::new(
+        rule_sources: Arc::new(crate::rule_sources::RuleSources::new(
             rule_providers,
             mapper_slots,
         )),
@@ -3772,7 +3777,7 @@ fn compile_route_learner(plugin: &RawPlugin) -> Result<PendingLearner, ConfigErr
 /// the listed categories of a `route_learner`.
 fn compile_route_learn(
     plugin: &RawPlugin,
-    learners: &[(String, Rc<crate::route_learner::RouteLearner>)],
+    learners: &[(String, Arc<crate::route_learner::RouteLearner>)],
     catalog: &PluginCatalog<'_>,
 ) -> Result<crate::route_learner::RouteLearn, ConfigError> {
     let path = format!("{}.args", plugin.source_path);
@@ -3782,7 +3787,7 @@ fn compile_route_learn(
     let learner = learners
         .iter()
         .find(|(tag, _)| *tag == learner_tag)
-        .map(|(_, learner)| Rc::clone(learner))
+        .map(|(_, learner)| Arc::clone(learner))
         .ok_or_else(|| {
             ConfigError::new(
                 format!("{path}.learner"),
@@ -4726,7 +4731,7 @@ fn compile_qname(
     if has_inline {
         groups.push((
             format!("inline:{path}#{}", first_inline_index.unwrap_or(0)),
-            DomainSetHandle::Fixed(Rc::new(inline)),
+            DomainSetHandle::Fixed(Arc::new(inline)),
         ));
     }
     Ok(QnameMatcher::new(groups))
@@ -5891,7 +5896,7 @@ fn compile_response_ip(
     path: &str,
     catalog: &PluginCatalog<'_>,
     base: &Path,
-) -> Result<Vec<Rc<crate::policy::IpListHandle>>, ConfigError> {
+) -> Result<Vec<Arc<crate::policy::IpListHandle>>, ConfigError> {
     if args.is_empty() {
         return Err(ConfigError::new(
             path,
@@ -5915,7 +5920,7 @@ fn compile_response_ip(
                         ConfigError::new(path, reason)
                     }
                 })?;
-            lists.push(Rc::clone(&set.prefixes));
+            lists.push(Arc::clone(&set.prefixes));
         } else if let Some(file) = token.strip_prefix('&') {
             if file.is_empty() {
                 return Err(ConfigError::new(path, "empty IP file reference"));
@@ -5943,7 +5948,7 @@ fn compile_response_ip(
         },
     )?;
     prefixes.rebuild();
-    lists.push(Rc::new(crate::policy::IpListHandle::new(Rc::new(prefixes))));
+    lists.push(Arc::new(crate::policy::IpListHandle::new(Arc::new(prefixes))));
     Ok(lists)
 }
 
@@ -6782,13 +6787,27 @@ plugins:
             let label = config.peer_text(peer);
             assert_eq!(label.as_str(), format!("203.0.113.1:{port}"));
         }
-        assert_eq!(config.peer_labels.borrow().len(), super::PEER_LABELS_CAP);
+        let total_cached = || {
+            config.fixed_peer_labels.len()
+                + config
+                    .dynamic_peer_labels
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len()
+        };
+        assert_eq!(total_cached(), super::PEER_LABELS_CAP);
         // Overflow peer still formats accurately without inserting into the capped table.
         let overflow: SocketAddr = "203.0.113.99:53".parse().unwrap();
         let o1 = config.peer_text(overflow);
         let o2 = config.peer_text(overflow);
         assert_eq!(o1.as_str(), "203.0.113.99:53");
         assert!(!o1.ptr_eq(&o2));
-        assert_eq!(config.peer_labels.borrow().len(), super::PEER_LABELS_CAP);
+        assert_eq!(total_cached(), super::PEER_LABELS_CAP);
+    }
+
+    #[test]
+    fn compiled_config_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<super::CompiledConfig>();
     }
 }

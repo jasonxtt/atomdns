@@ -9,14 +9,14 @@
 //! reference product: a line is exactly two fields, only whole-line `#`
 //! comments are skipped, and a rule file that does not exist is allowed.
 
-use std::cell::RefCell;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+
+use crate::sharded::ShardedArc;
 
 use atomdns_matcher_core::{MixMatcher, normalize};
 use atomdns_sequence_core::{ExecutionState, RoutingField, SequenceId, SharedStr, StateMutation};
@@ -264,7 +264,7 @@ impl DnsServer {
 
 /// The runtime owner of one `rewrite` plugin.
 pub struct Rewrite {
-    rules: RefCell<Rc<RuleSet>>,
+    rules: ShardedArc<RuleSet>,
     /// All configured files; the first one is where `/post` writes.
     files: Vec<PathBuf>,
     dns: DnsServer,
@@ -276,7 +276,7 @@ pub struct Rewrite {
 pub struct RewriteConfig {
     pub tag: String,
     pub executable: atomdns_sequence_core::ExecutableId,
-    pub runtime: Rc<Rewrite>,
+    pub runtime: Arc<Rewrite>,
     /// The sequence a `dns: $tag` setting names, resolved at compile time.
     pub sequence: Option<SequenceId>,
 }
@@ -311,7 +311,7 @@ impl Rewrite {
         }
         let set = builder.finish()?;
         Ok(Self {
-            rules: RefCell::new(Rc::new(set)),
+            rules: ShardedArc::new(set),
             files,
             dns,
             write_lock: tokio::sync::Mutex::new(()),
@@ -326,8 +326,8 @@ impl Rewrite {
         }
     }
 
-    fn current(&self) -> Rc<RuleSet> {
-        Rc::clone(&self.rules.borrow())
+    fn current(&self) -> Arc<RuleSet> {
+        self.rules.get()
     }
 
     /// Answers `state`'s query when a rule matches. `cancellations` end a
@@ -359,8 +359,7 @@ impl Rewrite {
         let Some(name) = crate::matchers::wire_name_to_ascii_domain(&question.qname_wire) else {
             return RewriteStart::NoMatch;
         };
-        let rules = self.current();
-        let Some(target) = rules.lookup(&name).cloned() else {
+        let Some(target) = self.rules.with(|rules| rules.lookup(&name).cloned()) else {
             return RewriteStart::NoMatch;
         };
         state.apply_mutation(StateMutation::SetRouting {
@@ -522,7 +521,7 @@ impl Rewrite {
         let mut content = set.lines.join("\n");
         content.push('\n');
         let count = set.len();
-        *self.rules.borrow_mut() = Rc::new(set);
+        let _ = self.rules.replace(Arc::new(set));
         let written = crate::transaction::blocking_io(move || {
             crate::rule_sources::write_atomically(&file, content.as_bytes())
         });

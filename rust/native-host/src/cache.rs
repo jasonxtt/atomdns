@@ -1,11 +1,11 @@
 use atomdns_matcher_core::IpPrefixList;
 use atomdns_upstream_core::TransportCancellation;
 use hickory_proto::op::Message;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use atomdns_cache_core::{CacheConfig, CacheError, NativeCache};
@@ -15,6 +15,7 @@ use atomdns_dns_core::{
 };
 
 use crate::config::CacheId;
+use crate::sharded::ShardedCounter;
 
 const CACHE_CAPACITY: u64 = 64;
 const CACHE_LAZY_TTL_SECS: u32 = 0;
@@ -28,7 +29,7 @@ const RETENTION_MAX_NOERROR_SECS: u32 = 300;
 
 /// A monotonic clock expressed in the same elapsed-second epoch for every
 /// operation on one host-owned cache.
-pub trait CacheClock {
+pub trait CacheClock: Send + Sync {
     /// Returns elapsed whole seconds since the clock's private epoch.
     fn now_seconds(&self) -> Result<i64, CacheAdapterError>;
     fn wall_seconds(&self) -> Result<i64, CacheAdapterError> {
@@ -61,38 +62,43 @@ impl CacheClock for MonotonicCacheClock {
 /// A deterministic whole-second clock for adapter and request-driver tests.
 #[derive(Clone)]
 pub struct CacheTestClock {
-    seconds: Rc<Cell<u64>>,
-    wall: Rc<Cell<u64>>,
+    seconds: Arc<AtomicU64>,
+    wall: Arc<AtomicU64>,
 }
 
 impl CacheTestClock {
     #[must_use]
     pub fn new(seconds: u64) -> Self {
         Self {
-            seconds: Rc::new(Cell::new(seconds)),
-            wall: Rc::new(Cell::new(seconds)),
+            seconds: Arc::new(AtomicU64::new(seconds)),
+            wall: Arc::new(AtomicU64::new(seconds)),
         }
     }
 
     pub fn set_wall(&self, seconds: u64) {
-        self.wall.set(seconds);
+        self.wall.store(seconds, Ordering::Relaxed);
     }
 
     pub fn set(&self, seconds: u64) {
-        self.seconds.set(seconds);
+        self.seconds.store(seconds, Ordering::Relaxed);
     }
 
     pub fn advance(&self, seconds: u64) {
-        self.seconds.set(self.seconds.get().saturating_add(seconds));
+        let _ = self
+            .seconds
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_add(seconds))
+            });
     }
 }
 
 impl CacheClock for CacheTestClock {
     fn wall_seconds(&self) -> Result<i64, CacheAdapterError> {
-        i64::try_from(self.wall.get()).map_err(|_| CacheAdapterError::ClockOverflow)
+        i64::try_from(self.wall.load(Ordering::Relaxed)).map_err(|_| CacheAdapterError::ClockOverflow)
     }
     fn now_seconds(&self) -> Result<i64, CacheAdapterError> {
-        i64::try_from(self.seconds.get()).map_err(|_| CacheAdapterError::ClockOverflow)
+        i64::try_from(self.seconds.load(Ordering::Relaxed))
+            .map_err(|_| CacheAdapterError::ClockOverflow)
     }
 }
 
@@ -135,12 +141,12 @@ impl From<CacheError> for CacheAdapterError {
 /// One host-owned adapter around one owned cache-core store.
 #[derive(Clone)]
 pub struct NativeCacheAdapter {
-    cache: Rc<NativeCache>,
-    clock: Rc<dyn CacheClock>,
+    cache: Arc<NativeCache>,
+    clock: Arc<dyn CacheClock>,
     lazy_ttl: u32,
     enable_ecs: bool,
-    exclusions: Rc<IpPrefixList>,
-    owner: Rc<CacheOwner>,
+    exclusions: Arc<IpPrefixList>,
+    owner: Arc<CacheOwner>,
     dump_file: Option<std::path::PathBuf>,
     dump_interval: u64,
 }
@@ -148,12 +154,12 @@ pub struct NativeCacheAdapter {
 impl NativeCacheAdapter {
     /// Creates the native Phase 5A cache with the reviewed fixed W2 capacity.
     pub fn new() -> Result<Self, CacheAdapterError> {
-        Self::with_clock(Rc::new(MonotonicCacheClock::new()))
+        Self::with_clock(Arc::new(MonotonicCacheClock::new()))
     }
 
     /// Creates a cache with an injected clock. The clock is private to this
     /// cache instance, so stored and lookup timestamps cannot mix epochs.
-    pub fn with_clock(clock: Rc<dyn CacheClock>) -> Result<Self, CacheAdapterError> {
+    pub fn with_clock(clock: Arc<dyn CacheClock>) -> Result<Self, CacheAdapterError> {
         Self::with_capacity_and_clock(CACHE_CAPACITY, clock)
     }
 
@@ -161,7 +167,7 @@ impl NativeCacheAdapter {
     pub fn with_options_and_clock(
         capacity: u64,
         lazy_cache_ttl_secs: u32,
-        clock: Rc<dyn CacheClock>,
+        clock: Arc<dyn CacheClock>,
     ) -> Result<Self, CacheAdapterError> {
         let cache = NativeCache::new(CacheConfig {
             capacity,
@@ -169,14 +175,14 @@ impl NativeCacheAdapter {
             flags: 0,
         })?;
         Ok(Self {
-            cache: Rc::new(cache),
+            cache: Arc::new(cache),
             clock,
             lazy_ttl: lazy_cache_ttl_secs,
             enable_ecs: false,
-            owner: Rc::new(CacheOwner::new()),
+            owner: Arc::new(CacheOwner::new()),
             dump_file: None,
             dump_interval: 600,
-            exclusions: Rc::new({
+            exclusions: Arc::new({
                 let mut list = IpPrefixList::new();
                 list.rebuild();
                 list
@@ -189,7 +195,7 @@ impl NativeCacheAdapter {
     /// the reviewed W2 contract.
     pub fn with_capacity_and_clock(
         capacity: u64,
-        clock: Rc<dyn CacheClock>,
+        clock: Arc<dyn CacheClock>,
     ) -> Result<Self, CacheAdapterError> {
         Self::with_options_and_clock(capacity, CACHE_LAZY_TTL_SECS, clock)
     }
@@ -214,7 +220,7 @@ impl NativeCacheAdapter {
             }
         }
         list.rebuild();
-        self.exclusions = Rc::new(list);
+        self.exclusions = Arc::new(list);
         self
     }
 
@@ -230,7 +236,7 @@ impl NativeCacheAdapter {
 
     /// Test constructor using a deterministic clock and a fresh store.
     pub fn for_test(clock: CacheTestClock) -> Result<Self, CacheAdapterError> {
-        Self::with_clock(Rc::new(clock))
+        Self::with_clock(Arc::new(clock))
     }
 
     /// Returns the key bytes used by the in-memory native cache.
@@ -252,12 +258,10 @@ impl NativeCacheAdapter {
         foreground: bool,
     ) -> Result<Option<CacheHit>, CacheAdapterError> {
         if foreground {
-            self.owner
-                .queries
-                .set(self.owner.queries.get().saturating_add(1));
+            self.owner.queries.inc();
         }
 
-        if self.owner.failed.get() {
+        if self.owner.failed.load(Ordering::Acquire) {
             return Err(CacheAdapterError::Closed);
         }
         let Some((key, request_id)) = query_key_and_id(query, self.enable_ecs)? else {
@@ -268,11 +272,9 @@ impl NativeCacheAdapter {
             return Ok(None);
         };
         if foreground {
-            self.owner.hits.set(self.owner.hits.get().saturating_add(1));
+            self.owner.hits.inc();
             if lookup.state == atomdns_cache_core::LookupState::Lazy {
-                self.owner
-                    .lazy_hits
-                    .set(self.owner.lazy_hits.get().saturating_add(1));
+                self.owner.lazy_hits.inc();
             }
         }
         // `lookup.response` is already this caller's private TTL-adjusted copy,
@@ -304,7 +306,7 @@ impl NativeCacheAdapter {
             adapter: self.clone(),
             key,
             question,
-            generation: self.owner.generation.get(),
+            generation: self.owner.generation.load(Ordering::Acquire),
             flight: None,
         }))
     }
@@ -323,11 +325,9 @@ impl NativeCacheAdapter {
         allow_singleflight: bool,
     ) -> Result<CacheLookupOrFlight, CacheAdapterError> {
         if foreground {
-            self.owner
-                .queries
-                .set(self.owner.queries.get().saturating_add(1));
+            self.owner.queries.inc();
         }
-        if self.owner.failed.get() {
+        if self.owner.failed.load(Ordering::Acquire) {
             return Err(CacheAdapterError::Closed);
         }
         let Some((key, header, question)) = query_key_question(query, self.enable_ecs)? else {
@@ -337,11 +337,9 @@ impl NativeCacheAdapter {
         if let Some(lookup) = self.cache.lookup(&key, now)? {
             if lookup.state == atomdns_cache_core::LookupState::Fresh || allow_lazy {
                 if foreground {
-                    self.owner.hits.set(self.owner.hits.get().saturating_add(1));
+                    self.owner.hits.inc();
                     if lookup.state == atomdns_cache_core::LookupState::Lazy {
-                        self.owner
-                            .lazy_hits
-                            .set(self.owner.lazy_hits.get().saturating_add(1));
+                        self.owner.lazy_hits.inc();
                     }
                 }
                 let mut response = lookup.response;
@@ -363,9 +361,9 @@ impl NativeCacheAdapter {
             }
         }
         let flight = if allow_singleflight
-            && !self.owner.stopped.get()
-            && !self.owner.failed.get()
-            && !self.owner.blocked.get()
+            && !self.owner.stopped.load(Ordering::Acquire)
+            && !self.owner.failed.load(Ordering::Acquire)
+            && !self.owner.blocked.load(Ordering::Acquire)
         {
             match self.owner.inflight.acquire(&key) {
                 AcquireFlight::Leader(guard) => Some(guard),
@@ -380,22 +378,20 @@ impl NativeCacheAdapter {
             adapter: self.clone(),
             key,
             question,
-            generation: self.owner.generation.get(),
+            generation: self.owner.generation.load(Ordering::Acquire),
             flight,
         }))
     }
 
     pub(crate) fn record_coalesced_hit(&self, lazy: bool) {
-        self.owner.hits.set(self.owner.hits.get().saturating_add(1));
+        self.owner.hits.inc();
         if lazy {
-            self.owner
-                .lazy_hits
-                .set(self.owner.lazy_hits.get().saturating_add(1));
+            self.owner.lazy_hits.inc();
         }
     }
 
     pub(crate) fn owner_id(&self) -> usize {
-        Rc::as_ptr(&self.owner) as usize
+        Arc::as_ptr(&self.owner) as usize
     }
 
     #[cfg(test)]
@@ -413,12 +409,16 @@ impl NativeCacheAdapter {
         let Some(token) = self.begin_store(query)? else {
             return Ok(false);
         };
-        if self.owner.stopped.get() || self.owner.failed.get() {
+        if self.owner.stopped.load(Ordering::Acquire) || self.owner.failed.load(Ordering::Acquire) {
             return Ok(false);
         }
         let key = token.key.clone();
         {
-            let mut active = self.owner.active.borrow_mut();
+            let mut active = self
+                .owner
+                .active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if active.contains(&key) || active.len() >= 256 {
                 return Ok(false);
             }
@@ -431,10 +431,14 @@ impl NativeCacheAdapter {
         let cancellation = self.owner.cancellation.child_token();
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let work = build(token, cancellation.clone(), deadline);
-        let mut tasks = self.owner.tasks.borrow_mut();
+        let mut tasks = self
+            .owner
+            .tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         while let Some(result) = tasks.try_join_next() {
             if result.is_err() {
-                self.owner.failed.set(true);
+                self.owner.failed.store(true, Ordering::Release);
             }
         }
         tasks.spawn_local(async move {
@@ -450,16 +454,20 @@ impl NativeCacheAdapter {
 
     #[must_use]
     pub fn pending_refreshes(&self) -> usize {
-        self.owner.active.borrow().len()
+        self.owner
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     pub fn stop_admission(&self) {
-        self.owner.stopped.set(true);
+        self.owner.stopped.store(true, Ordering::Release);
         self.owner.inflight.abandon_all();
     }
 
     pub async fn stop_refreshes(&self) -> Result<(), CacheAdapterError> {
-        self.owner.stopped.set(true);
+        self.owner.stopped.store(true, Ordering::Release);
         self.owner.cancellation.cancel();
         self.join_refreshes().await
     }
@@ -469,12 +477,12 @@ impl NativeCacheAdapter {
         while let Some(tasks) = drain.tasks.last_mut() {
             while let Some(result) = tasks.join_next().await {
                 if result.is_err() {
-                    self.owner.failed.set(true);
+                    self.owner.failed.store(true, Ordering::Release);
                 }
             }
             drain.tasks.pop();
         }
-        if self.owner.failed.get() {
+        if self.owner.failed.load(Ordering::Acquire) {
             return Err(CacheAdapterError::Cache(CacheError::Internal));
         }
         Ok(())
@@ -489,34 +497,37 @@ impl NativeCacheAdapter {
 
     #[cfg(test)]
     pub(crate) fn inject_refresh_join_failure(&self) {
-        self.owner.failed.set(true);
+        self.owner.failed.store(true, Ordering::Release);
     }
 
     #[doc(hidden)]
     pub fn inject_persist_fault(&self, fault: crate::managed::PersistFault) {
-        self.owner.fault.set(fault);
+        *self
+            .owner
+            .fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = fault;
     }
     #[doc(hidden)]
     pub fn inject_persist_gate(&self, gate: crate::managed::PersistGate) {
-        *self.owner.gate.borrow_mut() = Some(gate);
+        *self
+            .owner
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(gate);
     }
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.owner.revision.get() != self.owner.clean_revision.get()
+        self.owner.revision.load(Ordering::Acquire)
+            != self.owner.clean_revision.load(Ordering::Acquire)
     }
-    fn next_versions(&self) -> Result<(u64, u64), CacheAdapterError> {
-        Ok((
-            self.owner
-                .generation
-                .get()
-                .checked_add(1)
-                .ok_or(CacheAdapterError::ExpiryOverflow)?,
-            self.owner
-                .revision
-                .get()
-                .checked_add(1)
-                .ok_or(CacheAdapterError::ExpiryOverflow)?,
-        ))
+    fn check_version_headroom(&self) -> Result<(), CacheAdapterError> {
+        if self.owner.generation.load(Ordering::Acquire) == u64::MAX
+            || self.owner.revision.load(Ordering::Acquire) == u64::MAX
+        {
+            return Err(CacheAdapterError::ExpiryOverflow);
+        }
+        Ok(())
     }
     fn prepare_import(
         &self,
@@ -589,16 +600,20 @@ impl NativeCacheAdapter {
     }
 
     async fn transaction(&self, operation: ManagementOperation) -> Result<(), CacheAdapterError> {
-        if self.owner.stopped.get() || self.owner.failed.get() {
+        if self.owner.stopped.load(Ordering::Acquire) || self.owner.failed.load(Ordering::Acquire) {
             return Err(CacheAdapterError::Closed);
         }
         let (send, receive) = tokio::sync::oneshot::channel();
         let adapter = self.clone();
         {
-            let mut tasks = self.owner.management.borrow_mut();
+            let mut tasks = self
+                .owner
+                .management
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             while let Some(result) = tasks.try_join_next() {
                 if result.is_err() {
-                    self.owner.failed.set(true);
+                    self.owner.failed.store(true, Ordering::Release);
                 }
             }
             tasks.spawn_local(async move {
@@ -611,8 +626,8 @@ impl NativeCacheAdapter {
             });
         }
         receive.await.map_err(|_| {
-            self.owner.failed.set(true);
-            self.owner.stopped.set(true);
+            self.owner.failed.store(true, Ordering::Release);
+            self.owner.stopped.store(true, Ordering::Release);
             CacheAdapterError::Closed
         })?
     }
@@ -629,24 +644,24 @@ impl NativeCacheAdapter {
         &self,
         operation: ManagementOperation,
     ) -> Result<(), CacheAdapterError> {
-        if self.owner.failed.get() {
+        if self.owner.failed.load(Ordering::Acquire) {
             return Err(CacheAdapterError::Closed);
         }
         match operation {
             ManagementOperation::Import(bytes) => {
                 let entries = self.prepare_import(&bytes)?;
-                let (generation, revision) = self.next_versions()?;
+                self.check_version_headroom()?;
                 let _guard = CommitGuard {
                     owner: self.owner.clone(),
                 };
                 self.cache.merge_prepared(entries);
-                self.owner.generation.set(generation);
-                self.owner.revision.set(revision);
+                self.owner.generation.fetch_add(1, Ordering::AcqRel);
+                self.owner.revision.fetch_add(1, Ordering::AcqRel);
             }
             ManagementOperation::Flush => {
-                let (generation, revision) = self.next_versions()?;
+                self.check_version_headroom()?;
                 let bytes = crate::cache_dump::encode(&[])?;
-                self.owner.blocked.set(true);
+                self.owner.blocked.store(true, Ordering::Release);
                 let _guard = CommitGuard {
                     owner: self.owner.clone(),
                 };
@@ -656,10 +671,10 @@ impl NativeCacheAdapter {
                 // All recoverable operations precede rename. No await/error follows this commit.
                 self.cache.flush();
                 self.owner.inflight.abandon_all();
-                self.owner.generation.set(generation);
-                self.owner.revision.set(revision);
+                self.owner.generation.fetch_add(1, Ordering::AcqRel);
+                let revision = self.owner.revision.fetch_add(1, Ordering::AcqRel) + 1;
                 if self.dump_file.is_some() {
-                    self.owner.clean_revision.set(revision);
+                    self.owner.clean_revision.store(revision, Ordering::Release);
                 }
                 crate::memory::release_free_memory();
             }
@@ -668,11 +683,11 @@ impl NativeCacheAdapter {
                     .dump_file
                     .clone()
                     .ok_or_else(|| CacheAdapterError::Dump("no dump_file configured".into()))?;
-                let revision = self.owner.revision.get();
+                let revision = self.owner.revision.load(Ordering::Acquire);
                 let bytes = self.dump()?;
                 self.persist(path, bytes).await?;
                 // A publication during disk I/O remains dirty.
-                self.owner.clean_revision.set(revision);
+                self.owner.clean_revision.store(revision, Ordering::Release);
             }
         }
         Ok(())
@@ -682,8 +697,20 @@ impl NativeCacheAdapter {
         path: std::path::PathBuf,
         bytes: Vec<u8>,
     ) -> Result<(), CacheAdapterError> {
-        let fault = self.owner.fault.replace(crate::managed::PersistFault::None);
-        let gate = self.owner.gate.borrow_mut().take();
+        let fault = std::mem::replace(
+            &mut *self
+                .owner
+                .fault
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            crate::managed::PersistFault::None,
+        );
+        let gate = self
+            .owner
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         tokio::task::spawn_blocking(move || {
             if let Some(gate) = gate {
                 gate.wait();
@@ -695,7 +722,7 @@ impl NativeCacheAdapter {
         .map_err(|e| CacheAdapterError::Io(e.to_string()))
     }
     async fn load_startup(&self) {
-        if self.owner.loaded.replace(true) {
+        if self.owner.loaded.swap(true, Ordering::AcqRel) {
             return;
         }
         let Some(path) = self.dump_file.clone() else {
@@ -728,19 +755,24 @@ impl NativeCacheAdapter {
 
     fn stage_periodic(
         &self,
-        activation: Option<Rc<PeriodicActivation>>,
+        activation: Option<Arc<PeriodicActivation>>,
     ) -> Option<tokio::task::AbortHandle> {
+        let mut periodic = self
+            .owner
+            .periodic
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if self.dump_file.is_none()
-            || !self.owner.periodic.borrow().is_empty()
-            || self.owner.stopped.get()
+            || !periodic.is_empty()
+            || self.owner.stopped.load(Ordering::Acquire)
         {
             return None;
         }
         let adapter = self.clone();
         let cancellation = self.owner.cancellation.clone();
-        let task = self.owner.periodic.borrow_mut().spawn_local(async move {
+        let task = periodic.spawn_local(async move {
             if let Some(activation) = activation {
-                while !activation.active.get() {
+                while !activation.active.load(Ordering::Acquire) {
                     tokio::select! {
                         () = cancellation.cancelled() => return,
                         () = activation.ready.notified() => {},
@@ -757,7 +789,7 @@ impl NativeCacheAdapter {
                     } => {},
                 }
                 let _guard = adapter.owner.management_gate.lock().await;
-                if cancellation.is_cancelled() || adapter.owner.stopped.get() {
+                if cancellation.is_cancelled() || adapter.owner.stopped.load(Ordering::Acquire) {
                     break;
                 }
                 if adapter.is_dirty() {
@@ -774,9 +806,21 @@ impl NativeCacheAdapter {
     async fn join_persistence(&self, final_dump: bool) -> Result<(), CacheAdapterError> {
         self.stop_admission();
         self.owner.cancellation.cancel();
-        let mut periodic = std::mem::take(&mut *self.owner.periodic.borrow_mut());
-        let mut management = std::mem::take(&mut *self.owner.management.borrow_mut());
-        let mut failed = self.owner.failed.get();
+        let mut periodic = std::mem::take(
+            &mut *self
+                .owner
+                .periodic
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let mut management = std::mem::take(
+            &mut *self
+                .owner
+                .management
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let mut failed = self.owner.failed.load(Ordering::Acquire);
         while let Some(result) = periodic.join_next().await {
             failed |= result.is_err();
         }
@@ -784,7 +828,7 @@ impl NativeCacheAdapter {
             failed |= result.is_err();
         }
         if failed {
-            self.owner.failed.set(true);
+            self.owner.failed.store(true, Ordering::Release);
             return Err(CacheAdapterError::Closed);
         }
         if final_dump && self.dump_file.is_some() {
@@ -802,9 +846,9 @@ impl NativeCacheAdapter {
 
     pub(crate) fn metrics(&self) -> Result<[u64; 4], CacheAdapterError> {
         Ok([
-            self.owner.queries.get(),
-            self.owner.hits.get(),
-            self.owner.lazy_hits.get(),
+            self.owner.queries.sum(),
+            self.owner.hits.sum(),
+            self.owner.lazy_hits.sum(),
             self.cache.live_len(self.clock.now_seconds()?) as u64,
         ])
     }
@@ -847,22 +891,22 @@ fn normalize_dump_key(key: &[u8], base: &[u8], enable_ecs: bool) -> Option<Vec<u
 /// One owner for native publication and refresh lifetime. No client token is
 /// retained here; each task has an owner child cancellation and independent root.
 struct PeriodicActivation {
-    active: Cell<bool>,
+    active: AtomicBool,
     ready: tokio::sync::Notify,
 }
 pub(crate) struct PreparedPeriodic {
-    activation: Rc<PeriodicActivation>,
+    activation: Arc<PeriodicActivation>,
     tasks: Vec<tokio::task::AbortHandle>,
 }
 impl PreparedPeriodic {
     pub(crate) fn activate(&self) {
-        self.activation.active.set(true);
+        self.activation.active.store(true, Ordering::Release);
         self.activation.ready.notify_waiters();
     }
 }
 impl Drop for PreparedPeriodic {
     fn drop(&mut self) {
-        if !self.activation.active.get() {
+        if !self.activation.active.load(Ordering::Acquire) {
             for task in &self.tasks {
                 task.abort();
             }
@@ -1067,38 +1111,48 @@ impl Drop for FlightLeaderGuard {
 }
 
 struct CacheOwner {
-    generation: Cell<u64>,
-    revision: Cell<u64>,
-    queries: Cell<u64>,
-    hits: Cell<u64>,
-    lazy_hits: Cell<u64>,
-    clean_revision: Cell<u64>,
-    blocked: Cell<bool>,
-    loaded: Cell<bool>,
-    fault: Cell<crate::managed::PersistFault>,
-    gate: RefCell<Option<crate::managed::PersistGate>>,
+    // Hot read-only flags & versions stay away from the sharded counters below.
+    generation: AtomicU64,
+    revision: AtomicU64,
+    clean_revision: AtomicU64,
+    blocked: AtomicBool,
+    loaded: AtomicBool,
+    stopped: AtomicBool,
+    failed: AtomicBool,
+    // Hot per-query counters use cache-line-padded sharded counters so
+    // multi-core cache hits never bounce a shared atomic cache line.
+    queries: ShardedCounter,
+    hits: ShardedCounter,
+    lazy_hits: ShardedCounter,
+    fault: Mutex<crate::managed::PersistFault>,
+    gate: Mutex<Option<crate::managed::PersistGate>>,
     management_gate: Arc<tokio::sync::Mutex<()>>,
-    management: RefCell<tokio::task::JoinSet<()>>,
-    periodic: RefCell<tokio::task::JoinSet<()>>,
-    stopped: Cell<bool>,
-    failed: Cell<bool>,
+    management: Mutex<tokio::task::JoinSet<()>>,
+    periodic: Mutex<tokio::task::JoinSet<()>>,
     cancellation: TransportCancellation,
-    host_shutdown: RefCell<Option<TransportCancellation>>,
-    active: RefCell<BTreeSet<Vec<u8>>>,
+    host_shutdown: Mutex<Option<TransportCancellation>>,
+    active: Mutex<BTreeSet<Vec<u8>>>,
     inflight: Arc<InflightTable>,
-    tasks: RefCell<tokio::task::JoinSet<()>>,
-    interrupted_refresh_joins: RefCell<Vec<tokio::task::JoinSet<()>>>,
+    tasks: Mutex<tokio::task::JoinSet<()>>,
+    interrupted_refresh_joins: Mutex<Vec<tokio::task::JoinSet<()>>>,
 }
 // Cancellation must return pending joins to their supervisor rather than
 // dropping JoinSet (which aborts the safe shared refreshes).
 struct RefreshDrain {
-    owner: Rc<CacheOwner>,
+    owner: Arc<CacheOwner>,
     tasks: Vec<tokio::task::JoinSet<()>>,
 }
 impl RefreshDrain {
-    fn new(owner: Rc<CacheOwner>) -> Self {
-        let mut tasks = std::mem::take(&mut *owner.interrupted_refresh_joins.borrow_mut());
-        tasks.push(std::mem::take(&mut *owner.tasks.borrow_mut()));
+    fn new(owner: Arc<CacheOwner>) -> Self {
+        let mut tasks = std::mem::take(
+            &mut *owner
+                .interrupted_refresh_joins
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        tasks.push(std::mem::take(
+            &mut *owner.tasks.lock().unwrap_or_else(PoisonError::into_inner),
+        ));
         Self { owner, tasks }
     }
 }
@@ -1106,7 +1160,8 @@ impl Drop for RefreshDrain {
     fn drop(&mut self) {
         self.owner
             .interrupted_refresh_joins
-            .borrow_mut()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .append(&mut self.tasks);
     }
 }
@@ -1114,27 +1169,27 @@ impl Drop for RefreshDrain {
 impl CacheOwner {
     fn new() -> Self {
         Self {
-            generation: Cell::new(0),
-            revision: Cell::new(0),
-            queries: Cell::new(0),
-            hits: Cell::new(0),
-            lazy_hits: Cell::new(0),
-            clean_revision: Cell::new(0),
-            blocked: Cell::new(false),
-            loaded: Cell::new(false),
-            fault: Cell::new(crate::managed::PersistFault::None),
-            gate: RefCell::new(None),
+            generation: AtomicU64::new(0),
+            revision: AtomicU64::new(0),
+            clean_revision: AtomicU64::new(0),
+            blocked: AtomicBool::new(false),
+            loaded: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            queries: ShardedCounter::new(),
+            hits: ShardedCounter::new(),
+            lazy_hits: ShardedCounter::new(),
+            fault: Mutex::new(crate::managed::PersistFault::None),
+            gate: Mutex::new(None),
             management_gate: Arc::new(tokio::sync::Mutex::new(())),
-            management: RefCell::new(tokio::task::JoinSet::new()),
-            periodic: RefCell::new(tokio::task::JoinSet::new()),
-            stopped: Cell::new(false),
-            failed: Cell::new(false),
+            management: Mutex::new(tokio::task::JoinSet::new()),
+            periodic: Mutex::new(tokio::task::JoinSet::new()),
             cancellation: TransportCancellation::new(),
-            host_shutdown: RefCell::new(None),
-            active: RefCell::new(BTreeSet::new()),
+            host_shutdown: Mutex::new(None),
+            active: Mutex::new(BTreeSet::new()),
             inflight: Arc::new(InflightTable::new()),
-            tasks: RefCell::new(tokio::task::JoinSet::new()),
-            interrupted_refresh_joins: RefCell::new(Vec::new()),
+            tasks: Mutex::new(tokio::task::JoinSet::new()),
+            interrupted_refresh_joins: Mutex::new(Vec::new()),
         }
     }
 }
@@ -1144,19 +1199,25 @@ enum ManagementOperation {
     Save,
 }
 struct CommitGuard {
-    owner: Rc<CacheOwner>,
+    owner: Arc<CacheOwner>,
 }
 impl Drop for CommitGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.owner.failed.set(true);
-            self.owner.stopped.set(true);
+            self.owner.failed.store(true, Ordering::Release);
+            self.owner.stopped.store(true, Ordering::Release);
             self.owner.cancellation.cancel();
-            if let Some(shutdown) = self.owner.host_shutdown.borrow().as_ref() {
+            if let Some(shutdown) = self
+                .owner
+                .host_shutdown
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
                 shutdown.cancel();
             }
         }
-        self.owner.blocked.set(false);
+        self.owner.blocked.store(false, Ordering::Release);
     }
 }
 static DUMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1198,12 +1259,16 @@ fn persist_dump(
     result
 }
 struct RefreshGuard {
-    owner: Rc<CacheOwner>,
+    owner: Arc<CacheOwner>,
     key: Vec<u8>,
 }
 impl Drop for RefreshGuard {
     fn drop(&mut self) {
-        self.owner.active.borrow_mut().remove(&self.key);
+        self.owner
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
     }
 }
 
@@ -1215,7 +1280,7 @@ impl Drop for RefreshGuard {
 /// reference for its whole lifetime without any interior locking.
 #[derive(Clone)]
 pub struct CacheCatalog {
-    entries: Rc<Vec<NativeCacheAdapter>>,
+    entries: Arc<Vec<NativeCacheAdapter>>,
 }
 
 fn same_cache_options(
@@ -1256,14 +1321,14 @@ fn same_cache_dependencies(
 // S5 wires this S3 persistence gate to managed HTTP mutations.
 #[allow(dead_code)]
 pub(crate) struct PolicyTransactionGate {
-    owners: Vec<Rc<CacheOwner>>,
+    owners: Vec<Arc<CacheOwner>>,
     _guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl Drop for PolicyTransactionGate {
     fn drop(&mut self) {
         for owner in &self.owners {
-            owner.blocked.set(false);
+            owner.blocked.store(false, Ordering::Release);
         }
     }
 }
@@ -1309,7 +1374,7 @@ impl CacheCatalog {
             .entries
             .iter()
             .filter_map(|adapter| {
-                let address = Rc::as_ptr(&adapter.owner) as usize;
+                let address = Arc::as_ptr(&adapter.owner) as usize;
                 seen.insert(address).then(|| adapter.owner.clone())
             })
             .collect();
@@ -1318,7 +1383,7 @@ impl CacheCatalog {
             guards.push(owner.management_gate.clone().lock_owned().await);
         }
         for owner in &owners {
-            owner.blocked.set(true);
+            owner.blocked.store(true, Ordering::Release);
         }
         PolicyTransactionGate {
             owners,
@@ -1334,7 +1399,7 @@ impl CacheCatalog {
             if !live
                 .entries
                 .iter()
-                .any(|next| Rc::ptr_eq(&adapter.owner, &next.owner))
+                .any(|next| Arc::ptr_eq(&adapter.owner, &next.owner))
             {
                 adapter.stop_admission();
                 adapter.owner.cancellation.cancel();
@@ -1377,7 +1442,7 @@ impl CacheCatalog {
             if !live
                 .entries
                 .iter()
-                .any(|next| Rc::ptr_eq(&owner.owner, &next.owner))
+                .any(|next| Arc::ptr_eq(&owner.owner, &next.owner))
             {
                 owner.stop_admission();
                 if let Err(error) = owner.stop_refreshes().await {
@@ -1401,7 +1466,7 @@ impl CacheCatalog {
     #[must_use]
     pub fn from_adapters(entries: Vec<NativeCacheAdapter>) -> Self {
         Self {
-            entries: Rc::new(entries),
+            entries: Arc::new(entries),
         }
     }
 
@@ -1433,13 +1498,17 @@ impl CacheCatalog {
         }
     }
     pub(crate) fn prepare_periodic(&self, shutdown: &TransportCancellation) -> PreparedPeriodic {
-        let activation = Rc::new(PeriodicActivation {
-            active: Cell::new(false),
+        let activation = Arc::new(PeriodicActivation {
+            active: AtomicBool::new(false),
             ready: tokio::sync::Notify::new(),
         });
         let mut tasks = Vec::new();
         for owner in self.entries.iter() {
-            *owner.owner.host_shutdown.borrow_mut() = Some(shutdown.clone());
+            *owner
+                .owner
+                .host_shutdown
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(shutdown.clone());
             if let Some(task) = owner.stage_periodic(Some(activation.clone())) {
                 tasks.push(task);
             }
@@ -1449,7 +1518,11 @@ impl CacheCatalog {
 
     pub(crate) fn start_periodic(&self, shutdown: &TransportCancellation) {
         for owner in self.entries.iter() {
-            *owner.owner.host_shutdown.borrow_mut() = Some(shutdown.clone());
+            *owner
+                .owner
+                .host_shutdown
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(shutdown.clone());
             owner.start_periodic();
         }
     }
@@ -1530,7 +1603,7 @@ pub struct PendingStore {
 
 impl PendingStore {
     pub(crate) fn same_owner(&self, adapter: &NativeCacheAdapter) -> bool {
-        Rc::ptr_eq(&self.adapter.owner, &adapter.owner)
+        Arc::ptr_eq(&self.adapter.owner, &adapter.owner)
     }
 
     pub(crate) fn owner_id(&self) -> usize {
@@ -1563,20 +1636,16 @@ impl PendingStore {
         domain_set: &str,
         origin: Option<atomdns_sequence_core::ResponseOrigin>,
     ) -> Result<bool, CacheAdapterError> {
-        if self.adapter.owner.blocked.get()
-            || self.adapter.owner.failed.get()
-            || self.adapter.owner.stopped.get()
-            || self.generation != self.adapter.owner.generation.get()
+        if self.adapter.owner.blocked.load(Ordering::Acquire)
+            || self.adapter.owner.failed.load(Ordering::Acquire)
+            || self.adapter.owner.stopped.load(Ordering::Acquire)
+            || self.generation != self.adapter.owner.generation.load(Ordering::Acquire)
         {
             return Ok(false);
         }
-        let next_revision = self
-            .adapter
-            .owner
-            .revision
-            .get()
-            .checked_add(1)
-            .ok_or(CacheAdapterError::ExpiryOverflow)?;
+        if self.adapter.owner.revision.load(Ordering::Acquire) == u64::MAX {
+            return Err(CacheAdapterError::ExpiryOverflow);
+        }
         let Some(admission) = atomdns_dns_core::observe_cache_admission(
             response,
             &self.question.qname_wire,
@@ -1663,7 +1732,7 @@ impl PendingStore {
             Some([wall, add(wall, retention)?, add(wall, cache_ttl)?]),
             origin.clone().map(shared_origin_attachment),
         )?;
-        self.adapter.owner.revision.set(next_revision);
+        self.adapter.owner.revision.fetch_add(1, Ordering::AcqRel);
         if let Some(flight) = self.flight.take() {
             flight.finish_cached(clean, domain_set, origin);
         }
@@ -1849,7 +1918,7 @@ mod persistence_tests {
 
             old.fence_exclusive_to(&live);
             drop(gate);
-            assert!(adapter.owner.stopped.get());
+            assert!(adapter.owner.stopped.load(Ordering::Acquire));
             assert!(
                 !admitted_before_commit.publish(&response).unwrap(),
                 "a pre-commit miss cannot publish into an owner retired at swap"
@@ -1865,7 +1934,7 @@ mod persistence_tests {
             .unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, async {
             let clock = CacheTestClock::new(1000);
-            let cache = NativeCacheAdapter::with_options_and_clock(8, 3600, Rc::new(clock.clone()))
+            let cache = NativeCacheAdapter::with_options_and_clock(8, 3600, Arc::new(clock.clone()))
                 .unwrap();
             let (query, response) = query_response();
             let entry = atomdns_cache_core::NativeSnapshotEntry {
@@ -1887,11 +1956,11 @@ mod persistence_tests {
 
             let old = CacheCatalog::from_adapters(vec![cache.clone()]);
             let replacement =
-                NativeCacheAdapter::with_options_and_clock(8, 3600, Rc::new(clock)).unwrap();
+                NativeCacheAdapter::with_options_and_clock(8, 3600, Arc::new(clock)).unwrap();
             let live = CacheCatalog::from_adapters(vec![replacement.clone()]);
             let (started, started_rx) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
-            let published = Rc::new(Cell::new(false));
+            let published = Arc::new(AtomicBool::new(false));
             let publish_result = published.clone();
             let fresh_response = response.clone();
             assert!(
@@ -1899,7 +1968,7 @@ mod persistence_tests {
                     .start_refresh(&query, move |pending, _, _| async move {
                         let _ = started.send(());
                         let _ = release_rx.await;
-                        publish_result.set(pending.publish(&fresh_response).unwrap());
+                        publish_result.store(pending.publish(&fresh_response).unwrap(), Ordering::SeqCst);
                     })
                     .unwrap()
             );
@@ -1922,7 +1991,7 @@ mod persistence_tests {
                 atomdns_cache_core::LookupState::Lazy,
                 "the retired response remains unchanged"
             );
-            assert!(!published.get());
+            assert!(!published.load(Ordering::SeqCst));
             assert!(
                 release.send(()).is_err(),
                 "the old refresh future was dropped"
@@ -1942,12 +2011,17 @@ mod persistence_tests {
             let old = CacheCatalog::from_adapters(vec![adapter.clone()]);
             let live = CacheCatalog::from_adapters(vec![adapter.clone()]);
             let (release, waiting) = tokio::sync::oneshot::channel();
-            let completed = Rc::new(Cell::new(false));
+            let completed = Arc::new(AtomicBool::new(false));
             let result = completed.clone();
-            adapter.owner.tasks.borrow_mut().spawn_local(async move {
-                waiting.await.unwrap();
-                result.set(true);
-            });
+            adapter
+                .owner
+                .tasks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .spawn_local(async move {
+                    waiting.await.unwrap();
+                    result.store(true, Ordering::SeqCst);
+                });
             assert!(
                 tokio::time::timeout(
                     std::time::Duration::from_millis(10),
@@ -1960,8 +2034,8 @@ mod persistence_tests {
                 .send(())
                 .expect("shared work must survive canceled retirement");
             old.retire_exclusive_to(&live).await.unwrap();
-            assert!(completed.get());
-            assert!(!adapter.owner.stopped.get());
+            assert!(completed.load(Ordering::SeqCst));
+            assert!(!adapter.owner.stopped.load(Ordering::Acquire));
         });
     }
 
@@ -2026,7 +2100,7 @@ mod persistence_tests {
             let clock = CacheTestClock::new(7);
             clock.set_wall(1000);
             let source =
-                NativeCacheAdapter::with_options_and_clock(8, 3600, Rc::new(clock.clone()))
+                NativeCacheAdapter::with_options_and_clock(8, 3600, Arc::new(clock.clone()))
                     .unwrap();
             let (query, response) = query_response();
             assert!(
@@ -2075,7 +2149,7 @@ mod persistence_tests {
             assert_eq!(entries[0].3, Some([1000, 1060, 3600 + 1000]));
             assert_eq!(entries[1].3, Some([900, 999, 2000]));
             let restart =
-                NativeCacheAdapter::with_options_and_clock(8, 3600, Rc::new(clock.clone()))
+                NativeCacheAdapter::with_options_and_clock(8, 3600, Arc::new(clock.clone()))
                     .unwrap();
             restart.import_dump(first.clone()).await.unwrap();
             assert_eq!(sorted(&restart.dump().unwrap()), entries);
@@ -2208,7 +2282,12 @@ mod persistence_tests {
             let catalog = cache.catalog();
             catalog.start_periodic(&shutdown);
             let owner = cache.clone();
-            cache.owner.management.borrow_mut().spawn_local(async move {
+            cache
+                .owner
+                .management
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .spawn_local(async move {
                 let _fatal = CommitGuard {
                     owner: owner.owner.clone(),
                 };
@@ -2459,5 +2538,12 @@ mod persistence_tests {
             assert!(!leader.publish(&response).unwrap());
             assert_eq!(cache.inflight_len(), 0);
         });
+    }
+
+    #[test]
+    fn cache_catalog_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<CacheCatalog>();
+        assert_send_sync::<NativeCacheAdapter>();
     }
 }

@@ -7,8 +7,8 @@
 //! out sorted, strings are HTML-escaped, and the saved file is indented with
 //! two spaces.
 
-use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
 use serde_json::Value;
 
@@ -20,7 +20,7 @@ const JSON_UTF8: &str = "application/json; charset=utf-8";
 pub struct WebInfo {
     pub tag: String,
     file: PathBuf,
-    data: RefCell<Value>,
+    data: Mutex<Value>,
     write_lock: tokio::sync::Mutex<()>,
 }
 
@@ -41,7 +41,7 @@ impl WebInfo {
         Ok(Self {
             tag: tag.to_owned(),
             file,
-            data: RefCell::new(data),
+            data: Mutex::new(data),
             write_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -52,7 +52,7 @@ impl WebInfo {
             "GET" => Reply {
                 status: 200,
                 content_type: Some(JSON_UTF8),
-                body: encode_line(&self.data.borrow()),
+                body: encode_line(&self.data.lock().unwrap_or_else(PoisonError::into_inner)),
                 headers: Vec::new(),
             },
             "PUT" => self.put(body).await,
@@ -89,7 +89,7 @@ impl WebInfo {
             body: encode_line(&data),
             headers: Vec::new(),
         };
-        *self.data.borrow_mut() = data;
+        *self.data.lock().unwrap_or_else(PoisonError::into_inner) = data;
         reply
     }
 }

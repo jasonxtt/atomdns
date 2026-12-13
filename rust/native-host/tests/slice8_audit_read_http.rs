@@ -4,7 +4,6 @@ use std::io::{Read, Write};
 use std::net::{
     SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream, UdpSocket as StdUdpSocket,
 };
-use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -1189,7 +1188,7 @@ fn udp_real_listener_audits_cache_miss_hit_and_ttl_aging() {
     let host = HostAssembly::with_options_and_state_root(
         cache_config(&root, dns_port, api_port, upstream_port),
         HostOptions::default()
-            .with_cache_clock(Rc::new(cache_clock.clone()))
+            .with_cache_clock(std::sync::Arc::new(cache_clock.clone()))
             .with_audit_capacity(8),
         &root,
     )

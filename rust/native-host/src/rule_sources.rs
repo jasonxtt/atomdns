@@ -11,11 +11,9 @@
 //! and joins. Behavior follows the reference handlers; deliberate differences
 //! are listed in `docs/rust/contracts/native-rule-providers.md`.
 
-use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use atomdns_matcher_core::{
@@ -31,23 +29,26 @@ use crate::managed::PersistGate;
 use crate::policy::IpListHandle;
 use crate::rule_binary::{self, Want};
 use crate::rule_formats::{self, Format, Parsed, Skipped};
+use crate::sharded::ShardedArc;
 
-/// A value read whole at each use and replaced whole on publication. A reader
-/// holding the previous `Rc` keeps using that generation until it drops it.
-pub(crate) struct Live<T>(RefCell<Rc<T>>);
+/// A value read whole at each use and replaced whole on publication.
+/// Backed by [`ShardedArc`] so concurrent multi-core lookups borrow `&T` from
+/// their own cache-line-padded shard with zero cross-core contention.
+pub(crate) struct Live<T>(ShardedArc<T>);
 
 impl<T> Live<T> {
     pub(crate) fn new(value: T) -> Self {
-        Self(RefCell::new(Rc::new(value)))
+        Self(ShardedArc::new(value))
     }
 
-    pub(crate) fn get(&self) -> Rc<T> {
-        Rc::clone(&self.0.borrow())
+    #[inline]
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        self.0.with(f)
     }
 
     /// Publishes `value` and returns the replaced generation.
-    pub(crate) fn replace(&self, value: Rc<T>) -> Rc<T> {
-        std::mem::replace(&mut *self.0.borrow_mut(), value)
+    pub(crate) fn replace(&self, value: Arc<T>) -> Arc<T> {
+        self.0.replace(value)
     }
 }
 
@@ -98,21 +99,32 @@ pub(crate) enum Kind {
 /// One rebuild target's state: a request while `Running` marks it `Dirty`
 /// and the running job builds once more with fresh inputs.
 #[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
 enum Build {
-    Idle,
-    Running,
-    Dirty,
+    Idle = 0,
+    Running = 1,
+    Dirty = 2,
+}
+
+impl Build {
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Idle,
+            1 => Self::Running,
+            _ => Self::Dirty,
+        }
+    }
 }
 
 struct ManifestOwner {
     spec: ManifestSpec,
-    sources: RefCell<Vec<SourceEntry>>,
+    sources: Mutex<Vec<SourceEntry>>,
     unreadable: bool,
     /// Counts read at compile time, reconciled into the manifest at start.
-    loaded_counts: RefCell<Counts>,
+    loaded_counts: Mutex<Counts>,
     /// Single flight per source key: `true` asks the running download to run
     /// once more when it finishes.
-    flights: RefCell<std::collections::BTreeMap<String, bool>>,
+    flights: Mutex<std::collections::BTreeMap<String, bool>>,
 }
 
 /// One rule provider and its management state.
@@ -125,9 +137,9 @@ pub(crate) struct Provider {
     /// lock is shared by every generation that owns the same file (see
     /// `write_lock`), so a retired owner can never interleave with its successor.
     mutate: Arc<tokio::sync::Mutex<()>>,
-    ip: Option<Rc<IpListHandle>>,
-    filtered: RefCell<Option<Rc<Live<Filtered>>>>,
-    reload: Cell<Build>,
+    ip: Option<Arc<IpListHandle>>,
+    filtered: Mutex<Option<Arc<Live<Filtered>>>>,
+    reload: AtomicU8,
 }
 
 impl Provider {
@@ -143,7 +155,7 @@ impl Provider {
         spec: ManifestSpec,
         manifest: providers::Manifest,
         counts: Counts,
-        ip: Option<Rc<IpListHandle>>,
+        ip: Option<Arc<IpListHandle>>,
     ) -> Self {
         let kind = match spec.schema {
             Schema::Sd => Kind::Sd,
@@ -152,10 +164,10 @@ impl Provider {
         };
         let owner = ManifestOwner {
             spec: spec.clone(),
-            sources: RefCell::new(manifest.entries),
+            sources: Mutex::new(manifest.entries),
             unreadable: manifest.unreadable,
-            loaded_counts: RefCell::new(counts),
-            flights: RefCell::new(std::collections::BTreeMap::new()),
+            loaded_counts: Mutex::new(counts),
+            flights: Mutex::new(std::collections::BTreeMap::new()),
         };
         let lock = write_lock(spec.manifest.clone());
         Self::new(spec.tag, kind, None, Some(owner), ip, lock)
@@ -166,7 +178,7 @@ impl Provider {
         kind: Kind,
         light: Option<LightSpec>,
         manifest: Option<ManifestOwner>,
-        ip: Option<Rc<IpListHandle>>,
+        ip: Option<Arc<IpListHandle>>,
         mutate: Arc<tokio::sync::Mutex<()>>,
     ) -> Self {
         Self {
@@ -176,13 +188,13 @@ impl Provider {
             manifest,
             mutate,
             ip,
-            filtered: RefCell::new(None),
-            reload: Cell::new(Build::Idle),
+            filtered: Mutex::new(None),
+            reload: AtomicU8::new(Build::Idle as u8),
         }
     }
 
-    pub(crate) fn attach_filtered(&self, live: Rc<Live<Filtered>>) {
-        *self.filtered.borrow_mut() = Some(live);
+    pub(crate) fn attach_filtered(&self, live: Arc<Live<Filtered>>) {
+        *self.filtered.lock().unwrap_or_else(PoisonError::into_inner) = Some(live);
     }
 
     /// True when `/post` and `/save` can write this `domain_set_light`.
@@ -202,7 +214,7 @@ impl Provider {
             .chain(
                 owner
                     .sources
-                    .borrow()
+                    .lock().unwrap_or_else(PoisonError::into_inner)
                     .iter()
                     .filter(|source| {
                         owner.spec.schema == Schema::Adguard || !source.files.is_empty()
@@ -227,7 +239,7 @@ impl Provider {
     fn find(&self, key: &str) -> Option<SourceEntry> {
         self.owner()
             .sources
-            .borrow()
+            .lock().unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|entry| self.key(entry) == key)
             .cloned()
@@ -237,7 +249,7 @@ impl Provider {
         match (&self.light, &self.manifest) {
             (Some(spec), _) => Plan::Light(spec.clone()),
             (None, Some(owner)) => {
-                Plan::Manifest(owner.spec.clone(), owner.sources.borrow().clone())
+                Plan::Manifest(owner.spec.clone(), owner.sources.lock().unwrap_or_else(PoisonError::into_inner).clone())
             }
             (None, None) => unreachable!("a provider is a list or a manifest"),
         }
@@ -255,12 +267,12 @@ impl Plan {
     fn rules(&self) -> Result<providers::ProviderRules, String> {
         match self {
             Self::Light(spec) => providers::load_light(spec, None)
-                .map(Rc::new)
+                .map(Arc::new)
                 .map_err(|e| e.to_string()),
             Self::Manifest(spec, sources) => Ok(match spec.schema {
-                Schema::Sd => Rc::new(providers::load_sd(spec, sources, None).0),
+                Schema::Sd => Arc::new(providers::load_sd(spec, sources, None).0),
                 Schema::Adguard => providers::load_adguard(spec, sources, false, None).0.deny,
-                Schema::Si => Rc::new(Vec::new()),
+                Schema::Si => Arc::new(Vec::new()),
             }),
         }
     }
@@ -269,24 +281,24 @@ impl Plan {
 /// One `domain_mapper` and the generation its executor reads.
 pub(crate) struct MapperSlot {
     spec: MapperSpec,
-    live: Rc<Live<ValuedDomainMatcher>>,
-    build: Cell<Build>,
+    live: Arc<Live<ValuedDomainMatcher>>,
+    build: AtomicU8,
 }
 
 impl MapperSlot {
-    pub(crate) fn new(spec: MapperSpec, live: Rc<Live<ValuedDomainMatcher>>) -> Self {
+    pub(crate) fn new(spec: MapperSpec, live: Arc<Live<ValuedDomainMatcher>>) -> Self {
         Self {
             spec,
             live,
-            build: Cell::new(Build::Idle),
+            build: AtomicU8::new(Build::Idle as u8),
         }
     }
 }
 
 struct Inner {
-    providers: Vec<Rc<Provider>>,
-    mappers: Vec<Rc<MapperSlot>>,
-    build_gate: RefCell<Option<PersistGate>>,
+    providers: Vec<Arc<Provider>>,
+    mappers: Vec<Arc<MapperSlot>>,
+    build_gate: Mutex<Option<PersistGate>>,
     builds: AtomicUsize,
 }
 
@@ -299,18 +311,18 @@ struct Env {
 /// What one background job needs.
 #[derive(Clone)]
 struct Ctx {
-    inner: Rc<Inner>,
+    inner: Arc<Inner>,
     cancel: TransportCancellation,
     env: Env,
 }
 
 /// The management state of every rule provider of one compiled configuration.
 pub struct RuleSources {
-    inner: Rc<Inner>,
-    env: RefCell<Env>,
-    jobs: RefCell<tokio::task::JoinSet<()>>,
+    inner: Arc<Inner>,
+    env: Mutex<Env>,
+    jobs: Mutex<tokio::task::JoinSet<()>>,
     cancel: TransportCancellation,
-    closed: Cell<bool>,
+    closed: AtomicBool,
 }
 
 impl Default for RuleSources {
@@ -376,35 +388,35 @@ impl Reply {
 }
 
 impl RuleSources {
-    pub(crate) fn new(providers: Vec<Rc<Provider>>, mappers: Vec<Rc<MapperSlot>>) -> Self {
+    pub(crate) fn new(providers: Vec<Arc<Provider>>, mappers: Vec<Arc<MapperSlot>>) -> Self {
         Self {
-            inner: Rc::new(Inner {
+            inner: Arc::new(Inner {
                 providers,
                 mappers,
-                build_gate: RefCell::new(None),
+                build_gate: Mutex::new(None),
                 builds: AtomicUsize::new(0),
             }),
-            env: RefCell::new(Env::default()),
-            jobs: RefCell::new(tokio::task::JoinSet::new()),
+            env: Mutex::new(Env::default()),
+            jobs: Mutex::new(tokio::task::JoinSet::new()),
             cancel: TransportCancellation::new(),
-            closed: Cell::new(false),
+            closed: AtomicBool::new(false),
         }
     }
 
     /// Applies the host's trust roots and timings.
     pub(crate) fn configure(&self, roots: Option<Arc<rustls::RootCertStore>>, timing: RuleTiming) {
-        *self.env.borrow_mut() = Env { roots, timing };
+        *self.env.lock().unwrap_or_else(PoisonError::into_inner) = Env { roots, timing };
     }
 
     pub(crate) fn timing(&self) -> RuleTiming {
-        self.env.borrow().timing.clone()
+        self.env.lock().unwrap_or_else(PoisonError::into_inner).timing.clone()
     }
 
     pub(crate) fn roots(&self) -> Option<Arc<rustls::RootCertStore>> {
-        self.env.borrow().roots.clone()
+        self.env.lock().unwrap_or_else(PoisonError::into_inner).roots.clone()
     }
 
-    pub(crate) fn provider(&self, tag: &str) -> Option<Rc<Provider>> {
+    pub(crate) fn provider(&self, tag: &str) -> Option<Arc<Provider>> {
         self.inner
             .providers
             .iter()
@@ -457,7 +469,7 @@ impl RuleSources {
             files.extend(
                 owner
                     .sources
-                    .borrow()
+                    .lock().unwrap_or_else(PoisonError::into_inner)
                     .iter()
                     .filter(|entry| provider.kind == Kind::Adguard || !entry.files.is_empty())
                     .map(|entry| owner.spec.source_file(entry)),
@@ -472,17 +484,17 @@ impl RuleSources {
 
     fn ctx(&self) -> Ctx {
         Ctx {
-            inner: Rc::clone(&self.inner),
+            inner: Arc::clone(&self.inner),
             cancel: self.cancel.clone(),
-            env: self.env.borrow().clone(),
+            env: self.env.lock().unwrap_or_else(PoisonError::into_inner).clone(),
         }
     }
 
     fn spawn(&self, job: impl std::future::Future<Output = ()> + 'static) {
-        if self.closed.get() {
+        if self.closed.load(Ordering::Acquire) {
             return;
         }
-        let mut jobs = self.jobs.borrow_mut();
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         while jobs.try_join_next().is_some() {}
         jobs.spawn_local(job);
     }
@@ -491,16 +503,16 @@ impl RuleSources {
     /// when a newer view is installed, before it admits any request; `close`
     /// later joins what is still running.
     pub(crate) fn fence(&self) {
-        self.closed.set(true);
+        self.closed.store(true, Ordering::Release);
         self.cancel.cancel();
     }
 
     /// Cancels every background job (in-flight downloads stop at once) and
     /// joins them; a build already running on the blocking pool is awaited.
     pub(crate) async fn close(&self) {
-        self.closed.set(true);
+        self.closed.store(true, Ordering::Release);
         self.cancel.cancel();
-        let mut jobs = std::mem::take(&mut *self.jobs.borrow_mut());
+        let mut jobs = std::mem::take(&mut *self.jobs.lock().unwrap_or_else(PoisonError::into_inner));
         while jobs.join_next().await.is_some() {}
     }
 
@@ -520,7 +532,7 @@ impl RuleSources {
         let ctx = self.ctx();
         self.spawn(async move {
             for provider in providers {
-                let counts = std::mem::take(&mut *provider.owner().loaded_counts.borrow_mut());
+                let counts = std::mem::take(&mut *provider.owner().loaded_counts.lock().unwrap_or_else(PoisonError::into_inner));
                 apply_counts(&ctx, &provider, counts).await;
                 if provider.kind != Kind::Adguard {
                     continue;
@@ -528,7 +540,7 @@ impl RuleSources {
                 let owner = provider.owner();
                 let candidates: Vec<(String, PathBuf)> = owner
                     .sources
-                    .borrow()
+                    .lock().unwrap_or_else(PoisonError::into_inner)
                     .iter()
                     .filter(|entry| entry.enabled)
                     .map(|entry| (entry.id.clone(), owner.spec.source_file(entry)))
@@ -559,7 +571,7 @@ impl RuleSources {
             let due: Vec<String> = provider
                 .owner()
                 .sources
-                .borrow()
+                .lock().unwrap_or_else(PoisonError::into_inner)
                 .iter()
                 .filter(|entry| is_due(entry, now))
                 .map(|entry| provider.key(entry))
@@ -568,7 +580,7 @@ impl RuleSources {
                 continue;
             }
             let ctx = self.ctx();
-            let provider = Rc::clone(provider);
+            let provider = Arc::clone(provider);
             self.spawn(async move {
                 if download_many(&ctx, &provider, due).await {
                     changed(&ctx, &provider).await;
@@ -580,7 +592,7 @@ impl RuleSources {
     /// Arms a test-only gate that parks every rebuild on the blocking pool.
     #[doc(hidden)]
     pub fn inject_build_gate(&self, gate: PersistGate) {
-        *self.inner.build_gate.borrow_mut() = Some(gate);
+        *self.inner.build_gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(gate);
     }
 
     /// The number of mapper/provider builds completed so far (tests).
@@ -595,7 +607,7 @@ impl RuleSources {
     pub async fn settle(&self) {
         loop {
             {
-                let mut jobs = self.jobs.borrow_mut();
+                let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
                 while jobs.try_join_next().is_some() {}
                 if jobs.is_empty() {
                     return;
@@ -609,14 +621,14 @@ impl RuleSources {
     /// path after the tag (no query); `query` is the raw query string.
     pub(crate) async fn handle(
         &self,
-        provider: &Rc<Provider>,
+        provider: &Arc<Provider>,
         method: &str,
         rest: &str,
         query: &str,
         body: &[u8],
     ) -> Reply {
         // A view retired by a managed apply no longer changes anything.
-        if self.closed.get() && method != "GET" {
+        if self.closed.load(Ordering::Acquire) && method != "GET" {
             return Reply::error(503, "host is applying configuration");
         }
         let (action, item) = match rest.split_once('/') {
@@ -745,7 +757,7 @@ impl RuleSources {
         }
     }
 
-    async fn light_post(&self, provider: &Rc<Provider>, body: &[u8]) -> Reply {
+    async fn light_post(&self, provider: &Arc<Provider>, body: &[u8]) -> Reply {
         #[derive(serde::Deserialize)]
         struct Payload {
             #[serde(default)]
@@ -784,7 +796,7 @@ impl RuleSources {
         }
         drop(guard);
         let ctx = self.ctx();
-        let provider = Rc::clone(provider);
+        let provider = Arc::clone(provider);
         self.spawn(async move { changed(&ctx, &provider).await });
         Reply::text(
             200,
@@ -795,7 +807,7 @@ impl RuleSources {
     // ----- sd_set_light / si_set / adguard_rule -----------------------------
 
     fn list(&self, provider: &Provider) -> Reply {
-        let mut sources = provider.owner().sources.borrow().clone();
+        let mut sources = provider.owner().sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
         sources.sort_by(|a, b| a.name.cmp(&b.name));
         if provider.kind == Kind::Adguard {
             let views: Vec<_> = sources.iter().map(|e| rule_view(e, false)).collect();
@@ -809,7 +821,7 @@ impl RuleSources {
         }
     }
 
-    async fn put_source(&self, provider: &Rc<Provider>, name: String, body: &[u8]) -> Reply {
+    async fn put_source(&self, provider: &Arc<Provider>, name: String, body: &[u8]) -> Reply {
         let schema = provider.owner().spec.schema;
         let request = match providers::parse_source_object(body, schema) {
             Ok(request) => request,
@@ -844,7 +856,7 @@ impl RuleSources {
             }
         }
         let guard = provider.mutate.lock().await;
-        let mut sources = provider.owner().sources.borrow().clone();
+        let mut sources = provider.owner().sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let (stored, status) = match sources.iter_mut().find(|e| e.name == name) {
             Some(existing) => {
                 existing.kind = request.kind;
@@ -878,7 +890,7 @@ impl RuleSources {
         drop(guard);
         let fetch = !stored.files.trim().is_empty() && !stored.url.trim().is_empty();
         let ctx = self.ctx();
-        let job_provider = Rc::clone(provider);
+        let job_provider = Arc::clone(provider);
         self.spawn(async move {
             if fetch {
                 download_many(&ctx, &job_provider, vec![name]).await;
@@ -888,10 +900,10 @@ impl RuleSources {
         Reply::json(status, JSON_UTF8, &source_view(&stored, provider.kind))
     }
 
-    async fn delete_source(&self, provider: &Rc<Provider>, key: &str) -> Reply {
+    async fn delete_source(&self, provider: &Arc<Provider>, key: &str) -> Reply {
         let adguard = provider.kind == Kind::Adguard;
         let guard = provider.mutate.lock().await;
-        let mut sources = provider.owner().sources.borrow().clone();
+        let mut sources = provider.owner().sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let Some(index) = sources.iter().position(|e| provider.key(e) == key) else {
             return if adguard {
                 Reply::json_error(404, "Rule not found")
@@ -932,18 +944,18 @@ impl RuleSources {
         }
         drop(guard);
         let ctx = self.ctx();
-        let provider = Rc::clone(provider);
+        let provider = Arc::clone(provider);
         self.spawn(async move { changed(&ctx, &provider).await });
         Reply::empty(204)
     }
 
-    fn update_source(&self, provider: &Rc<Provider>, name: String) -> Reply {
+    fn update_source(&self, provider: &Arc<Provider>, name: String) -> Reply {
         if provider.find(&name).is_none() {
             return Reply::json_error(404, &format!("source '{name}' not found"));
         }
         let message = format!("update process for '{name}' started in the background");
         let ctx = self.ctx();
-        let provider = Rc::clone(provider);
+        let provider = Arc::clone(provider);
         self.spawn(async move {
             if download_many(&ctx, &provider, vec![name]).await {
                 changed(&ctx, &provider).await;
@@ -974,7 +986,7 @@ impl RuleSources {
         Ok(request)
     }
 
-    async fn create_rule(&self, provider: &Rc<Provider>, body: &[u8]) -> Reply {
+    async fn create_rule(&self, provider: &Arc<Provider>, body: &[u8]) -> Reply {
         let mut rule = match Self::adguard_request(body) {
             Ok(rule) => rule,
             Err(reply) => return reply,
@@ -985,7 +997,7 @@ impl RuleSources {
         };
         rule.last_updated = None;
         let guard = provider.mutate.lock().await;
-        let mut sources = provider.owner().sources.borrow().clone();
+        let mut sources = provider.owner().sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
         sources.push(rule.clone());
         if let Err(reply) = save_manifest(provider, sources, "Failed to save config").await {
             return reply;
@@ -993,7 +1005,7 @@ impl RuleSources {
         drop(guard);
         if rule.enabled {
             let ctx = self.ctx();
-            let job_provider = Rc::clone(provider);
+            let job_provider = Arc::clone(provider);
             let id = rule.id.clone();
             self.spawn(async move {
                 download_many(&ctx, &job_provider, vec![id]).await;
@@ -1005,13 +1017,13 @@ impl RuleSources {
         Reply::json(201, "application/json", &rule_view(&rule, true))
     }
 
-    async fn put_rule(&self, provider: &Rc<Provider>, id: &str, body: &[u8]) -> Reply {
+    async fn put_rule(&self, provider: &Arc<Provider>, id: &str, body: &[u8]) -> Reply {
         let request = match Self::adguard_request(body) {
             Ok(rule) => rule,
             Err(reply) => return reply,
         };
         let guard = provider.mutate.lock().await;
-        let mut sources = provider.owner().sources.borrow().clone();
+        let mut sources = provider.owner().sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let Some(rule) = sources.iter_mut().find(|e| e.id == id) else {
             return Reply::json_error(404, "Rule not found");
         };
@@ -1028,22 +1040,22 @@ impl RuleSources {
         }
         drop(guard);
         let ctx = self.ctx();
-        let job_provider = Rc::clone(provider);
+        let job_provider = Arc::clone(provider);
         self.spawn(async move { changed(&ctx, &job_provider).await });
         Reply::json(200, "application/json", &rule_view(&stored, false))
     }
 
-    fn update_all_rules(&self, provider: &Rc<Provider>) -> Reply {
+    fn update_all_rules(&self, provider: &Arc<Provider>) -> Reply {
         let ids: Vec<String> = provider
             .owner()
             .sources
-            .borrow()
+            .lock().unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|e| e.enabled)
             .map(|e| e.id.clone())
             .collect();
         let ctx = self.ctx();
-        let provider = Rc::clone(provider);
+        let provider = Arc::clone(provider);
         self.spawn(async move {
             download_many(&ctx, &provider, ids).await;
             changed(&ctx, &provider).await;
@@ -1054,12 +1066,12 @@ impl RuleSources {
         )
     }
 
-    fn update_rule(&self, provider: &Rc<Provider>, id: String) -> Reply {
+    fn update_rule(&self, provider: &Arc<Provider>, id: String) -> Reply {
         if provider.find(&id).is_none() {
             return Reply::json_error(404, "Rule not found");
         }
         let ctx = self.ctx();
-        let provider = Rc::clone(provider);
+        let provider = Arc::clone(provider);
         self.spawn(async move {
             if download_many(&ctx, &provider, vec![id]).await {
                 changed(&ctx, &provider).await;
@@ -1191,7 +1203,7 @@ async fn save_manifest(
     let path = owner.spec.manifest.clone();
     match tokio::task::spawn_blocking(move || write_atomically(&path, &bytes)).await {
         Ok(Ok(())) => {
-            *owner.sources.borrow_mut() = sources;
+            *owner.sources.lock().unwrap_or_else(PoisonError::into_inner) = sources;
             Ok(())
         }
         Ok(Err(error)) => {
@@ -1216,7 +1228,7 @@ async fn apply_counts(ctx: &Ctx, provider: &Provider, counts: Counts) {
     if ctx.cancel.is_cancelled() {
         return;
     }
-    let mut sources = provider.owner().sources.borrow().clone();
+    let mut sources = provider.owner().sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let mut changed = false;
     for (key, count) in counts {
         if let Some(entry) = sources.iter_mut().find(|e| provider.key(e) == key)
@@ -1227,7 +1239,7 @@ async fn apply_counts(ctx: &Ctx, provider: &Provider, counts: Counts) {
         }
     }
     if changed && save_manifest(provider, sources.clone(), "").await.is_err() {
-        *provider.owner().sources.borrow_mut() = sources;
+        *provider.owner().sources.lock().unwrap_or_else(PoisonError::into_inner) = sources;
     }
 }
 
@@ -1235,11 +1247,11 @@ async fn apply_counts(ctx: &Ctx, provider: &Provider, counts: Counts) {
 
 /// Downloads every source in `keys` concurrently; true when at least one
 /// download replaced its file.
-async fn download_many(ctx: &Ctx, provider: &Rc<Provider>, keys: Vec<String>) -> bool {
+async fn download_many(ctx: &Ctx, provider: &Arc<Provider>, keys: Vec<String>) -> bool {
     let mut tasks = tokio::task::JoinSet::new();
     for key in keys {
         let ctx = ctx.clone();
-        let provider = Rc::clone(provider);
+        let provider = Arc::clone(provider);
         tasks.spawn_local(async move { download_source(&ctx, &provider, key).await });
     }
     let mut any = false;
@@ -1257,7 +1269,7 @@ struct Flight<'a> {
 
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
-        self.provider.owner().flights.borrow_mut().remove(&self.key);
+        self.provider.owner().flights.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.key);
     }
 }
 
@@ -1265,7 +1277,7 @@ impl Drop for Flight<'_> {
 /// already downloading makes that download run once more and returns false.
 async fn download_source(ctx: &Ctx, provider: &Provider, key: String) -> bool {
     {
-        let mut flights = provider.owner().flights.borrow_mut();
+        let mut flights = provider.owner().flights.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(again) = flights.get_mut(&key) {
             *again = true;
             return false;
@@ -1290,7 +1302,7 @@ async fn download_source(ctx: &Ctx, provider: &Provider, key: String) -> bool {
         let again = provider
             .owner()
             .flights
-            .borrow_mut()
+            .lock().unwrap_or_else(PoisonError::into_inner)
             .get_mut(&key)
             .map(std::mem::take)
             .unwrap_or(false);
@@ -1353,7 +1365,7 @@ async fn attempt(ctx: &Ctx, provider: &Provider, key: &str) -> Result<(), String
     })
     .await
     .map_err(|error| error.to_string())??;
-    let mut sources = owner.sources.borrow().clone();
+    let mut sources = owner.sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
     if let Some(entry) = sources.iter_mut().find(|e| provider.key(e) == key) {
         if let Some(count) = count {
             entry.rule_count = count;
@@ -1362,7 +1374,7 @@ async fn attempt(ctx: &Ctx, provider: &Provider, key: &str) -> Result<(), String
     }
     if save_manifest(provider, sources.clone(), "").await.is_err() {
         // As the reference: the new metadata stays in memory.
-        *owner.sources.borrow_mut() = sources;
+        *owner.sources.lock().unwrap_or_else(PoisonError::into_inner) = sources;
     }
     crate::diag::info_line!("{}: updated '{key}'", provider.tag);
     Ok(())
@@ -1580,30 +1592,30 @@ fn stored_adguard(
 
 /// Resets a build state when a job ends early (shutdown), so it never stays
 /// `Running` without a runner.
-struct BuildGuard<'a>(&'a Cell<Build>);
+struct BuildGuard<'a>(&'a AtomicU8);
 
 impl Drop for BuildGuard<'_> {
     fn drop(&mut self) {
-        self.0.set(Build::Idle);
+        self.0.store(Build::Idle as u8, Ordering::Release);
     }
 }
 
 /// Runs `work` unless a build of this target is already running, in which
 /// case that build is asked to run once more. Never two at a time.
-async fn coalesced<F, Fut>(state: &Cell<Build>, mut work: F)
+async fn coalesced<F, Fut>(state: &AtomicU8, mut work: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    if state.get() != Build::Idle {
-        state.set(Build::Dirty);
+    if Build::from_u8(state.load(Ordering::Acquire)) != Build::Idle {
+        state.store(Build::Dirty as u8, Ordering::Release);
         return;
     }
     let _guard = BuildGuard(state);
     loop {
-        state.set(Build::Running);
+        state.store(Build::Running as u8, Ordering::Release);
         work().await;
-        if state.get() != Build::Dirty {
+        if Build::from_u8(state.load(Ordering::Acquire)) != Build::Dirty {
             return;
         }
     }
@@ -1611,12 +1623,12 @@ where
 
 /// After a provider changed: its own state (counts, `si_set` list, AdGuard
 /// direct matcher), then every mapper that names it.
-async fn changed(ctx: &Ctx, provider: &Rc<Provider>) {
+async fn changed(ctx: &Ctx, provider: &Arc<Provider>) {
     if ctx.cancel.is_cancelled() {
         return;
     }
     coalesced(&provider.reload, || reload_provider(ctx, provider)).await;
-    let dependents: Vec<Rc<MapperSlot>> = ctx
+    let dependents: Vec<Arc<MapperSlot>> = ctx
         .inner
         .mappers
         .iter()
@@ -1638,14 +1650,14 @@ async fn changed(ctx: &Ctx, provider: &Rc<Provider>) {
 /// either: there it could wait behind another queued build and keep both
 /// generations alive meanwhile. A generation a query still holds (none is
 /// held across an await) is dropped by its last holder instead.
-async fn drop_off_thread<T: Send + 'static>(replaced: Rc<T>) {
-    if let Ok(replaced) = Rc::try_unwrap(replaced) {
+async fn drop_off_thread<T: Send + Sync + 'static>(replaced: Arc<T>) {
+    if let Ok(replaced) = Arc::try_unwrap(replaced) {
         let _ = tokio::task::spawn_blocking(move || drop(replaced)).await;
     }
 }
 
 fn gate(ctx: &Ctx) -> Option<PersistGate> {
-    ctx.inner.build_gate.borrow().clone()
+    ctx.inner.build_gate.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 enum Reloaded {
@@ -1654,14 +1666,14 @@ enum Reloaded {
     Adguard(Result<Box<Filtered>, String>, Counts),
 }
 
-async fn reload_provider(ctx: &Ctx, provider: &Rc<Provider>) {
+async fn reload_provider(ctx: &Ctx, provider: &Arc<Provider>) {
     let Some(owner) = provider.manifest.as_ref() else {
         return;
     };
     let spec = owner.spec.clone();
-    let sources = owner.sources.borrow().clone();
+    let sources = owner.sources.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let kind = provider.kind;
-    let direct = provider.filtered.borrow().is_some();
+    let direct = provider.filtered.lock().unwrap_or_else(PoisonError::into_inner).is_some();
     let gate = gate(ctx);
     let result = on_build_thread(move || {
         if let Some(gate) = gate {
@@ -1690,15 +1702,15 @@ async fn reload_provider(ctx: &Ctx, provider: &Rc<Provider>) {
         Ok(Reloaded::Counts(counts)) => counts,
         Ok(Reloaded::Si(list, counts)) => {
             if let Some(handle) = &provider.ip {
-                handle.publish(Rc::new(list));
+                handle.publish(Arc::new(list));
             }
             counts
         }
         Ok(Reloaded::Adguard(filtered, counts)) => {
-            let live = provider.filtered.borrow().clone();
+            let live = provider.filtered.lock().unwrap_or_else(PoisonError::into_inner).clone();
             if let Some(live) = live {
                 match filtered {
-                    Ok(filtered) => drop_off_thread(live.replace(Rc::new(*filtered))).await,
+                    Ok(filtered) => drop_off_thread(live.replace(Arc::new(*filtered))).await,
                     Err(error) => crate::diag::error_line!(
                         "{}: rebuild failed, keeping the previous rules: {error}",
                         provider.tag
@@ -1730,7 +1742,7 @@ fn count_sd(spec: &ManifestSpec, sources: &[SourceEntry]) -> Counts {
     counts
 }
 
-async fn rebuild_mapper(ctx: &Ctx, slot: &Rc<MapperSlot>) {
+async fn rebuild_mapper(ctx: &Ctx, slot: &Arc<MapperSlot>) {
     let mut plans: Vec<(String, Plan)> = Vec::new();
     for rule in &slot.spec.rules {
         if plans.iter().any(|(tag, _)| *tag == rule.tag) {
@@ -1761,7 +1773,7 @@ async fn rebuild_mapper(ctx: &Ctx, slot: &Rc<MapperSlot>) {
     .await;
     match built {
         Ok(Ok(matcher)) => {
-            let replaced = slot.live.replace(Rc::new(matcher));
+            let replaced = slot.live.replace(Arc::new(matcher));
             ctx.inner.builds.fetch_add(1, Ordering::SeqCst);
             drop_off_thread(replaced).await;
         }
@@ -1783,7 +1795,7 @@ pub(crate) async fn supervise(
 ) {
     // What compiling the configuration freed (rule text, build temporaries).
     let _ = on_build_thread(crate::memory::release_free_memory).await;
-    let sources = Rc::clone(&control.view().config.rule_sources);
+    let sources = Arc::clone(&control.view().config.rule_sources);
     sources.start();
     let timing = sources.timing();
     drop(sources);

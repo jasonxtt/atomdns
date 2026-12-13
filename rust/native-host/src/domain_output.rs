@@ -8,12 +8,11 @@
 //! file, so a failed write keeps the previous file. See
 //! `docs/rust/contracts/native-domain-output.md`.
 
-use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use atomdns_dns_core::QuestionInfo;
@@ -71,11 +70,22 @@ enum Mode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 enum Phase {
-    Running,
+    Running = 0,
     /// A newer view owns the files: nothing is recorded or written any more.
-    Fenced,
-    Closed,
+    Fenced = 1,
+    Closed = 2,
+}
+
+impl Phase {
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Running,
+            1 => Self::Fenced,
+            _ => Self::Closed,
+        }
+    }
 }
 
 const EMPTY_BUCKET: u32 = u32::MAX;
@@ -340,51 +350,55 @@ pub struct DomainOutput {
     pub tag: String,
     settings: Arc<Settings>,
     /// Always on until the settings layer (M1-f) drives it.
-    enabled: Cell<bool>,
-    state: RefCell<State>,
-    seq: Cell<u64>,
+    enabled: AtomicBool,
+    state: Mutex<State>,
+    seq: AtomicU64,
     last_written: Arc<Mutex<u64>>,
     wake: tokio::sync::Notify,
-    phase: Cell<Phase>,
-    started: Cell<bool>,
+    phase: AtomicU8,
+    started: AtomicBool,
     cancel: TransportCancellation,
-    jobs: RefCell<tokio::task::JoinSet<()>>,
-    env: RefCell<Option<Env>>,
-    pending_push: RefCell<Option<Vec<String>>>,
-    pushing: Cell<bool>,
+    jobs: Mutex<tokio::task::JoinSet<()>>,
+    env: Mutex<Option<Env>>,
+    pending_push: Mutex<Option<Vec<String>>>,
+    pushing: AtomicBool,
 }
 
 /// The compiled plugin: the external it is dispatched as, and its owner.
 pub struct DomainOutputConfig {
     pub tag: String,
     pub executable: atomdns_sequence_core::ExecutableId,
-    pub runtime: Rc<DomainOutput>,
+    pub runtime: Arc<DomainOutput>,
 }
 
 impl DomainOutput {
+    fn load_phase(&self) -> Phase {
+        Phase::from_u8(self.phase.load(Ordering::Acquire))
+    }
+
     pub(crate) fn new(tag: &str, settings: Settings) -> Self {
         let enabled = settings.enabled;
         Self {
             tag: tag.to_owned(),
             settings: Arc::new(settings),
-            enabled: Cell::new(enabled),
-            state: RefCell::new(State {
+            enabled: AtomicBool::new(enabled),
+            state: Mutex::new(State {
                 stats: StatArena::default(),
                 since_write: 0,
                 today: Arc::from(crate::local_time::local_date()),
                 today_at: std::time::Instant::now(),
                 warned_cap: false,
             }),
-            seq: Cell::new(0),
+            seq: AtomicU64::new(0),
             last_written: Arc::new(Mutex::new(0)),
             wake: tokio::sync::Notify::new(),
-            phase: Cell::new(Phase::Running),
-            started: Cell::new(false),
+            phase: AtomicU8::new(Phase::Running as u8),
+            started: AtomicBool::new(false),
             cancel: TransportCancellation::new(),
-            jobs: RefCell::new(tokio::task::JoinSet::new()),
-            env: RefCell::new(None),
-            pending_push: RefCell::new(None),
-            pushing: Cell::new(false),
+            jobs: Mutex::new(tokio::task::JoinSet::new()),
+            env: Mutex::new(None),
+            pending_push: Mutex::new(None),
+            pushing: AtomicBool::new(false),
         }
     }
 
@@ -392,7 +406,7 @@ impl DomainOutput {
 
     /// Counts the question of one query. `raw` is the query as it is now.
     pub(crate) fn record(&self, raw: &[u8], question: &QuestionInfo) {
-        if !self.enabled.get() || self.phase.get() != Phase::Running {
+        if !self.enabled.load(Ordering::Relaxed) || self.load_phase() != Phase::Running {
             return;
         }
         let trigger = presentation_name_with(&question.qname_wire, |presentation| {
@@ -437,7 +451,7 @@ impl DomainOutput {
                 heap_key = owned;
                 heap_key.as_str()
             };
-            let mut state = self.state.borrow_mut();
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let date_idx = state.today_index();
             match state.stats.record_key(key, date_idx, self.settings.max_keys) {
                 RecordOutcome::Updated | RecordOutcome::Inserted => {
@@ -466,37 +480,45 @@ impl DomainOutput {
 
     /// Loads the statistics file and starts the periodic writer. Called when
     /// the host (or a newly installed view) starts serving.
-    pub(crate) fn start(self: &Rc<Self>, api: &LocalApi) {
-        if self.started.replace(true) || self.phase.get() != Phase::Running {
+    pub(crate) fn start(self: &Arc<Self>, api: &LocalApi) {
+        if self.started.swap(true, Ordering::AcqRel) || self.load_phase() != Phase::Running {
             return;
         }
         self.load();
         let url = &self.settings.domain_set_url;
-        *self.env.borrow_mut() = Some(Env {
+        *self.env.lock().unwrap_or_else(PoisonError::into_inner) = Some(Env {
             api: api.clone(),
             target: (!url.is_empty()).then(|| local_url::exact(url, api.api)),
         });
-        let this = Rc::clone(self);
-        self.jobs.borrow_mut().spawn_local(async move {
-            this.run().await;
-        });
+        let this = Arc::clone(self);
+        self.jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spawn_local(async move {
+                this.run().await;
+            });
     }
 
     /// A newer view takes over: save what this one holds, synchronously, and
     /// never write again. Called before the new view starts, so the new view
     /// loads the saved file.
     pub(crate) fn fence(&self) {
-        if self.phase.get() != Phase::Running {
+        if self.load_phase() != Phase::Running {
             return;
         }
-        self.phase.set(Phase::Fenced);
+        self.phase.store(Phase::Fenced as u8, Ordering::Release);
         self.cancel.cancel();
-        if self.started.get() {
+        if self.started.load(Ordering::Acquire) {
             let snapshot = self.snapshot();
             let seq = self.next_seq();
             // A publication still in flight writes the provider's file (usually
             // `file_rule` too) after this save; leave the rule files to it.
-            let rules = !self.pushing.get() && self.pending_push.borrow().is_none();
+            let rules = !self.pushing.load(Ordering::Acquire)
+                && self
+                    .pending_push
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_none();
             if let Err(error) =
                 persist_snapshot(&self.settings, &self.last_written, seq, &snapshot, rules)
             {
@@ -507,11 +529,13 @@ impl DomainOutput {
 
     /// Stops the writer and, unless a newer view took over, saves once more.
     pub(crate) async fn close(&self) {
-        let was = self.phase.replace(Phase::Closed);
+        let was = Phase::from_u8(self.phase.swap(Phase::Closed as u8, Ordering::AcqRel));
         self.cancel.cancel();
-        let mut jobs = std::mem::take(&mut *self.jobs.borrow_mut());
+        let mut jobs = std::mem::take(
+            &mut *self.jobs.lock().unwrap_or_else(PoisonError::into_inner),
+        );
         while jobs.join_next().await.is_some() {}
-        if was == Phase::Running && self.started.get() {
+        if was == Phase::Running && self.started.load(Ordering::Acquire) {
             let snapshot = self.snapshot();
             let seq = self.next_seq();
             let settings = Arc::clone(&self.settings);
@@ -529,7 +553,7 @@ impl DomainOutput {
         }
     }
 
-    async fn run(self: Rc<Self>) {
+    async fn run(self: Arc<Self>) {
         let period = self.settings.dump_interval;
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -549,27 +573,25 @@ impl DomainOutput {
     // ----- persistence -------------------------------------------------------
 
     fn next_seq(&self) -> u64 {
-        let seq = self.seq.get() + 1;
-        self.seq.set(seq);
-        seq
+        self.seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     fn snapshot(&self) -> ArenaSnapshot {
-        let mut state = self.state.borrow_mut();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.since_write = 0;
         state.stats.snapshot()
     }
 
     /// One write in `mode`: snapshot on this thread, files on the blocking
     /// pool, then (except at shutdown) publish the name list.
-    async fn write(self: &Rc<Self>, mode: Mode) -> Result<(), String> {
+    async fn write(self: &Arc<Self>, mode: Mode) -> Result<(), String> {
         let mut flushed = false;
         let snapshot = {
-            let mut state = self.state.borrow_mut();
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.refresh_date();
             match mode {
                 Mode::Periodic => {
-                    if !self.enabled.get() || state.stats.is_empty() {
+                    if !self.enabled.load(Ordering::Relaxed) || state.stats.is_empty() {
                         return Ok(());
                     }
                 }
@@ -610,7 +632,7 @@ impl DomainOutput {
             return;
         };
         let text = String::from_utf8_lossy(&bytes);
-        let mut state = self.state.borrow_mut();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let today_idx = state.today_index();
         let mut dates: HashMap<&str, u16> = HashMap::new();
         for line in text.lines() {
@@ -641,35 +663,40 @@ impl DomainOutput {
     // ----- rule publication --------------------------------------------------
 
     /// Queues `names` for publication; a newer list replaces one still waiting.
-    fn schedule_push(self: &Rc<Self>, names: Vec<String>) {
-        if self.phase.get() != Phase::Running || self.env.borrow().is_none() {
+    fn schedule_push(self: &Arc<Self>, names: Vec<String>) {
+        if self.load_phase() != Phase::Running {
             return;
         }
-        if self
-            .env
-            .borrow()
-            .as_ref()
-            .is_some_and(|env| env.target.is_none())
         {
+            let env = self.env.lock().unwrap_or_else(PoisonError::into_inner);
+            if env.as_ref().is_none_or(|env| env.target.is_none()) {
+                return;
+            }
+        }
+        *self
+            .pending_push
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(names);
+        if self.pushing.swap(true, Ordering::AcqRel) {
             return;
         }
-        *self.pending_push.borrow_mut() = Some(names);
-        if self.pushing.replace(true) {
-            return;
-        }
-        let this = Rc::clone(self);
-        let mut jobs = self.jobs.borrow_mut();
+        let this = Arc::clone(self);
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         while jobs.try_join_next().is_some() {}
         jobs.spawn_local(async move {
             loop {
-                let next = this.pending_push.borrow_mut().take();
+                let next = this
+                    .pending_push
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
                 let Some(names) = next else { break };
                 if this.cancel.is_cancelled() {
                     break;
                 }
                 this.push(&names).await;
             }
-            this.pushing.set(false);
+            this.pushing.store(false, Ordering::Release);
         });
     }
 
@@ -677,7 +704,7 @@ impl DomainOutput {
         let values: Vec<String> = names.iter().map(|name| format!("full:{name}")).collect();
         let body = serde_json::to_vec(&serde_json::json!({ "values": values })).unwrap_or_default();
         let (api, target) = {
-            let env = self.env.borrow();
+            let env = self.env.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(Env {
                 api,
                 target: Some(target),
@@ -709,7 +736,7 @@ impl DomainOutput {
     // ----- HTTP ----------------------------------------------------------------
 
     /// `GET /flush`, `/save`, `/show`, `/restartall` on `/plugins/<tag>/`.
-    pub(crate) async fn handle(self: &Rc<Self>, method: &str, action: &str, query: &str) -> Reply {
+    pub(crate) async fn handle(self: &Arc<Self>, method: &str, action: &str, query: &str) -> Reply {
         match (action, method) {
             ("flush" | "save" | "show" | "restartall", "GET") => {}
             ("flush" | "save" | "show" | "restartall", _) => return reply(405, None, Vec::new()),
@@ -721,7 +748,7 @@ impl DomainOutput {
                 501,
                 "restart is not supported by this host; restart the service instead\n",
             ),
-            _ if self.phase.get() != Phase::Running || !self.started.get() => {
+            _ if self.load_phase() != Phase::Running || !self.started.load(Ordering::Acquire) => {
                 text(503, "host is applying configuration\n")
             }
             "flush" => match self.write(Mode::Flush).await {
@@ -762,7 +789,7 @@ impl DomainOutput {
         let mut rows: Vec<(u64, Arc<str>, String)> = Vec::new();
         let mut total = 0_usize;
         {
-            let state = self.state.borrow();
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             for &slot in &state.stats.slots {
                 let key = state.stats.key(slot);
                 if !search.is_empty() && !key.to_lowercase().contains(&search) {
@@ -797,14 +824,24 @@ impl DomainOutput {
     #[doc(hidden)]
     #[must_use]
     pub fn key_count(&self) -> usize {
-        self.state.borrow().stats.len()
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stats
+            .len()
     }
 
     /// Test access: waits until no publication job is left.
     #[doc(hidden)]
     pub async fn settle(&self) {
         loop {
-            if !self.pushing.get() && self.pending_push.borrow().is_none() {
+            if !self.pushing.load(Ordering::Acquire)
+                && self
+                    .pending_push
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_none()
+            {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1072,7 +1109,7 @@ mod tests {
     }
 
     fn rows(output: &DomainOutput) -> Vec<(String, u64)> {
-        let state = output.state.borrow();
+        let state = output.state.lock().unwrap();
         let mut rows: Vec<(String, u64)> = state
             .stats
             .slots
@@ -1139,7 +1176,7 @@ mod tests {
             output.record(&packet, &question(&name));
         }
         assert_eq!(output.key_count(), 2048);
-        let state = output.state.borrow();
+        let state = output.state.lock().unwrap();
         for index in 0..2048u32 {
             let expected = if index < 512 { 2 } else { 1 };
             let key = format!("dom-{index:04}.bench.example");

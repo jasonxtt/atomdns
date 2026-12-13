@@ -39,6 +39,7 @@ mod runtime_snapshot;
 mod settings_api;
 #[doc(hidden)]
 pub mod settings_migrate;
+mod sharded;
 #[cfg(test)]
 mod shared_strings_tests;
 mod special_groups;
@@ -206,5 +207,6 @@ pub use policy::{
     POLICY_RULE_LIMIT, ResponsePolicy, ResponsePolicyConfig, TtlPolicy,
 };
 
+pub use assembly::resolve_worker_count;
 pub use rule_sources::{RuleSources, RuleTiming};
 pub use runtime_snapshot::{PreparedSnapshot, RuntimeControl};

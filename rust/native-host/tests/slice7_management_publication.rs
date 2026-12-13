@@ -10,7 +10,6 @@ use std::fs;
 
 use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::time::Duration;
 
 use atomdns_native_host::{
@@ -633,7 +632,7 @@ fn a_paused_update_lets_a_real_dns_reader_finish_on_the_old_generation() {
         free_tcp_port(),
     );
     let (observed, result) = with_host(&fixture, async |assembly, dns, api| {
-        let provider = Rc::clone(
+        let provider = std::sync::Arc::clone(
             assembly
                 .config()
                 .domain_set("blocklist")
@@ -747,7 +746,7 @@ fn a_slow_persistence_step_does_not_block_dns_readers() {
         free_tcp_port(),
     );
     let (observed, result) = with_host(&fixture, async |assembly, dns, api| {
-        let provider = Rc::clone(
+        let provider = std::sync::Arc::clone(
             assembly
                 .config()
                 .domain_set("blocklist")

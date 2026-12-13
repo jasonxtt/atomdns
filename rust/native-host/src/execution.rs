@@ -4,7 +4,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -176,9 +176,9 @@ impl<E: ExchangeExecutor + ?Sized> SequenceResolver for EngineResolver<'_, E> {
 }
 
 pub(crate) struct RefreshEnvironment {
-    pub config: Rc<CompiledConfig>,
-    pub cache: std::rc::Weak<CacheCatalog>,
-    pub forwards: Rc<ForwardCatalog>,
+    pub config: Arc<CompiledConfig>,
+    pub cache: std::sync::Weak<CacheCatalog>,
+    pub forwards: Arc<ForwardCatalog>,
     pub observer: std::sync::Arc<crate::observer::QueryObserver>,
 }
 
@@ -195,7 +195,7 @@ impl Drop for RefreshMetricsGuard {
 
 impl RefreshEnvironment {
     fn start(
-        self: &Rc<Self>,
+        self: &Arc<Self>,
         id: crate::config::CacheId,
         recipe: atomdns_sequence_core::SuccessorRecipe,
         view: QueryView,
@@ -311,7 +311,7 @@ struct BranchContext<'a, E: ExchangeExecutor + ?Sized> {
     branch_cancellation: TransportCancellation,
     trace: Option<Rc<RefCell<BranchTrace>>>,
     branch_metrics: Rc<RefCell<UpstreamAttemptList>>,
-    refresh_environment: Option<Rc<RefreshEnvironment>>,
+    refresh_environment: Option<Arc<RefreshEnvironment>>,
     allow_empty_response: bool,
     branch_id: Option<usize>,
     polls: Rc<BranchPollQueue<'a>>,
@@ -1590,6 +1590,7 @@ impl ExchangeExecutor for ForwardAdapter {
 }
 
 /// Shared W1/W2 request driver used by both UDP and TCP listeners.
+#[cfg(test)]
 pub(crate) async fn execute_request(
     request: ExecutionRequest<'_>,
     forwards: &ForwardCatalog,
@@ -1787,6 +1788,17 @@ impl<'a> RootRun<'a> {
         checkpoint: &'a mut ExecutionCheckpoint,
         request_shutdown: &TransportCancellation,
     ) -> Result<(Self, MachineStep), ExecutionResult> {
+        Self::start_with_overrides(request, None, None, checkpoint, request_shutdown)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn start_with_overrides(
+        request: ExecutionRequest<'a>,
+        entry_sequence: Option<SequenceId>,
+        admission_deadline: Option<Instant>,
+        checkpoint: &'a mut ExecutionCheckpoint,
+        request_shutdown: &TransportCancellation,
+    ) -> Result<(Self, MachineStep), ExecutionResult> {
         let ExecutionRequest {
             client,
             config,
@@ -1849,8 +1861,8 @@ impl<'a> RootRun<'a> {
         };
         let mut state = ExecutionState::new(header, question.clone());
         state.query.client = client;
-        let request_deadline = options
-            .admission_deadline
+        let request_deadline = admission_deadline
+            .or(options.admission_deadline)
             .unwrap_or_else(|| Instant::now() + options.request_deadline);
         let mut root_control = ExecutionControl::with_shared_budget(
             RootFuelHandle::new(REQUEST_FUEL),
@@ -1862,7 +1874,9 @@ impl<'a> RootRun<'a> {
         }
         let mut machine = match atomdns_sequence_core::ExecutionMachine::new(
             &config.program,
-            options.entry_sequence.unwrap_or(config.sequence.sequence),
+            entry_sequence
+                .or(options.entry_sequence)
+                .unwrap_or(config.sequence.sequence),
             state,
             root_control,
         ) {
@@ -4845,7 +4859,10 @@ fn run_preference<'a, E: ExchangeExecutor + ?Sized>(
         let key = preference_cache_key(&context.view.question);
         let now = policy.clock.now();
         {
-            let mut evidence = policy.evidence.borrow_mut();
+            let mut evidence = policy
+                .evidence
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             evidence.retain(|_, expiry| *expiry > now);
             if context.view.question.qtype != preferred_qtype
                 && evidence.get(&key).is_some_and(|expiry| *expiry > now)
@@ -5087,7 +5104,10 @@ fn preference_cache_key(question: &QuestionInfo) -> String {
 
 fn remember_preference(policy: &PreferenceConfig, key: String) {
     let now = policy.clock.now();
-    let mut evidence = policy.evidence.borrow_mut();
+    let mut evidence = policy
+        .evidence
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if evidence.len() >= 65_536 && !evidence.contains_key(&key) {
         if let Some(oldest) = evidence
             .iter()
@@ -6966,7 +6986,7 @@ plugins:
         let clock = CacheTestClock::new(100);
         let assembly = crate::HostAssembly::with_options(
             compile_yaml(&yaml).expect("minimal 3099 config"),
-            HostOptions::default().with_cache_clock(Rc::new(clock.clone())),
+            HostOptions::default().with_cache_clock(Arc::new(clock.clone())),
         )
         .expect("assembly");
         let config = assembly.config();
@@ -7088,7 +7108,7 @@ plugins:
         let clock = CacheTestClock::new(100);
         let assembly = crate::HostAssembly::with_options(
             config,
-            HostOptions::default().with_cache_clock(Rc::new(clock)),
+            HostOptions::default().with_cache_clock(Arc::new(clock)),
         )
         .unwrap();
         let raw = query(98);
@@ -8086,7 +8106,8 @@ plugins:
             generation: 0,
             cache_dependencies: Vec::new(),
             response_identities: Default::default(),
-            peer_labels: Default::default(),
+            fixed_peer_labels: Vec::new(),
+            dynamic_peer_labels: std::sync::Mutex::new(Vec::new()),
             listeners: Vec::new(),
             response_policies: Vec::new(),
             ip_sets: Vec::new(),
@@ -8208,7 +8229,8 @@ plugins:
                 generation: 0,
                 cache_dependencies: Vec::new(),
                 response_identities: Default::default(),
-                peer_labels: Default::default(),
+                fixed_peer_labels: Vec::new(),
+            dynamic_peer_labels: std::sync::Mutex::new(Vec::new()),
                 listeners: Vec::new(),
                 response_policies: Vec::new(),
                 ip_sets: Vec::new(),
@@ -8752,7 +8774,8 @@ plugins:
             generation: 0,
             cache_dependencies: Vec::new(),
             response_identities: Default::default(),
-            peer_labels: Default::default(),
+            fixed_peer_labels: Vec::new(),
+            dynamic_peer_labels: std::sync::Mutex::new(Vec::new()),
             listeners: Vec::new(),
             response_policies: Vec::new(),
             ip_sets: Vec::new(),
@@ -8876,7 +8899,8 @@ plugins:
                 generation: 0,
                 cache_dependencies: Vec::new(),
                 response_identities: Default::default(),
-                peer_labels: Default::default(),
+                fixed_peer_labels: Vec::new(),
+            dynamic_peer_labels: std::sync::Mutex::new(Vec::new()),
                 listeners: Vec::new(),
                 response_policies: Vec::new(),
                 ip_sets: Vec::new(),
@@ -9078,7 +9102,8 @@ plugins:
             generation: 0,
             cache_dependencies: Vec::new(),
             response_identities: Default::default(),
-            peer_labels: Default::default(),
+            fixed_peer_labels: Vec::new(),
+            dynamic_peer_labels: std::sync::Mutex::new(Vec::new()),
             listeners: Vec::new(),
             response_policies: Vec::new(),
             ip_sets: Vec::new(),

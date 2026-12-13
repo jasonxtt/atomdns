@@ -1,8 +1,6 @@
 //! IP management uses the existing query handle, file lock and atomic writer.
-use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::managed::{PersistFault, PersistGate, persist_rules_atomically};
 use crate::policy::{
@@ -17,14 +15,14 @@ pub(crate) enum ReplaceError {
 pub(crate) struct ManagedIpSet {
     pub(crate) file: Option<PathBuf>,
     pub(crate) reason: Option<String>,
-    prefixes: Rc<IpListHandle>,
-    fault: Cell<PersistFault>,
-    gate: RefCell<Option<PersistGate>>,
+    prefixes: Arc<IpListHandle>,
+    fault: Mutex<PersistFault>,
+    gate: Mutex<Option<PersistGate>>,
     update: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ManagedIpSet {
-    pub(crate) fn new(inline: &[String], files: &[PathBuf], prefixes: Rc<IpListHandle>) -> Self {
+    pub(crate) fn new(inline: &[String], files: &[PathBuf], prefixes: Arc<IpListHandle>) -> Self {
         let reason = if !inline.is_empty() {
             Some("inline IPs are configured".into())
         } else if files.len() != 1 {
@@ -47,8 +45,8 @@ impl ManagedIpSet {
             file,
             reason,
             prefixes,
-            fault: Cell::new(PersistFault::None),
-            gate: RefCell::new(None),
+            fault: Mutex::new(PersistFault::None),
+            gate: Mutex::new(None),
             update,
         }
     }
@@ -67,8 +65,12 @@ impl ManagedIpSet {
             .file
             .clone()
             .ok_or_else(|| ReplaceError::Failed("no writable file".into()))?;
-        let fault = self.fault.get();
-        let gate = self.gate.borrow().clone();
+        let fault = *self.fault.lock().unwrap_or_else(PoisonError::into_inner);
+        let gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let list = crate::rule_sources::on_build_thread(move || {
             if values.len() > POLICY_RULE_LIMIT
                 || values.iter().map(String::len).sum::<usize>() > POLICY_BYTES_LIMIT
@@ -98,13 +100,13 @@ impl ManagedIpSet {
         .await
         .map_err(ReplaceError::Failed)??;
         let count = list.len();
-        self.prefixes.publish(Rc::new(list));
+        self.prefixes.publish(Arc::new(list));
         Ok(count)
     }
 
     #[cfg(test)]
     pub(crate) fn inject_gate(&self, gate: PersistGate) {
-        *self.gate.borrow_mut() = Some(gate);
+        *self.gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(gate);
     }
 }
 
@@ -148,7 +150,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             for fault in [PersistFault::WriteTemp, PersistFault::Rename] {
-                set.fault.set(fault);
+                *set.fault.lock().unwrap() = fault;
                 assert!(set.replace(vec!["198.51.100.1".into()]).await.is_err());
                 assert_eq!(set.show(), "192.0.2.7/32\n");
                 assert_eq!(std::fs::read_to_string(&file).unwrap(), "192.0.2.7\n");

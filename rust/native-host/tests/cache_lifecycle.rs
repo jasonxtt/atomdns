@@ -91,7 +91,7 @@ fn ecs_malformed_options_and_unsupported_versions_bypass_without_key_aliasing() 
 fn lazy_retention_is_from_storage_and_excluded_answers_do_not_replace_entries() {
     let clock = CacheTestClock::new(100);
     let cache =
-        NativeCacheAdapter::with_options_and_clock(8, 20, std::rc::Rc::new(clock.clone())).unwrap();
+        NativeCacheAdapter::with_options_and_clock(8, 20, std::sync::Arc::new(clock.clone())).unwrap();
     let q = query(&[1, b'a', 0]);
     assert!(
         cache
@@ -268,7 +268,7 @@ fn refresh_deadline_releases_ownership_without_overwriting_the_old_lazy_value() 
     tokio::task::LocalSet::new().block_on(&runtime, async {
         let clock = CacheTestClock::new(0);
         let cache =
-            NativeCacheAdapter::with_options_and_clock(8, 90, std::rc::Rc::new(clock.clone()))
+            NativeCacheAdapter::with_options_and_clock(8, 90, std::sync::Arc::new(clock.clone()))
                 .unwrap();
         let q = query(&[1, b'a', 0]);
         cache
@@ -354,7 +354,7 @@ fn dump_roundtrip_restores_original_age_lazy_and_domain_with_all_or_nothing_vali
         let clock = CacheTestClock::new(0);
         clock.set_wall(1000);
         let source =
-            NativeCacheAdapter::with_options_and_clock(64, 90, std::rc::Rc::new(clock.clone()))
+            NativeCacheAdapter::with_options_and_clock(64, 90, std::sync::Arc::new(clock.clone()))
                 .unwrap();
         let q = query(&[1, b'A', 0]);
         source
@@ -367,7 +367,7 @@ fn dump_roundtrip_restores_original_age_lazy_and_domain_with_all_or_nothing_vali
         let restart = CacheTestClock::new(2);
         restart.set_wall(1040);
         let target =
-            NativeCacheAdapter::with_options_and_clock(64, 90, std::rc::Rc::new(restart.clone()))
+            NativeCacheAdapter::with_options_and_clock(64, 90, std::sync::Arc::new(restart.clone()))
                 .unwrap();
         target.import_dump(bytes.clone()).await.unwrap();
         let hit = target.lookup_entry(&q).unwrap().unwrap();
@@ -397,13 +397,13 @@ fn dump_roundtrip_restores_original_age_lazy_and_domain_with_all_or_nothing_vali
         );
         restart.set_wall(1040);
         let no_lazy =
-            NativeCacheAdapter::with_options_and_clock(64, 0, std::rc::Rc::new(restart.clone()))
+            NativeCacheAdapter::with_options_and_clock(64, 0, std::sync::Arc::new(restart.clone()))
                 .unwrap();
         no_lazy.import_dump(bytes.clone()).await.unwrap();
         assert!(no_lazy.lookup(&q).unwrap().is_none());
         restart.set_wall(1090);
         let expired =
-            NativeCacheAdapter::with_options_and_clock(64, 90, std::rc::Rc::new(restart)).unwrap();
+            NativeCacheAdapter::with_options_and_clock(64, 90, std::sync::Arc::new(restart)).unwrap();
         expired.import_dump(bytes).await.unwrap();
         assert!(expired.lookup(&q).unwrap().is_none());
     });
@@ -538,7 +538,7 @@ fn real_go_v2_fixture_import_and_native_export_preserve_product_key_and_dns_wire
         let clock = CacheTestClock::new(10);
         clock.set_wall(1_700_000_010);
         let cache =
-            NativeCacheAdapter::with_options_and_clock(64, 90, std::rc::Rc::new(clock)).unwrap();
+            NativeCacheAdapter::with_options_and_clock(64, 90, std::sync::Arc::new(clock)).unwrap();
         cache
             .import_dump(include_bytes!("fixtures/cache-go-v2.gz").to_vec())
             .await

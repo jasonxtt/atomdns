@@ -11,8 +11,7 @@
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use atomdns_matcher_core::{
     IpPrefixList, RegexBuildError, ValuedBuildError, ValuedDomainMatcher, ValuedRuleRef,
@@ -42,7 +41,7 @@ pub(crate) struct RuleEntry {
     pub(crate) source: Option<Arc<str>>,
 }
 
-pub(crate) type ProviderRules = Rc<Vec<RuleEntry>>;
+pub(crate) type ProviderRules = Arc<Vec<RuleEntry>>;
 
 type Inputs<'a> = Option<&'a mut CandidateInputSet>;
 
@@ -1019,7 +1018,7 @@ pub(crate) fn load_adguard(
     (
         AdguardRules {
             allow,
-            deny: Rc::new(deny),
+            deny: Arc::new(deny),
         },
         counts,
     )
@@ -1116,10 +1115,10 @@ fn adguard_line(raw: &str) -> Option<(bool, String)> {
 #[derive(Clone)]
 pub struct DomainMapperConfig {
     pub tag: String,
-    pub(crate) matcher: Rc<crate::rule_sources::Live<ValuedDomainMatcher>>,
+    pub(crate) matcher: Arc<crate::rule_sources::Live<ValuedDomainMatcher>>,
     /// The `route_learner` that targets this mapper, if any. It is not part
     /// of a matcher generation: a rebuild neither clears nor reads it.
-    pub(crate) learner: Rc<LearnerSlot>,
+    pub(crate) learner: Arc<LearnerSlot>,
     default_mark: u8,
     default_ctx_marks: Arc<[u32]>,
     default_tag: Arc<str>,
@@ -1130,19 +1129,17 @@ pub struct DomainMapperConfig {
 /// learned name is a match, so the mapper default is not applied.
 #[derive(Default)]
 pub(crate) struct LearnerSlot {
-    learner: std::cell::RefCell<Option<Rc<crate::route_learner::RouteLearner>>>,
-    labels: std::cell::RefCell<Arc<[SharedStr]>>,
+    binding: OnceLock<(Arc<crate::route_learner::RouteLearner>, Arc<[SharedStr]>)>,
 }
 
 impl LearnerSlot {
     /// Installs the learner; `false` when the mapper already has one.
     pub(crate) fn set(
         &self,
-        learner: Rc<crate::route_learner::RouteLearner>,
+        learner: Arc<crate::route_learner::RouteLearner>,
         default_tag: &str,
     ) -> bool {
-        let mut slot = self.learner.borrow_mut();
-        if slot.is_some() {
+        if self.binding.get().is_some() {
             return false;
         }
         let mut labels: Vec<SharedStr> = learner
@@ -1158,17 +1155,15 @@ impl LearnerSlot {
                 .filter(|tag| !tag.is_empty())
                 .map(SharedStr::from),
         );
-        *self.labels.borrow_mut() = labels.into();
-        *slot = Some(learner);
-        true
+        self.binding.set((learner, labels.into())).is_ok()
     }
 
     fn is_attached(&self) -> bool {
-        self.learner.borrow().is_some()
+        self.binding.get().is_some()
     }
 
     fn lookup(&self, name: &str) -> Option<crate::route_learner::LearnedHit> {
-        self.learner.borrow().as_ref()?.lookup(name)
+        self.binding.get()?.0.lookup(name)
     }
 }
 
@@ -1391,7 +1386,7 @@ impl DomainMapperConfig {
     /// The number of unique rules in the current generation.
     #[must_use]
     pub fn rule_count(&self) -> usize {
-        self.matcher.get().len()
+        self.matcher.with(ValuedDomainMatcher::len)
     }
 
     /// Evaluates a query name given in DNS wire form, exactly as the executor
@@ -1399,20 +1394,21 @@ impl DomainMapperConfig {
     /// other non-hostname labels included); a malformed one is a miss.
     #[must_use]
     pub fn evaluate_wire(&self, qname_wire: &[u8]) -> MapperOutcome {
-        let matcher = self.matcher.get();
-        if matcher.is_empty() && !self.learner.is_attached() {
-            return self.default_outcome().into_public();
-        }
-        presentation_name_with(qname_wire, |name| {
-            self.evaluate_loaded(&matcher, name).0.into_public()
+        self.matcher.with(|matcher| {
+            if matcher.is_empty() && !self.learner.is_attached() {
+                return self.default_outcome().into_public();
+            }
+            presentation_name_with(qname_wire, |name| {
+                self.evaluate_loaded(matcher, name).0.into_public()
+            })
         })
     }
 
     /// Evaluates a presentation-form query name (no trailing dot required).
     #[must_use]
     pub fn evaluate(&self, name: Option<&str>) -> MapperOutcome {
-        let matcher = self.matcher.get();
-        self.evaluate_loaded(&matcher, name).0.into_public()
+        self.matcher
+            .with(|matcher| self.evaluate_loaded(matcher, name).0.into_public())
     }
 
     fn evaluate_loaded(
@@ -1424,11 +1420,11 @@ impl DomainMapperConfig {
         Option<atomdns_sequence_core::RoutingLabelOverlay>,
     ) {
         let hot = name.and_then(|name| self.learner.lookup(name));
-        let overlay = self.learner.learner.borrow().as_ref().map(|learner| {
+        let overlay = self.learner.binding.get().map(|(learner, labels)| {
             atomdns_sequence_core::RoutingLabelOverlay {
                 prefix_len: hot.as_ref().map_or(0, |hit| hit.tags.len()),
                 dynamic_label_count: learner.settings().categories.len(),
-                replaced: Arc::clone(&self.learner.labels.borrow()),
+                replaced: Arc::clone(labels),
             }
         });
         if let Some(result) = name.and_then(|name| matcher.match_shared(name)) {
@@ -1515,18 +1511,21 @@ impl Executor for MapperExecutor {
     fn execute(&self, state: &mut ExecutionState) -> Result<ExecutorOutcome, ExecutorError> {
         // Read the live matcher generation and learner binding on every query
         // so hot-rebuilt rules or attached learners take effect immediately.
-        let matcher = self.config.matcher.get();
-        if matcher.is_empty() && !self.config.learner.is_attached() {
-            if self.config.has_no_defaults() {
-                return Ok(ExecutorOutcome::Continue);
+        let result = self.config.matcher.with(|matcher| {
+            if matcher.is_empty() && !self.config.learner.is_attached() {
+                if self.config.has_no_defaults() {
+                    return None;
+                }
+                return Some((self.config.default_outcome(), None));
             }
-            Self::apply_outcome(state, self.config.default_outcome(), None);
-            return Ok(ExecutorOutcome::Continue);
-        }
-        let (outcome, overlay) = presentation_name_with(&state.query.question.qname_wire, |name| {
-            self.config.evaluate_loaded(&matcher, name)
+            Some(presentation_name_with(
+                &state.query.question.qname_wire,
+                |name| self.config.evaluate_loaded(matcher, name),
+            ))
         });
-        Self::apply_outcome(state, outcome, overlay);
+        if let Some((outcome, overlay)) = result {
+            Self::apply_outcome(state, outcome, overlay);
+        }
         Ok(ExecutorOutcome::Continue)
     }
 }
@@ -1694,8 +1693,8 @@ impl MapperSpec {
     pub(super) fn config(&self, matcher: ValuedDomainMatcher) -> DomainMapperConfig {
         DomainMapperConfig {
             tag: self.tag.clone(),
-            matcher: Rc::new(crate::rule_sources::Live::new(matcher)),
-            learner: Rc::new(LearnerSlot::default()),
+            matcher: Arc::new(crate::rule_sources::Live::new(matcher)),
+            learner: Arc::new(LearnerSlot::default()),
             default_mark: self.default_mark,
             default_ctx_marks: if self.default_ctx_mark == 0 {
                 empty_marks()
@@ -2285,7 +2284,7 @@ mod tests {
             "hot-source",
         )])
         .expect("populated");
-        config.matcher.replace(Rc::new(populated));
+        config.matcher.replace(Arc::new(populated));
 
         let mut s1 = make_state(qname_wire);
         exec.execute(&mut s1).unwrap();
@@ -2301,7 +2300,7 @@ mod tests {
         // Hot-replace back to empty: the very next query must stop matching immediately.
         config
             .matcher
-            .replace(Rc::new(ValuedDomainMatcher::build(&[]).expect("empty")));
+            .replace(Arc::new(ValuedDomainMatcher::build(&[]).expect("empty")));
         let mut s2 = make_state(qname_wire);
         exec.execute(&mut s2).unwrap();
         assert_eq!(s2.fast_flags, 0);
@@ -2309,7 +2308,7 @@ mod tests {
         assert!(!config.evaluate_wire(qname_wire).matched);
 
         // 2. Empty matcher WITH an attached RouteLearner must not skip lookup or overlay.
-        let learner = Rc::new(crate::route_learner::RouteLearner::new(
+        let learner = Arc::new(crate::route_learner::RouteLearner::new(
             "rl",
             crate::route_learner::Settings {
                 target_mapper: "special_test".to_owned(),

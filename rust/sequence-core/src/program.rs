@@ -83,7 +83,7 @@ impl MatchOutcome {
 }
 
 /// A pure Rust matcher seam used by the sequence dispatcher and its fixtures.
-pub trait Matcher {
+pub trait Matcher: Send + Sync {
     /// Evaluates the matcher against an immutable state view.
     ///
     /// # Errors
@@ -105,7 +105,7 @@ impl MatcherError {
 }
 
 /// A pure Rust executable seam for named test fixtures.
-pub trait Executor {
+pub trait Executor: Send + Sync {
     /// Executes a fixture against caller-owned state.
     ///
     /// # Errors
