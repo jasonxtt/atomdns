@@ -25,11 +25,12 @@
 //! is returned as an owned observation for the composite policy; this module
 //! never starts TCP. Question-section checks stay with the caller.
 
+use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -51,15 +52,28 @@ use crate::{
 const RECV_BUFFER_BYTES: usize = 65_535;
 
 /// Sockets that take new exchanges at the same time, per upstream.
-pub(crate) const ACTIVE_SOCKETS: usize = 4;
+pub(crate) const ACTIVE_SOCKETS: usize = 8;
 
 /// Exchanges one socket carries before it stops taking new ones. Every ID is
-/// issued at most once per socket, so this also bounds the socket's ID table.
-pub(crate) const EXCHANGES_PER_SOCKET: usize = 64;
+/// issued at most once per socket (tracked by a 65,536-bit O(1) bitmap), so
+/// 8,192 exchanges keeps ID utilization at 12.5% while eliminating socket churn
+/// under high cache-miss throughput.
+pub(crate) const EXCHANGES_PER_SOCKET: usize = 8_192;
 
 /// The longest time one socket takes new exchanges, so an idle upstream also
-/// moves to fresh ports.
-pub(crate) const SOCKET_LIFETIME: Duration = Duration::from_secs(2);
+/// rotates to fresh ephemeral ports.
+pub(crate) const SOCKET_LIFETIME: Duration = Duration::from_secs(30);
+
+/// Maximum ready datagrams drained per receive-task wakeup before yielding back
+/// to cancellation/expiry checks.
+const RECV_BATCH_MAX: usize = 32;
+
+/// Stack-allocated outbound query fast-path capacity (avoids per-exchange heap
+/// allocation for standard DNS queries while keeping the future frame compact).
+const INLINE_QUERY_BYTES: usize = 256;
+
+/// Kernel CSPRNG buffer size per pool (amortizes `getrandom` syscalls).
+const RANDOM_BUFFER_BYTES: usize = 512;
 
 /// Random ID draws before a socket that keeps colliding is retired.
 const ID_DRAWS: usize = 8;
@@ -136,15 +150,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Buffered kernel randomness for upstream IDs and socket choice.
 struct RandomBytes {
-    buffer: [u8; 64],
+    buffer: [u8; RANDOM_BUFFER_BYTES],
     used: usize,
 }
 
 impl RandomBytes {
     const fn new() -> Self {
         Self {
-            buffer: [0; 64],
-            used: 64,
+            buffer: [0; RANDOM_BUFFER_BYTES],
+            used: RANDOM_BUFFER_BYTES,
         }
     }
 
@@ -188,6 +202,7 @@ struct PoolInner {
     random: RandomBytes,
     active: usize,
     lifetime: Duration,
+    max_exchanges: usize,
     /// Sockets opened over the pool's life, for rotation tests.
     #[cfg(test)]
     opened: usize,
@@ -232,6 +247,7 @@ impl Pool {
                 random: RandomBytes::new(),
                 active: ACTIVE_SOCKETS,
                 lifetime: SOCKET_LIFETIME,
+                max_exchanges: EXCHANGES_PER_SOCKET,
                 #[cfg(test)]
                 opened: 0,
                 #[cfg(test)]
@@ -327,6 +343,7 @@ impl Pool {
             random,
             active,
             lifetime,
+            max_exchanges,
             #[cfg(test)]
             opened,
             #[cfg(test)]
@@ -342,7 +359,7 @@ impl Pool {
                 .filter(|socket| socket.accepting().is_some())
                 .count();
             if accepting < *active {
-                match PooledSocket::open(peer, owner, *lifetime) {
+                match PooledSocket::open(peer, owner, *lifetime, *max_exchanges) {
                     Ok(socket) => {
                         sockets.push(socket);
                         accepting += 1;
@@ -412,6 +429,14 @@ impl Pool {
         });
     }
 
+    /// Overrides the per-socket exchange retirement budget for tests.
+    #[cfg(test)]
+    pub(crate) fn configure_budget(&self, max_exchanges: usize) {
+        self.with(|inner| {
+            inner.max_exchanges = max_exchanges;
+        });
+    }
+
     /// Overrides the retransmission schedule for deterministic unit tests.
     #[cfg(test)]
     pub(crate) fn configure_retransmit(&self, initial_delay: Duration, max_retries: usize) {
@@ -472,6 +497,7 @@ impl PooledSocket {
         peer: SocketAddr,
         owner: &TransportCancellation,
         lifetime: Duration,
+        max_exchanges: usize,
     ) -> io::Result<Self> {
         let bind = match peer {
             SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
@@ -481,8 +507,14 @@ impl PooledSocket {
         socket.set_nonblocking(true)?;
         let shared = Arc::new(Shared {
             socket: UdpSocket::from_std(socket)?,
+            retired: AtomicBool::new(false),
             state: Mutex::new(SocketState {
-                entries: Vec::new(),
+                issued_bits: Box::new([0u64; 1024]),
+                issued_count: 0,
+                max_exchanges,
+                waiting_by_id: HashMap::with_capacity(64),
+                entries: Vec::with_capacity(64),
+                free_indices: Vec::new(),
                 live: 0,
                 retired: false,
             }),
@@ -511,24 +543,49 @@ impl PooledSocket {
 /// One pooled socket and the exchanges issued on it.
 struct Shared {
     socket: UdpSocket,
+    /// Lock-free fast-path mirror of `SocketState::retired`.
+    retired: AtomicBool,
     state: Mutex<SocketState>,
     /// Signalled when a retired socket's last exchange ends.
     idle: Notify,
 }
 
 struct SocketState {
-    /// Every exchange issued on this socket, in issue order. IDs are unique
-    /// within the vector and are never removed, so a late datagram for an
-    /// ended exchange is still recognized.
+    /// 65,536-bit bitmap of every DNS transaction ID ever issued on this
+    /// socket. Guarantees O(1) uniqueness checks and exact late-datagram
+    /// recognition after an exchange ends.
+    issued_bits: Box<[u64; 1024]>,
+    /// Total IDs issued on this socket so far.
+    issued_count: usize,
+    /// Maximum IDs this socket will issue before retiring.
+    max_exchanges: usize,
+    /// Maps currently waiting transaction ID -> index in `entries`.
+    waiting_by_id: HashMap<u16, usize>,
+    /// Reusable slab of in-flight exchange slots.
     entries: Vec<Entry>,
+    /// Recycled indices into `entries`.
+    free_indices: Vec<usize>,
     /// Exchanges whose lease has not been dropped yet.
     live: usize,
     /// No new exchanges; the socket closes once `live` reaches zero.
     retired: bool,
 }
 
+impl SocketState {
+    fn is_issued(&self, id: u16) -> bool {
+        let word = usize::from(id >> 6);
+        let bit = 1u64 << u32::from(id & 63);
+        (self.issued_bits[word] & bit) != 0
+    }
+
+    fn mark_issued(&mut self, id: u16) {
+        let word = usize::from(id >> 6);
+        let bit = 1u64 << u32::from(id & 63);
+        self.issued_bits[word] |= bit;
+    }
+}
+
 struct Entry {
-    id: u16,
     slot: Slot,
     ignored: IgnoredDatagrams,
 }
@@ -548,7 +605,7 @@ enum Delivery {
 
 impl Shared {
     fn accepting(&self) -> bool {
-        !lock(&self.state).retired
+        !self.retired.load(Ordering::Acquire)
     }
 
     /// Issues a fresh ID on this socket, or retires it when none is found.
@@ -559,22 +616,35 @@ impl Shared {
         }
         for _ in 0..ID_DRAWS {
             let id = random.id()?;
-            if state.entries.iter().any(|entry| entry.id == id) {
+            if state.is_issued(id) {
                 continue;
             }
-            let index = state.entries.len();
-            state.entries.push(Entry {
-                id,
-                slot: Slot::Waiting(None),
-                ignored: IgnoredDatagrams::NONE,
-            });
+            state.mark_issued(id);
+            state.issued_count += 1;
+            let index = if let Some(index) = state.free_indices.pop() {
+                state.entries[index] = Entry {
+                    slot: Slot::Waiting(None),
+                    ignored: IgnoredDatagrams::NONE,
+                };
+                index
+            } else {
+                let index = state.entries.len();
+                state.entries.push(Entry {
+                    slot: Slot::Waiting(None),
+                    ignored: IgnoredDatagrams::NONE,
+                });
+                index
+            };
+            state.waiting_by_id.insert(id, index);
             state.live += 1;
-            if state.entries.len() >= EXCHANGES_PER_SOCKET {
+            if state.issued_count >= state.max_exchanges {
                 state.retired = true;
+                self.retired.store(true, Ordering::Release);
             }
             return Ok(Some((index, id)));
         }
         state.retired = true;
+        self.retired.store(true, Ordering::Release);
         let drained = state.live == 0;
         drop(state);
         if drained {
@@ -584,10 +654,14 @@ impl Shared {
     }
 
     fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
         lock(&self.state).retired = true;
     }
 
     fn drained(&self) -> bool {
+        if !self.retired.load(Ordering::Acquire) {
+            return false;
+        }
         let state = lock(&self.state);
         state.retired && state.live == 0
     }
@@ -607,44 +681,59 @@ impl Shared {
         let id = datagram
             .get(..2)
             .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]));
-        let Some(entry) = id.and_then(|id| state.entries.iter_mut().find(|entry| entry.id == id))
-        else {
-            for entry in &mut state.entries {
-                if matches!(entry.slot, Slot::Waiting(_)) {
-                    if from_peer {
-                        entry.ignored.record_response_id_mismatch();
-                    } else {
-                        entry.ignored.record_unexpected_peer();
-                    }
+        if let Some(id) = id {
+            if let Some(&index) = state.waiting_by_id.get(&id) {
+                if !from_peer {
+                    state.entries[index].ignored.record_unexpected_peer();
+                    return;
                 }
+                state.waiting_by_id.remove(&id);
+                let Slot::Waiting(waker) = &mut state.entries[index].slot else {
+                    return;
+                };
+                let waker = waker.take();
+                state.entries[index].slot = Slot::Delivered(datagram.to_vec());
+                drop(state);
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+                return;
             }
-            return;
-        };
-        let Slot::Waiting(waker) = &mut entry.slot else {
-            return;
-        };
-        if !from_peer {
-            entry.ignored.record_unexpected_peer();
-            return;
+            if state.is_issued(id) {
+                // Issued previously, already delivered or ended: drop as late.
+                return;
+            }
         }
-        let waker = waker.take();
-        entry.slot = Slot::Delivered(datagram.to_vec());
-        drop(state);
-        if let Some(waker) = waker {
-            waker.wake();
+        let SocketState {
+            waiting_by_id,
+            entries,
+            ..
+        } = &mut *state;
+        for &index in waiting_by_id.values() {
+            if from_peer {
+                entries[index].ignored.record_response_id_mismatch();
+            } else {
+                entries[index].ignored.record_unexpected_peer();
+            }
         }
     }
 
     /// A receive failure ends every waiting exchange and retires the socket.
     fn fail_waiters(&self) {
         let mut wakers = Vec::new();
+        self.retired.store(true, Ordering::Release);
         {
             let mut state = lock(&self.state);
             state.retired = true;
-            for entry in &mut state.entries {
-                if let Slot::Waiting(waker) = &mut entry.slot {
+            let SocketState {
+                waiting_by_id,
+                entries,
+                ..
+            } = &mut *state;
+            for (_, index) in waiting_by_id.drain() {
+                if let Slot::Waiting(waker) = &mut entries[index].slot {
                     wakers.extend(waker.take());
-                    entry.slot = Slot::ReceiveFailed;
+                    entries[index].slot = Slot::ReceiveFailed;
                 }
             }
         }
@@ -666,7 +755,7 @@ async fn receive(
     let expiry = tokio::time::sleep(lifetime);
     tokio::pin!(expiry);
     let mut expired = false;
-    let mut buffer = Vec::with_capacity(RECV_BUFFER_BYTES);
+    let mut buffer = vec![0u8; RECV_BUFFER_BYTES];
     enum Wake {
         Datagram(io::Result<(usize, SocketAddr)>),
         Check,
@@ -676,7 +765,6 @@ async fn receive(
         if shared.drained() {
             break;
         }
-        buffer.clear();
         let wake = tokio::select! {
             biased;
             () = &mut owner_closed => Wake::Stop,
@@ -686,10 +774,27 @@ async fn receive(
                 shared.retire();
                 Wake::Check
             }
-            received = shared.socket.recv_buf_from(&mut buffer) => Wake::Datagram(received),
+            received = shared.socket.recv_from(&mut buffer) => Wake::Datagram(received),
         };
         match wake {
-            Wake::Datagram(Ok((length, from))) => shared.dispatch(&buffer[..length], from == peer),
+            Wake::Datagram(Ok((length, from))) => {
+                shared.dispatch(&buffer[..length], from == peer);
+                for _ in 1..RECV_BATCH_MAX {
+                    if owner.is_cancelled() {
+                        shared.retire();
+                        return;
+                    }
+                    match shared.socket.try_recv_from(&mut buffer) {
+                        Ok((length, from)) => shared.dispatch(&buffer[..length], from == peer),
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            shared.fail_waiters();
+                            shared.retire();
+                            return;
+                        }
+                    }
+                }
+            }
             Wake::Datagram(Err(_)) => {
                 shared.fail_waiters();
                 break;
@@ -744,12 +849,54 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let drained = {
             let mut state = lock(&self.shared.state);
+            state.waiting_by_id.remove(&self.id);
             state.entries[self.index].slot = Slot::Gone;
+            state.entries[self.index].ignored = IgnoredDatagrams::NONE;
+            state.free_indices.push(self.index);
             state.live -= 1;
             state.retired && state.live == 0
         };
         if drained {
             self.shared.idle.notify_one();
+        }
+    }
+}
+
+/// Stack-allocated outbound query copy for normal DNS messages, avoiding
+/// per-exchange heap allocation when rewriting the two-byte transaction ID.
+// Almost every DNS query uses the Inline variant; Heap is a cold fallback for
+// >256-byte queries (large EDNS/TSIG payloads).
+#[allow(clippy::large_enum_variant)]
+enum OutboundPacket {
+    Inline {
+        buf: [u8; INLINE_QUERY_BYTES],
+        len: usize,
+    },
+    Heap(Vec<u8>),
+}
+
+impl OutboundPacket {
+    fn from_query_with_id(query: &[u8], id: u16) -> Self {
+        let id_bytes = id.to_be_bytes();
+        if query.len() <= INLINE_QUERY_BYTES {
+            let mut buf = [0u8; INLINE_QUERY_BYTES];
+            buf[..query.len()].copy_from_slice(query);
+            buf[..2].copy_from_slice(&id_bytes);
+            Self::Inline {
+                buf,
+                len: query.len(),
+            }
+        } else {
+            let mut vec = query.to_vec();
+            vec[..2].copy_from_slice(&id_bytes);
+            Self::Heap(vec)
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
         }
     }
 }
@@ -986,15 +1133,15 @@ pub(crate) async fn exchange(
     let request_id = prepared.request().request_id();
     let query = prepared.request().query();
     // Only the owned outbound copy carries the upstream ID.
-    let mut outbound = query.to_vec();
-    outbound[..2].copy_from_slice(&lease.id.to_be_bytes());
+    let outbound = OutboundPacket::from_query_with_id(query, lease.id);
+    let outbound_bytes = outbound.as_slice();
 
     // Before send: re-apply the control, then send the query, racing owner
     // close, caller cancellation, and the deadline if the socket blocks.
     prepared.check_at(Instant::now(), SideEffectState::NotSent)?;
     let sent = send_initial_datagram(
         &lease.shared.socket,
-        &outbound,
+        outbound_bytes,
         endpoint,
         deadline_at,
         owner_cancelled.as_mut(),
@@ -1002,7 +1149,7 @@ pub(crate) async fn exchange(
     )
     .await?;
     // Only a complete datagram send is `Sent`; a short send is uncertain.
-    if sent != outbound.len() {
+    if sent != outbound_bytes.len() {
         return Err(UpstreamError::Send(SideEffectState::MaybeSent));
     }
     let initial_sent_at = Instant::now();
@@ -1023,7 +1170,7 @@ pub(crate) async fn exchange(
     };
     let (delivery, retransmits) = wait_for_delivery(
         &lease,
-        &outbound,
+        outbound_bytes,
         endpoint,
         schedule,
         owner_cancelled,
@@ -1627,8 +1774,10 @@ mod tests {
             let (server, address) = bind_ipv4();
             let server = Arc::new(server);
             let upstream = single_socket_upstream(address);
+            let budget = 64usize;
+            upstream.udp_pool.configure_budget(budget);
             let mut peers = Vec::new();
-            for index in 0..=super::EXCHANGES_PER_SOCKET {
+            for index in 0..=budget {
                 let received = receive_queries(Arc::clone(&server), 1);
                 let task = spawn_exchange(&upstream, query_wire(0x0707));
                 let (wire, peer) = received.await.expect("server joined").remove(0);
@@ -1642,12 +1791,65 @@ mod tests {
                     .unwrap_or_else(|error| panic!("exchange {index}: {error}"));
                 peers.push(peer);
             }
-            let first = &peers[..super::EXCHANGES_PER_SOCKET];
+            let first = &peers[..budget];
             assert!(first.iter().all(|peer| *peer == first[0]));
             assert_eq!(
                 upstream.udp_pool.opened(),
                 2,
                 "the next exchange opens a new socket"
+            );
+        });
+    }
+
+    #[test]
+    fn single_socket_reuses_slots_and_tracks_late_ids_across_many_exchanges() {
+        block_on(async {
+            let (server, address) = bind_ipv4();
+            let server = Arc::new(server);
+            let upstream = single_socket_upstream(address);
+            let mut first_id = None;
+            let mut socket_peer = None;
+            for index in 0..256u16 {
+                let received = receive_queries(Arc::clone(&server), 1);
+                let task = spawn_exchange(&upstream, query_wire(0x2000 + index));
+                let (wire, peer) = received.await.expect("server joined").remove(0);
+                let id = wire_id(&wire);
+                if first_id.is_none() {
+                    first_id = Some(id);
+                    socket_peer = Some(peer);
+                } else {
+                    assert_eq!(socket_peer, Some(peer), "all 256 exchanges reuse one socket");
+                }
+                server
+                    .send_to(&response_wire(id, u8::try_from(index & 0xff).expect("byte")), peer)
+                    .expect("send reply");
+                timeout(TEST_TIMEOUT, task)
+                    .await
+                    .expect("bounded")
+                    .expect("joined")
+                    .expect("exchange succeeds");
+            }
+            assert_eq!(upstream.udp_pool.opened(), 1);
+            assert_eq!(upstream.udp_pool.live_leases(), 0);
+            // Send a late datagram carrying the very first exchange's ID while
+            // a new exchange is waiting: the 65,536-bit bitmap must recognize
+            // it as late and NOT record response_id_mismatch on the waiter.
+            let received = receive_queries(Arc::clone(&server), 1);
+            let waiter = spawn_with_context(&upstream, query_wire(0x2999), short_context(200));
+            let (_, peer) = received.await.expect("server joined").remove(0);
+            server
+                .send_to(&response_wire(first_id.expect("first id"), 9), peer)
+                .expect("send very late reply");
+            let error = timeout(TEST_TIMEOUT, waiter)
+                .await
+                .expect("bounded")
+                .expect("joined")
+                .err()
+                .expect("deadline");
+            assert_eq!(
+                error,
+                UpstreamError::DeadlineExceeded(SideEffectState::Sent),
+                "late ID from 256 exchanges ago must not pollute waiter diagnostics"
             );
         });
     }

@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use atomdns_cache_core::{CacheConfig, CacheError, NativeCache};
 use atomdns_dns_core::{
-    QueryError, ResponseError, ResponseMetadata, ResponseQuestion, observe_response_metadata,
+    QueryError, ResponseError, ResponseQuestion, observe_response_metadata,
     patch_response_id_ra_in_place, validate_response,
 };
 
@@ -1576,25 +1576,28 @@ impl PendingStore {
             .get()
             .checked_add(1)
             .ok_or(CacheAdapterError::ExpiryOverflow)?;
-        let Some(metadata) = response_metadata(response) else {
+        let Some(admission) = atomdns_dns_core::observe_cache_admission(
+            response,
+            &self.question.qname_wire,
+            self.question.qtype,
+            self.question.qclass,
+        ) else {
             self.finish_uncacheable();
             return Ok(false);
         };
-        if !eligible_response(&metadata, &self.question) || validate_response(response).is_err() {
-            self.finish_uncacheable();
-            return Ok(false);
-        }
-        let addresses = atomdns_dns_core::observe_answer_addresses(response)?;
-        if addresses
-            .iter()
-            .any(|ip| self.adapter.exclusions.contains(*ip))
-        {
-            self.finish_uncacheable();
-            return Ok(false);
+        if !self.adapter.exclusions.is_empty() {
+            let addresses = atomdns_dns_core::observe_answer_addresses(response)?;
+            if addresses
+                .iter()
+                .any(|ip| self.adapter.exclusions.contains(*ip))
+            {
+                self.finish_uncacheable();
+                return Ok(false);
+            }
         }
         // Decode/re-encode when removing OPT: names and known name-bearing RDATA
         // are rebuilt with new compression offsets, never sliced from a packet.
-        let clean = if metadata.has_opt {
+        let (clean, minimal_ttl, record_count) = if admission.has_opt {
             let mut message = match Message::from_vec(response) {
                 Ok(msg) => msg,
                 Err(_) => {
@@ -1611,24 +1614,34 @@ impl PendingStore {
                 return Ok(false);
             }
             *message.extensions_mut() = None;
-            match message.to_vec() {
+            let wire = match message.to_vec() {
                 Ok(wire) => wire,
                 Err(_) => {
                     self.finish_uncacheable();
                     return Ok(false);
                 }
-            }
+            };
+            let ttl = atomdns_dns_core::observe_response_ttl(&wire)?;
+            (wire, ttl.minimal_ttl, ttl.record_count)
         } else {
-            response.to_vec()
+            (
+                response.to_vec(),
+                admission.minimal_ttl,
+                admission.record_count,
+            )
         };
-        let ttl = atomdns_dns_core::observe_response_ttl(&clean)?;
-        let retention = retention_seconds(&metadata, ttl.minimal_ttl, ttl.record_count);
+        let retention = retention_seconds(
+            admission.rcode,
+            admission.answer_count,
+            minimal_ttl,
+            record_count,
+        );
         let stored_at = self.adapter.clock.now_seconds()?;
         let wall = self.adapter.clock.wall_seconds()?;
         if wall < 0 {
             return Err(CacheAdapterError::ClockOverflow);
         }
-        let cache_ttl = if metadata.rcode == RCODE_NOERROR && self.adapter.lazy_ttl > 0 {
+        let cache_ttl = if admission.rcode == RCODE_NOERROR && self.adapter.lazy_ttl > 0 {
             self.adapter.lazy_ttl
         } else {
             retention
@@ -1709,61 +1722,56 @@ fn key_for_query(query: &[u8], enabled: bool) -> Result<Option<Vec<u8>>, CacheAd
 }
 
 /// Product text form follows miekg/dns label escaping, retaining case and root dot.
-fn product_name(wire: &[u8]) -> Option<String> {
-    let mut name = String::new();
+fn write_product_name(wire: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    let start = out.len();
     let mut pos = 0;
     loop {
         let length = usize::from(*wire.get(pos)?);
         pos += 1;
         if length == 0 {
-            if name.is_empty() {
-                name.push('.');
+            if out.len() == start {
+                out.push(b'.');
             }
-            return Some(name);
+            return Some(());
         }
         for &byte in wire.get(pos..pos + length)? {
             if b". '@;()\"\\".contains(&byte) {
-                name.push('\\');
-                name.push(char::from(byte));
+                out.push(b'\\');
+                out.push(byte);
             } else if !(b' '..=b'~').contains(&byte) {
-                use std::fmt::Write;
-                let _ = write!(name, "\\{byte:03}");
+                out.push(b'\\');
+                out.push(b'0' + (byte / 100));
+                out.push(b'0' + ((byte / 10) % 10));
+                out.push(b'0' + (byte % 10));
             } else {
-                name.push(char::from(byte));
+                out.push(byte);
             }
         }
-        name.push('.');
+        out.push(b'.');
         pos += length;
     }
 }
 
 fn encode_key(query: &[u8], qname_wire: &[u8], qtype: u16, do_bit: bool) -> Option<Vec<u8>> {
-    let name = product_name(qname_wire)?;
-    let length = u8::try_from(name.len()).ok()?;
     let flags = u8::from(query[3] & 0x20 != 0)
         | (u8::from(query[3] & 0x10 != 0) << 1)
         | (u8::from(do_bit) << 2);
-    let mut key = vec![flags];
+    let mut key = Vec::with_capacity(4 + qname_wire.len() + 2);
+    key.push(flags);
     key.extend_from_slice(&qtype.to_be_bytes());
-    key.push(length);
-    key.extend_from_slice(name.as_bytes());
+    key.push(0); // length placeholder
+    let name_start = key.len();
+    write_product_name(qname_wire, &mut key)?;
+    key[3] = u8::try_from(key.len() - name_start).ok()?;
     Some(key)
 }
 
-fn response_metadata(response: &[u8]) -> Option<ResponseMetadata> {
-    observe_response_metadata(response).ok()
-}
-
-fn eligible_response(metadata: &ResponseMetadata, question: &ResponseQuestion) -> bool {
-    metadata.opcode == 0 && !metadata.truncated && metadata.question.as_ref() == Some(question)
-}
-
-fn retention_seconds(metadata: &ResponseMetadata, minimal_ttl: u32, record_count: u32) -> u32 {
-    match metadata.rcode {
+fn retention_seconds(rcode: u16, answer_count: u16, minimal_ttl: u32, record_count: u32) -> u32 {
+    match rcode {
         RCODE_NXDOMAIN => RETENTION_NXDOMAIN_SECS,
         RCODE_SERVFAIL => RETENTION_FALLBACK_SECS,
         RCODE_NOERROR if record_count > 0 && minimal_ttl > 0 => {
-            if metadata.answer_count == 0 {
+            if answer_count == 0 {
                 minimal_ttl.min(RETENTION_MAX_NOERROR_SECS)
             } else {
                 minimal_ttl

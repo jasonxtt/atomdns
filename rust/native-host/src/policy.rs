@@ -831,6 +831,14 @@ pub(crate) fn apply_wire_policy(
             let atomdns_sequence_core::ResponseState::Raw(wire) = &state.response else {
                 return Ok(false);
             };
+            // Fast zero-allocation wire scan: skip full hickory Message decode
+            // when the Answer section has no CNAME+address pair (or has DNAME).
+            if matches!(
+                atomdns_dns_core::answer_needs_cname_removal(wire.as_bytes()),
+                Ok(false)
+            ) {
+                return Ok(false);
+            }
             let mut message = hickory_proto::op::Message::from_vec(wire.as_bytes())
                 .map_err(|e| ExecutorError::new(format!("invalid CNAME response: {e}")))?;
             use hickory_proto::rr::RecordType;

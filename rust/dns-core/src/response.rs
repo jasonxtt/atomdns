@@ -96,11 +96,25 @@ pub struct AuditWireOutcome {
     pub has_raw: bool,
 }
 
+/// Single-pass cache admission summary, combining metadata, question match,
+/// wire validation, OPT presence, and minimal non-OPT TTL without heap
+/// allocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CacheAdmissionInfo {
+    pub rcode: u16,
+    pub answer_count: u16,
+    pub has_opt: bool,
+    pub minimal_ttl: u32,
+    pub record_count: u32,
+}
+
 const DNS_HEADER_LEN: usize = 12;
 const RR_FIXED_LEN: usize = 10;
 const TYPE_OPT: u16 = 41;
 const TYPE_A: u16 = 1;
+const TYPE_CNAME: u16 = 5;
 const TYPE_AAAA: u16 = 28;
+const TYPE_DNAME: u16 = 39;
 const MAX_NAME_OCTETS: usize = 255;
 const MAX_NAME_POINTERS: usize = MAX_NAME_OCTETS.div_ceil(2) - 2;
 /// `read_name` permits non-zero labels up to 255 bytes plus the trailing root 0.
@@ -164,6 +178,177 @@ pub fn observe_answer_addresses(packet: &[u8]) -> Result<Vec<std::net::IpAddr>, 
 /// Returns [`ResponseError`] on any wire defect.
 pub fn validate_response(packet: &[u8]) -> Result<TtlInfo, ResponseError> {
     observe_response_ttl(packet)
+}
+
+/// Zero-allocation pre-check for `cname_remover`: returns `Ok(true)` only when
+/// the Answer section contains at least one CNAME and at least one A/AAAA
+/// record, and no DNAME record (type 39).
+pub fn answer_needs_cname_removal(packet: &[u8]) -> Result<bool, ResponseError> {
+    let mut has_cname = false;
+    let mut has_addr = false;
+    let mut has_dname = false;
+    walk_records(packet, |record| {
+        if record.section == ResponseSection::Answer {
+            match record.rrtype {
+                TYPE_A | TYPE_AAAA => has_addr = true,
+                TYPE_CNAME => has_cname = true,
+                TYPE_DNAME => has_dname = true,
+                _ => {}
+            }
+        }
+        Ok(())
+    })?;
+    Ok(has_cname && has_addr && !has_dname)
+}
+
+/// Single-pass zero-allocation wire qualification and priority computation,
+/// matching `inspect_response_header` + `observe_response_metadata` +
+/// `observe_answer_addresses` + `validate_response` + `response_priority`.
+///
+/// Returns `Ok(Some(priority))` when the response is valid and answers the
+/// expected question, `Ok(None)` when header/opcode/question do not match, and
+/// `Err` on any wire defect.
+pub fn qualify_response_summary(
+    packet: &[u8],
+    expected_qname_wire: &[u8],
+    expected_qtype: u16,
+    expected_qclass: u16,
+) -> Result<Option<u8>, ResponseError> {
+    if packet.len() < DNS_HEADER_LEN {
+        return Err(ResponseError::TooShort);
+    }
+    if packet[2] & 0x80 == 0 {
+        return Err(ResponseError::NotResponse);
+    }
+    let opcode = (packet[2] >> 3) & 0x0f;
+    if opcode != 0 {
+        return Ok(None);
+    }
+    let qdcount = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    if qdcount != 1 {
+        return Ok(None);
+    }
+    let mut name_buf = [0_u8; EXPANDED_NAME_BUF_LEN];
+    let (end, name_len) = read_name_into_buf(packet, DNS_HEADER_LEN, &mut name_buf)?;
+    let fields_end = end.checked_add(4).ok_or(ResponseError::TooShort)?;
+    let fields = packet
+        .get(end..fields_end)
+        .ok_or(ResponseError::TruncatedQuestion)?;
+    let qtype = u16::from_be_bytes([fields[0], fields[1]]);
+    let qclass = u16::from_be_bytes([fields[2], fields[3]]);
+    if !name_buf[..name_len].eq_ignore_ascii_case(expected_qname_wire)
+        || qtype != expected_qtype
+        || qclass != expected_qclass
+    {
+        return Ok(None);
+    }
+
+    let mut extended_rcode = 0_u16;
+    let mut has_answer_addr = false;
+    walk_records(packet, |record| {
+        match record.rrtype {
+            TYPE_OPT => {
+                extended_rcode = u16::from((record.ttl >> 24) as u8);
+            }
+            TYPE_A => {
+                if record.rdata.len() != 4 {
+                    return Err(ResponseError::InvalidRecordData);
+                }
+                if record.section == ResponseSection::Answer {
+                    has_answer_addr = true;
+                }
+            }
+            TYPE_AAAA => {
+                if record.rdata.len() != 16 {
+                    return Err(ResponseError::InvalidRecordData);
+                }
+                if record.section == ResponseSection::Answer {
+                    has_answer_addr = true;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+
+    let answer_count = u16::from_be_bytes([packet[6], packet[7]]);
+    let rcode = u16::from(packet[3] & 0x0f) | (extended_rcode << 4);
+    let priority = if answer_count > 0 && has_answer_addr {
+        0
+    } else if rcode == 0 || rcode == 3 {
+        1
+    } else {
+        2
+    };
+    Ok(Some(priority))
+}
+
+/// Single-pass zero-allocation cache admission check, combining
+/// `observe_response_metadata`, `eligible_response`, `validate_response`, and
+/// `observe_response_ttl` into one wire walk.
+///
+/// Returns `Ok(Some(info))` when eligible, `Ok(None)` when ineligible (non-zero
+/// opcode, truncated, mismatched question, or wire defect).
+pub fn observe_cache_admission(
+    packet: &[u8],
+    expected_qname_wire: &[u8],
+    expected_qtype: u16,
+    expected_qclass: u16,
+) -> Option<CacheAdmissionInfo> {
+    if packet.len() < DNS_HEADER_LEN || packet[2] & 0x80 == 0 {
+        return None;
+    }
+    let opcode = (packet[2] >> 3) & 0x0f;
+    let truncated = packet[2] & 0x02 != 0;
+    if opcode != 0 || truncated {
+        return None;
+    }
+    let qdcount = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    if qdcount != 1 {
+        return None;
+    }
+    let mut name_buf = [0_u8; EXPANDED_NAME_BUF_LEN];
+    let (end, name_len) = read_name_into_buf(packet, DNS_HEADER_LEN, &mut name_buf).ok()?;
+    let fields_end = end.checked_add(4)?;
+    let fields = packet.get(end..fields_end)?;
+    let qtype = u16::from_be_bytes([fields[0], fields[1]]);
+    let qclass = u16::from_be_bytes([fields[2], fields[3]]);
+    // Match `ResponseQuestion ==` exact wire equality semantics.
+    if &name_buf[..name_len] != expected_qname_wire
+        || qtype != expected_qtype
+        || qclass != expected_qclass
+    {
+        return None;
+    }
+
+    let mut has_opt = false;
+    let mut extended_rcode = 0_u16;
+    let mut minimal_ttl = u32::MAX;
+    let mut record_count = 0_u32;
+    walk_records(packet, |record| {
+        if record.rrtype == TYPE_OPT {
+            has_opt = true;
+            extended_rcode = u16::from((record.ttl >> 24) as u8);
+        } else {
+            if record.ttl < minimal_ttl {
+                minimal_ttl = record.ttl;
+            }
+            record_count = record_count.saturating_add(1);
+        }
+        Ok(())
+    })
+    .ok()?;
+
+    if record_count == 0 {
+        minimal_ttl = 0;
+    }
+    Some(CacheAdmissionInfo {
+        rcode: u16::from(packet[3] & 0x0f) | (extended_rcode << 4),
+        answer_count: u16::from_be_bytes([packet[6], packet[7]]),
+        has_opt,
+        minimal_ttl,
+        record_count,
+    })
 }
 
 /// Observes the response header, question and declared record types in one
