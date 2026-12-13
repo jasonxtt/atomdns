@@ -5,7 +5,7 @@
 
 use quick_cache::sync::Cache as QuickCache;
 use std::cell::Cell;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 mod wire;
 
@@ -49,13 +49,21 @@ impl std::fmt::Display for CacheError {
 
 impl std::error::Error for CacheError {}
 
+type CacheStore = QuickCache<Box<[u8]>, Arc<CacheEntry>>;
+
 struct CacheState {
     config: CacheConfig,
+    capacity: usize,
     /// A sharded CLOCK-PRO store (`quick_cache`): about 70-90 B of bookkeeping
     /// per entry, against about 250 B for the former moka store
     /// (docs/rust/validation-records/11-24-quick-cache.md). Expiry is ours:
     /// lookups drop dead entries, the store only bounds the entry count.
-    entries: QuickCache<Box<[u8]>, Arc<CacheEntry>>,
+    ///
+    /// Wrapped in `RwLock<Arc<_>>` so `flush()` atomically swaps in a fresh
+    /// empty table and drops the old table outside the lock, actually freeing
+    /// `quick_cache`'s internal slot arrays and hash buckets back to the
+    /// allocator rather than retaining peak capacity via `.clear()`.
+    entries: RwLock<Arc<CacheStore>>,
 }
 
 /// An owned, safe cache instance for Rust-native callers.
@@ -293,7 +301,15 @@ fn lookup_data(
     key: &[u8],
     now_unix: i64,
 ) -> Result<Option<NativeLookup>, CacheError> {
-    let Some(entry) = cache.state.entries.get(key) else {
+    let entry = {
+        let guard = cache
+            .state
+            .entries
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.get(key)
+    };
+    let Some(entry) = entry else {
         return Ok(None);
     };
     if now_unix >= entry.cache_expires_at_unix {
@@ -338,19 +354,35 @@ impl NativeCache {
         Ok(Self {
             state: CacheState {
                 config,
-                entries: QuickCache::new(capacity),
+                capacity,
+                entries: RwLock::new(Arc::new(QuickCache::new(capacity))),
             },
         })
+    }
+
+    fn entries_arc(&self) -> Arc<CacheStore> {
+        Arc::clone(
+            &self
+                .state
+                .entries
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// Drops `key` only while it still holds `entry`, so a concurrent store of
     /// a fresh answer for the same key is never removed by a stale lookup.
     fn remove_entry(&self, key: &[u8], entry: &Arc<CacheEntry>) {
-        // The removed value drops here, outside the shard lock.
-        let _removed = self
-            .state
-            .entries
-            .remove_if(key, |current| Arc::ptr_eq(current, entry));
+        let removed = {
+            let guard = self
+                .state
+                .entries
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.remove_if(key, |current| Arc::ptr_eq(current, entry))
+        };
+        // The removed value drops here, outside both locks.
+        drop(removed);
     }
 
     pub fn store(
@@ -397,27 +429,32 @@ impl NativeCache {
         attachment: Option<NativeAttachment>,
     ) -> Result<(), CacheError> {
         validate_store(key, response, times[0], times[1], times[2])?;
-        self.state.entries.insert(
-            Box::from(key),
-            Arc::new(CacheEntry::new(
-                attachment, response, domain_set, times, wall_times,
-            )),
-        );
+        let entry = Arc::new(CacheEntry::new(
+            attachment, response, domain_set, times, wall_times,
+        ));
+        let key = Box::from(key);
+        let guard = self
+            .state
+            .entries
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.insert(key, entry);
         Ok(())
     }
 
     /// Commits prevalidated entries without a recoverable partial-merge error.
     pub fn merge_prepared(&self, entries: Vec<PreparedNativeEntry>) {
+        let store = self.entries_arc();
         for item in entries {
-            self.state.entries.insert(item.key, item.entry);
+            store.insert(item.key, item.entry);
         }
     }
 
     /// Captures only entries whose complete retention window is still live.
     #[must_use]
     pub fn snapshot(&self, now: i64) -> Vec<NativeSnapshotEntry> {
-        self.state
-            .entries
+        let store = self.entries_arc();
+        store
             .iter()
             .filter_map(|(key, entry)| {
                 (entry.cache_expires_at_unix > now).then(|| entry.snapshot(key))
@@ -432,9 +469,10 @@ impl NativeCache {
         max_entries: usize,
         max_bytes: usize,
     ) -> Result<Vec<NativeSnapshotEntry>, CacheError> {
+        let store = self.entries_arc();
         let mut snapshot = Vec::new();
         let mut bytes = 0_usize;
-        for (key, entry) in self.state.entries.iter() {
+        for (key, entry) in store.iter() {
             if entry.cache_expires_at_unix <= now {
                 continue;
             }
@@ -459,7 +497,12 @@ impl NativeCache {
 
     #[must_use]
     pub fn len(&self) -> u64 {
-        u64::try_from(self.state.entries.len()).unwrap_or(u64::MAX)
+        let guard = self
+            .state
+            .entries
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        u64::try_from(guard.len()).unwrap_or(u64::MAX)
     }
 
     #[must_use]
@@ -472,8 +515,12 @@ impl NativeCache {
     /// place avoids copying every key.
     #[must_use]
     pub fn live_len(&self, now: i64) -> usize {
+        let store = self.entries_arc();
+        if store.is_empty() {
+            return 0;
+        }
         let live = Cell::new(0_usize);
-        self.state.entries.retain(|_, entry| {
+        store.retain(|_, entry| {
             let alive = entry.cache_expires_at_unix > now;
             if alive {
                 live.set(live.get() + 1);
@@ -483,8 +530,20 @@ impl NativeCache {
         live.get()
     }
 
+    /// Atomically replaces the backing table with a fresh empty store and
+    /// drops the previous table outside the write lock so internal slot arrays
+    /// and hash buckets are genuinely returned to the allocator.
     pub fn flush(&self) {
-        self.state.entries.clear();
+        let replacement = Arc::new(QuickCache::new(self.state.capacity));
+        let previous = {
+            let mut guard = self
+                .state
+                .entries
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *guard, replacement)
+        };
+        drop(previous);
     }
 }
 
@@ -675,7 +734,7 @@ mod tests {
         cache
             .store(b"key", &response(60, [192, 0, 2, 1]), &[], 100, 160, 200)
             .expect("first store");
-        let stale = cache.state.entries.get(&b"key"[..]).expect("stored");
+        let stale = cache.entries_arc().get(&b"key"[..]).expect("stored");
         cache
             .store(b"key", &response(60, [192, 0, 2, 2]), &[], 100, 160, 300)
             .expect("replacement");
@@ -683,7 +742,7 @@ mod tests {
         let hit = cache.lookup(b"key", 150).expect("lookup").expect("kept");
         assert_eq!(hit.response[41..45], [192, 0, 2, 2]);
 
-        let current = cache.state.entries.get(&b"key"[..]).expect("stored");
+        let current = cache.entries_arc().get(&b"key"[..]).expect("stored");
         cache.remove_entry(b"key", &current);
         assert!(cache.is_empty());
     }
@@ -729,7 +788,7 @@ mod tests {
             first
                 .store_timed(key.as_bytes(), &wire, b"rules", *times, *wall)
                 .unwrap();
-            let entry = first.state.entries.get(key.as_bytes()).unwrap();
+            let entry = first.entries_arc().get(key.as_bytes()).unwrap();
             let form = match entry.wall_times {
                 super::WallTimes::None => None,
                 super::WallTimes::Derived(_) => Some(true),
@@ -810,5 +869,24 @@ mod tests {
                 .expect("store");
         }
         assert!(cache.len() <= CONFIG.capacity);
+    }
+
+    #[test]
+    fn flush_atomically_replaces_store_and_drops_entries() {
+        let cache = NativeCache::new(CONFIG).expect("cache");
+        let packet = response(60, [192, 0, 2, 9]);
+        let attachment = super::NativeAttachment::new("owned");
+        let weak = attachment.downgrade();
+        cache
+            .store_timed_with_attachment(b"k1", &packet, b"cn", [100, 160, 200], None, Some(attachment))
+            .unwrap();
+        let before_ptr = std::sync::Arc::as_ptr(&cache.entries_arc());
+        assert_eq!(cache.len(), 1);
+        cache.flush();
+        let after_ptr = std::sync::Arc::as_ptr(&cache.entries_arc());
+        assert_ne!(before_ptr, after_ptr, "flush must replace backing table");
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.live_len(150), 0);
+        assert!(weak.upgrade().is_none(), "old entries must drop on flush");
     }
 }

@@ -1669,22 +1669,34 @@ impl QueryObserver {
     }
 
     pub(crate) fn clear_audit(&self) {
-        let mut state = self.lock();
-        state.audit_records.clear();
-        state.slowest_records.clear();
-        state.retention = AuditRetention::default();
-        state.audit_elapsed_micros = 0;
-        state.evicted_total = 0;
+        let dropped = {
+            let mut state = self.lock();
+            state.audit_elapsed_micros = 0;
+            state.evicted_total = 0;
+            (
+                std::mem::take(&mut state.audit_records),
+                std::mem::take(&mut state.slowest_records),
+                std::mem::take(&mut state.retention),
+            )
+        };
+        drop(dropped);
+        crate::memory::release_free_memory();
     }
 
     pub(crate) fn set_audit_capacity(&self, capacity: usize) {
-        let mut state = self.lock();
-        state.audit_capacity = capacity;
-        state.audit_records.clear();
-        state.slowest_records.clear();
-        state.retention = AuditRetention::default();
-        state.audit_elapsed_micros = 0;
-        state.evicted_total = 0;
+        let dropped = {
+            let mut state = self.lock();
+            state.audit_capacity = capacity;
+            state.audit_elapsed_micros = 0;
+            state.evicted_total = 0;
+            (
+                std::mem::take(&mut state.audit_records),
+                std::mem::take(&mut state.slowest_records),
+                std::mem::take(&mut state.retention),
+            )
+        };
+        drop(dropped);
+        crate::memory::release_free_memory();
     }
 
     pub(crate) fn audit_capacity(&self) -> usize {

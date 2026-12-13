@@ -1235,7 +1235,7 @@ pub(crate) fn presentation_name(wire: &[u8]) -> Option<String> {
 /// falling back to [`presentation_name`] only for oversized synthetic inputs.
 /// Output (including `None` for malformed wire names) is byte-for-byte
 /// identical to [`presentation_name`].
-fn presentation_name_with<R>(wire: &[u8], f: impl FnOnce(Option<&str>) -> R) -> R {
+pub(crate) fn presentation_name_with<R>(wire: &[u8], f: impl FnOnce(Option<&str>) -> R) -> R {
     let mut buf = [0_u8; STACK_PRESENTATION_MAX];
     let mut position = 0_usize;
     let mut out = 0_usize;

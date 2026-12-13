@@ -10,6 +10,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -18,7 +19,7 @@ use std::time::Duration;
 use atomdns_dns_core::QuestionInfo;
 use atomdns_upstream_core::TransportCancellation;
 
-use crate::config::providers::presentation_name;
+use crate::config::providers::presentation_name_with;
 use crate::local_url::{self, LocalApi, Target};
 use crate::rule_sources::Reply;
 
@@ -77,13 +78,224 @@ enum Phase {
     Closed,
 }
 
-struct Entry {
+const EMPTY_BUCKET: u32 = u32::MAX;
+const STACK_KEY_MAX: usize = 288;
+
+#[derive(Clone, Copy)]
+struct StatSlot {
+    offset: u32,
+    len: u16,
+    date_idx: u16,
     count: u64,
-    date: Arc<str>,
+}
+
+enum RecordOutcome {
+    Updated,
+    Inserted,
+    AtCap,
+}
+
+/// Contiguous arena storing all recorded domain keys in three large buffers
+/// (`bytes`, `slots`, `buckets`) rather than up to 262,144 individual small
+/// `Box<str>` heap allocations. Keeps `domain_output` out of mimalloc's
+/// 48B/64B pages so DNS caches and audit records can actually return freed
+/// pages to the OS, cuts RAM per key by ~2x, and makes periodic snapshots
+/// fast contiguous `Vec` clones instead of hundreds of thousands of `String`
+/// allocations on the DNS thread.
+#[derive(Default)]
+struct StatArena {
+    bytes: Vec<u8>,
+    slots: Vec<StatSlot>,
+    buckets: Vec<u32>,
+    dates: Vec<Arc<str>>,
+}
+
+#[derive(Clone, Default)]
+struct ArenaSnapshot {
+    bytes: Vec<u8>,
+    slots: Vec<StatSlot>,
+    dates: Vec<Arc<str>>,
+}
+
+impl ArenaSnapshot {
+    fn key(&self, slot: StatSlot) -> &str {
+        let start = slot.offset as usize;
+        let end = start + usize::from(slot.len);
+        std::str::from_utf8(&self.bytes[start..end]).expect("UTF-8 stat key")
+    }
+
+    fn date(&self, slot: StatSlot) -> &str {
+        self.dates
+            .get(usize::from(slot.date_idx))
+            .map_or("", AsRef::as_ref)
+    }
+}
+
+fn hash_stat_key(bytes: &[u8]) -> usize {
+    let mut hash: usize = 2_166_136_261;
+    for &byte in bytes {
+        hash ^= usize::from(byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    hash
+}
+
+impl StatArena {
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    fn key(&self, slot: StatSlot) -> &str {
+        let start = slot.offset as usize;
+        let end = start + usize::from(slot.len);
+        std::str::from_utf8(&self.bytes[start..end]).expect("UTF-8 stat key")
+    }
+
+    fn date(&self, slot: StatSlot) -> &Arc<str> {
+        &self.dates[usize::from(slot.date_idx)]
+    }
+
+    fn intern_date(&mut self, date: &Arc<str>) -> u16 {
+        if let Some((idx, last)) = self.dates.iter().enumerate().next_back()
+            && last.as_ref() == date.as_ref()
+        {
+            return u16::try_from(idx).unwrap_or(u16::MAX);
+        }
+        if let Some(idx) = self.dates.iter().position(|d| d.as_ref() == date.as_ref()) {
+            return u16::try_from(idx).unwrap_or(u16::MAX);
+        }
+        if self.dates.len() < usize::from(u16::MAX) {
+            let idx = self.dates.len();
+            self.dates.push(Arc::clone(date));
+            u16::try_from(idx).unwrap_or(u16::MAX)
+        } else {
+            u16::MAX.saturating_sub(1)
+        }
+    }
+
+    fn grow_buckets(&mut self) {
+        let new_cap = (self.buckets.len().saturating_mul(2)).max(64);
+        let mask = new_cap - 1;
+        let mut next = vec![EMPTY_BUCKET; new_cap];
+        for (slot_idx, slot) in self.slots.iter().enumerate() {
+            let start = slot.offset as usize;
+            let end = start + usize::from(slot.len);
+            let mut pos = hash_stat_key(&self.bytes[start..end]) & mask;
+            while next[pos] != EMPTY_BUCKET {
+                pos = (pos + 1) & mask;
+            }
+            next[pos] = u32::try_from(slot_idx).expect("slot fits u32");
+        }
+        self.buckets = next;
+    }
+
+    fn find_slot(&self, key: &[u8]) -> Option<usize> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let mask = self.buckets.len() - 1;
+        let mut pos = hash_stat_key(key) & mask;
+        loop {
+            let entry = self.buckets[pos];
+            if entry == EMPTY_BUCKET {
+                return None;
+            }
+            let idx = entry as usize;
+            let slot = self.slots[idx];
+            let start = slot.offset as usize;
+            let end = start + usize::from(slot.len);
+            if &self.bytes[start..end] == key {
+                return Some(idx);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn record_key(&mut self, key: &str, date_idx: u16, max_keys: usize) -> RecordOutcome {
+        let key_bytes = key.as_bytes();
+        if let Some(idx) = self.find_slot(key_bytes) {
+            let slot = &mut self.slots[idx];
+            slot.count = slot.count.saturating_add(1);
+            slot.date_idx = date_idx;
+            return RecordOutcome::Updated;
+        }
+        if self.slots.len() >= max_keys {
+            return RecordOutcome::AtCap;
+        }
+        let Ok(offset) = u32::try_from(self.bytes.len()) else {
+            return RecordOutcome::AtCap;
+        };
+        let Ok(len) = u16::try_from(key_bytes.len()) else {
+            return RecordOutcome::AtCap;
+        };
+        if self.buckets.is_empty() || (self.slots.len() + 1) * 10 >= self.buckets.len() * 7 {
+            self.grow_buckets();
+        }
+        let slot_idx = self.slots.len();
+        self.bytes.extend_from_slice(key_bytes);
+        self.slots.push(StatSlot {
+            offset,
+            len,
+            date_idx,
+            count: 1,
+        });
+        let mask = self.buckets.len() - 1;
+        let mut pos = hash_stat_key(key_bytes) & mask;
+        while self.buckets[pos] != EMPTY_BUCKET {
+            pos = (pos + 1) & mask;
+        }
+        self.buckets[pos] = u32::try_from(slot_idx).expect("slot fits u32");
+        RecordOutcome::Inserted
+    }
+
+    fn insert_loaded(&mut self, key: &str, count: u64, date_idx: u16) {
+        let key_bytes = key.as_bytes();
+        if let Some(idx) = self.find_slot(key_bytes) {
+            let slot = &mut self.slots[idx];
+            slot.count = count;
+            slot.date_idx = date_idx;
+            return;
+        }
+        let Ok(offset) = u32::try_from(self.bytes.len()) else {
+            return;
+        };
+        let Ok(len) = u16::try_from(key_bytes.len()) else {
+            return;
+        };
+        if self.buckets.is_empty() || (self.slots.len() + 1) * 10 >= self.buckets.len() * 7 {
+            self.grow_buckets();
+        }
+        let slot_idx = self.slots.len();
+        self.bytes.extend_from_slice(key_bytes);
+        self.slots.push(StatSlot {
+            offset,
+            len,
+            date_idx,
+            count,
+        });
+        let mask = self.buckets.len() - 1;
+        let mut pos = hash_stat_key(key_bytes) & mask;
+        while self.buckets[pos] != EMPTY_BUCKET {
+            pos = (pos + 1) & mask;
+        }
+        self.buckets[pos] = u32::try_from(slot_idx).expect("slot fits u32");
+    }
+
+    fn snapshot(&self) -> ArenaSnapshot {
+        ArenaSnapshot {
+            bytes: self.bytes.clone(),
+            slots: self.slots.clone(),
+            dates: self.dates.clone(),
+        }
+    }
 }
 
 struct State {
-    stats: HashMap<Box<str>, Entry>,
+    stats: StatArena,
     /// Records since the last write (the early-write trigger).
     since_write: i64,
     today: Arc<str>,
@@ -92,11 +304,12 @@ struct State {
 }
 
 impl State {
-    fn today(&mut self) -> Arc<str> {
+    fn today_index(&mut self) -> u16 {
         if self.today_at.elapsed() >= DATE_REFRESH {
             self.refresh_date();
         }
-        Arc::clone(&self.today)
+        let today = Arc::clone(&self.today);
+        self.stats.intern_date(&today)
     }
 
     fn refresh_date(&mut self) {
@@ -108,7 +321,7 @@ impl State {
     }
 }
 
-/// One row of a snapshot.
+#[cfg(test)]
 #[derive(Clone)]
 struct Row {
     key: String,
@@ -156,7 +369,7 @@ impl DomainOutput {
             settings: Arc::new(settings),
             enabled: Cell::new(enabled),
             state: RefCell::new(State {
-                stats: HashMap::new(),
+                stats: StatArena::default(),
                 since_write: 0,
                 today: Arc::from(crate::local_time::local_date()),
                 today_at: std::time::Instant::now(),
@@ -182,53 +395,68 @@ impl DomainOutput {
         if !self.enabled.get() || self.phase.get() != Phase::Running {
             return;
         }
-        let Some(presentation) = presentation_name(&question.qname_wire) else {
-            return;
-        };
-        let name = presentation.strip_suffix('.').unwrap_or(&presentation);
-        if name.is_empty() {
-            return;
-        }
-        let mut key = name.to_ascii_lowercase();
-        if self.settings.enable_flags {
-            let (ad, cd) = query_flags(raw);
-            for (set, flag) in [(ad, "|AD"), (cd, "|CD")] {
-                if set {
-                    key.push_str(flag);
+        let trigger = presentation_name_with(&question.qname_wire, |presentation| {
+            let Some(presentation) = presentation else {
+                return false;
+            };
+            let name = presentation.strip_suffix('.').unwrap_or(presentation);
+            if name.is_empty() {
+                return false;
+            }
+            let (ad, cd) = if self.settings.enable_flags {
+                query_flags(raw)
+            } else {
+                (false, false)
+            };
+            let suffix_len = usize::from(ad) * 3 + usize::from(cd) * 3;
+            let mut stack_buf = [0u8; STACK_KEY_MAX];
+            let heap_key;
+            let key: &str = if name.len() + suffix_len <= STACK_KEY_MAX {
+                let mut pos = 0usize;
+                for &byte in name.as_bytes() {
+                    stack_buf[pos] = byte.to_ascii_lowercase();
+                    pos += 1;
+                }
+                if ad {
+                    stack_buf[pos..pos + 3].copy_from_slice(b"|AD");
+                    pos += 3;
+                }
+                if cd {
+                    stack_buf[pos..pos + 3].copy_from_slice(b"|CD");
+                    pos += 3;
+                }
+                std::str::from_utf8(&stack_buf[..pos]).expect("ASCII domain key")
+            } else {
+                let mut owned = name.to_ascii_lowercase();
+                if ad {
+                    owned.push_str("|AD");
+                }
+                if cd {
+                    owned.push_str("|CD");
+                }
+                heap_key = owned;
+                heap_key.as_str()
+            };
+            let mut state = self.state.borrow_mut();
+            let date_idx = state.today_index();
+            match state.stats.record_key(key, date_idx, self.settings.max_keys) {
+                RecordOutcome::Updated | RecordOutcome::Inserted => {
+                    state.since_write += 1;
+                    self.settings.max_entries > 0 && state.since_write >= self.settings.max_entries
+                }
+                RecordOutcome::AtCap => {
+                    if !state.warned_cap {
+                        state.warned_cap = true;
+                        crate::diag::warn_line!(
+                            "{}: {} distinct names recorded; new names are not recorded",
+                            self.tag,
+                            self.settings.max_keys
+                        );
+                    }
+                    false
                 }
             }
-        }
-        let mut state = self.state.borrow_mut();
-        let today = state.today();
-        if let Some(entry) = state.stats.get_mut(key.as_str()) {
-            entry.count += 1;
-            if *entry.date != *today {
-                entry.date = today;
-            }
-        } else {
-            if state.stats.len() >= self.settings.max_keys {
-                if !state.warned_cap {
-                    state.warned_cap = true;
-                    crate::diag::warn_line!(
-                        "{}: {} distinct names recorded; new names are not recorded",
-                        self.tag,
-                        self.settings.max_keys
-                    );
-                }
-                return;
-            }
-            state.stats.insert(
-                key.into_boxed_str(),
-                Entry {
-                    count: 1,
-                    date: today,
-                },
-            );
-        }
-        state.since_write += 1;
-        let trigger =
-            self.settings.max_entries > 0 && state.since_write >= self.settings.max_entries;
-        drop(state);
+        });
         if trigger {
             self.wake.notify_one();
         }
@@ -264,12 +492,14 @@ impl DomainOutput {
         self.phase.set(Phase::Fenced);
         self.cancel.cancel();
         if self.started.get() {
-            let rows = self.snapshot();
+            let snapshot = self.snapshot();
             let seq = self.next_seq();
             // A publication still in flight writes the provider's file (usually
             // `file_rule` too) after this save; leave the rule files to it.
             let rules = !self.pushing.get() && self.pending_push.borrow().is_none();
-            if let Err(error) = persist(&self.settings, &self.last_written, seq, &rows, rules) {
+            if let Err(error) =
+                persist_snapshot(&self.settings, &self.last_written, seq, &snapshot, rules)
+            {
                 crate::diag::error_line!("{}: final save failed: {error}", self.tag);
             }
         }
@@ -282,13 +512,15 @@ impl DomainOutput {
         let mut jobs = std::mem::take(&mut *self.jobs.borrow_mut());
         while jobs.join_next().await.is_some() {}
         if was == Phase::Running && self.started.get() {
-            let rows = self.snapshot();
+            let snapshot = self.snapshot();
             let seq = self.next_seq();
             let settings = Arc::clone(&self.settings);
             let last = Arc::clone(&self.last_written);
             let tag = self.tag.clone();
-            match tokio::task::spawn_blocking(move || persist(&settings, &last, seq, &rows, true))
-                .await
+            match tokio::task::spawn_blocking(move || {
+                persist_snapshot(&settings, &last, seq, &snapshot, true)
+            })
+            .await
             {
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => crate::diag::error_line!("{tag}: final save failed: {error}"),
@@ -322,24 +554,17 @@ impl DomainOutput {
         seq
     }
 
-    fn snapshot(&self) -> Vec<Row> {
+    fn snapshot(&self) -> ArenaSnapshot {
         let mut state = self.state.borrow_mut();
         state.since_write = 0;
-        state
-            .stats
-            .iter()
-            .map(|(key, entry)| Row {
-                key: key.to_string(),
-                count: entry.count,
-                date: Arc::clone(&entry.date),
-            })
-            .collect()
+        state.stats.snapshot()
     }
 
     /// One write in `mode`: snapshot on this thread, files on the blocking
     /// pool, then (except at shutdown) publish the name list.
     async fn write(self: &Rc<Self>, mode: Mode) -> Result<(), String> {
-        let rows = {
+        let mut flushed = false;
+        let snapshot = {
             let mut state = self.state.borrow_mut();
             state.refresh_date();
             match mode {
@@ -349,21 +574,26 @@ impl DomainOutput {
                     }
                 }
                 Mode::Flush => {
-                    state.stats = HashMap::new();
+                    state.stats = StatArena::default();
                     state.warned_cap = false;
+                    flushed = true;
                 }
                 Mode::Save | Mode::Shutdown => {}
             }
-            drop(state);
-            self.snapshot()
+            state.since_write = 0;
+            state.stats.snapshot()
         };
+        if flushed {
+            crate::memory::release_free_memory();
+        }
         let seq = self.next_seq();
         let settings = Arc::clone(&self.settings);
         let last = Arc::clone(&self.last_written);
-        let names =
-            tokio::task::spawn_blocking(move || persist(&settings, &last, seq, &rows, true))
-                .await
-                .map_err(|error| error.to_string())??;
+        let names = tokio::task::spawn_blocking(move || {
+            persist_snapshot(&settings, &last, seq, &snapshot, true)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
         if mode != Mode::Shutdown
             && let Some(names) = names
         {
@@ -381,8 +611,8 @@ impl DomainOutput {
         };
         let text = String::from_utf8_lossy(&bytes);
         let mut state = self.state.borrow_mut();
-        let today = state.today();
-        let mut dates: HashMap<String, Arc<str>> = HashMap::new();
+        let today_idx = state.today_index();
+        let mut dates: HashMap<&str, u16> = HashMap::new();
         for line in text.lines() {
             let fields: Vec<&str> = line.split_whitespace().collect();
             let (count, date, key) = match fields.as_slice() {
@@ -390,23 +620,21 @@ impl DomainOutput {
                 [count, date, key, ..] => (*count, Some(*date), *key),
                 _ => continue,
             };
-            let date = date.map_or_else(
-                || Arc::clone(&today),
-                |date| {
-                    Arc::clone(
-                        dates
-                            .entry(date.to_owned())
-                            .or_insert_with(|| Arc::from(date)),
-                    )
-                },
-            );
-            state.stats.insert(
-                key.into(),
-                Entry {
-                    count: count.parse().unwrap_or(0),
-                    date,
-                },
-            );
+            let date_idx = if let Some(date) = date {
+                if let Some(&idx) = dates.get(date) {
+                    idx
+                } else {
+                    let shared: Arc<str> = Arc::from(date);
+                    let idx = state.stats.intern_date(&shared);
+                    dates.insert(date, idx);
+                    idx
+                }
+            } else {
+                today_idx
+            };
+            state
+                .stats
+                .insert_loaded(key, count.parse().unwrap_or(0), date_idx);
         }
     }
 
@@ -535,12 +763,13 @@ impl DomainOutput {
         let mut total = 0_usize;
         {
             let state = self.state.borrow();
-            for (key, entry) in &state.stats {
+            for &slot in &state.stats.slots {
+                let key = state.stats.key(slot);
                 if !search.is_empty() && !key.to_lowercase().contains(&search) {
                     continue;
                 }
                 total += 1;
-                rows.push((entry.count, Arc::clone(&entry.date), key.to_string()));
+                rows.push((slot.count, Arc::clone(state.stats.date(slot)), key.to_owned()));
             }
         }
         let order = |a: &(u64, Arc<str>, String), b: &(u64, Arc<str>, String)| {
@@ -610,21 +839,29 @@ fn query_flags(raw: &[u8]) -> (bool, bool) {
     })
 }
 
-/// Sorts a snapshot and writes the three files. Returns the distinct names in
-/// file order, or `None` when a newer snapshot was already written.
-fn persist(
+/// Sorts a compact arena snapshot and writes the three files off the DNS
+/// thread. Returns the distinct names in file order, or `None` when a newer
+/// snapshot was already written.
+fn persist_snapshot(
     settings: &Settings,
     last_written: &Mutex<u64>,
     seq: u64,
-    rows: &[Row],
+    snapshot: &ArenaSnapshot,
     rules: bool,
 ) -> Result<Option<Vec<String>>, String> {
-    let mut sorted: Vec<&Row> = rows.iter().collect();
-    sorted.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
+    let mut sorted: Vec<usize> = (0..snapshot.slots.len()).collect();
+    sorted.sort_by(|&a, &b| {
+        let sa = snapshot.slots[a];
+        let sb = snapshot.slots[b];
+        sb.count
+            .cmp(&sa.count)
+            .then_with(|| snapshot.key(sa).cmp(snapshot.key(sb)))
+    });
     let mut names: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for row in &sorted {
-        let name = row.key.split('|').next().unwrap_or_default();
+    for &idx in &sorted {
+        let key = snapshot.key(snapshot.slots[idx]);
+        let name = key.split('|').next().unwrap_or_default();
         if seen.insert(name) {
             names.push(name.to_owned());
         }
@@ -644,9 +881,16 @@ fn persist(
         }
     };
     write(settings.file_stat.as_deref(), &|| {
-        let mut out = String::new();
-        for row in &sorted {
-            out.push_str(&format!("{:010} {} {}\n", row.count, row.date, row.key));
+        let mut out = String::with_capacity(snapshot.bytes.len() + sorted.len() * 24);
+        for &idx in &sorted {
+            let slot = snapshot.slots[idx];
+            let _ = writeln!(
+                out,
+                "{:010} {} {}",
+                slot.count,
+                snapshot.date(slot),
+                snapshot.key(slot)
+            );
         }
         out.into_bytes()
     });
@@ -676,6 +920,22 @@ fn persist(
     *guard = seq;
     drop(guard);
     failure.map_or(Ok(Some(names)), Err)
+}
+
+#[cfg(test)]
+fn persist(
+    settings: &Settings,
+    last_written: &Mutex<u64>,
+    seq: u64,
+    rows: &[Row],
+    rules: bool,
+) -> Result<Option<Vec<String>>, String> {
+    let mut arena = StatArena::default();
+    for row in rows {
+        let date_idx = arena.intern_date(&row.date);
+        arena.insert_loaded(&row.key, row.count, date_idx);
+    }
+    persist_snapshot(settings, last_written, seq, &arena.snapshot(), rules)
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -812,12 +1072,12 @@ mod tests {
     }
 
     fn rows(output: &DomainOutput) -> Vec<(String, u64)> {
-        let mut rows: Vec<(String, u64)> = output
-            .state
-            .borrow()
+        let state = output.state.borrow();
+        let mut rows: Vec<(String, u64)> = state
             .stats
+            .slots
             .iter()
-            .map(|(key, entry)| (key.to_string(), entry.count))
+            .map(|&slot| (state.stats.key(slot).to_owned(), slot.count))
             .collect();
         rows.sort();
         rows
@@ -863,5 +1123,28 @@ mod tests {
             rows(&output),
             [("a.example".to_owned(), 2), ("b.example".to_owned(), 1)]
         );
+    }
+
+    #[test]
+    fn stat_arena_handles_resizing_thousands_of_keys_and_reload() {
+        let output = DomainOutput::new("t", quiet(MAX_KEYS));
+        for index in 0..2048u32 {
+            let name = format!("dom-{index:04}.bench.example");
+            let packet = wire(&name, 0);
+            output.record(&packet, &question(&name));
+        }
+        for index in 0..512u32 {
+            let name = format!("DOM-{index:04}.BENCH.EXAMPLE");
+            let packet = wire(&name, 0);
+            output.record(&packet, &question(&name));
+        }
+        assert_eq!(output.key_count(), 2048);
+        let state = output.state.borrow();
+        for index in 0..2048u32 {
+            let expected = if index < 512 { 2 } else { 1 };
+            let key = format!("dom-{index:04}.bench.example");
+            let slot_idx = state.stats.find_slot(key.as_bytes()).expect("key present");
+            assert_eq!(state.stats.slots[slot_idx].count, expected);
+        }
     }
 }
