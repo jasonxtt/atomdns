@@ -1064,17 +1064,119 @@ fn tls_policy(
     TlsPolicy::verified(roots).map_err(|error| error.to_string())
 }
 
+struct ForwardInvocationSlot {
+    entry_indexes: Vec<usize>,
+    owners: Vec<Rc<ForwardAdapter>>,
+    concurrent: usize,
+}
+
 /// Immutable executable-ID to upstream-owner catalog. W1/W2 populate one
 /// entry; W3 populates one entry per validated route without introducing a
 /// fallback-to-first-upstream path.
 pub struct ForwardCatalog {
-    entry_indexes: BTreeMap<atomdns_sequence_core::ExecutableId, Vec<usize>>,
-    owners: BTreeMap<atomdns_sequence_core::ExecutableId, Vec<Rc<ForwardAdapter>>>,
-    concurrent: BTreeMap<atomdns_sequence_core::ExecutableId, usize>,
-    rotation: RefCell<u64>,
+    /// Dense O(1) lookup table indexed by `ExecutableId::index()`.
+    slots: Vec<Option<ForwardInvocationSlot>>,
+    rotation: std::cell::Cell<u64>,
+}
+
+struct ForwardLegQuery<'a> {
+    query: &'a [u8],
+    request_id: u16,
+    question: &'a atomdns_dns_core::QuestionInfo,
+    deadline: std::time::Instant,
+    trace_id: Option<&'a str>,
+}
+
+type ForwardLegResult = (
+    usize,
+    Option<std::net::SocketAddr>,
+    Result<(ExchangeResponse, u8), UpstreamError>,
+);
+
+async fn run_forward_leg(
+    entry_index: usize,
+    owner: Rc<ForwardAdapter>,
+    req: &ForwardLegQuery<'_>,
+    cancellation: TransportCancellation,
+    shared: UpstreamAttemptLedgerHandle,
+    slot: usize,
+) -> ForwardLegResult {
+    let mut tracker = UpstreamAttemptTracker::new(shared, slot, cancellation.clone());
+    let result = owner
+        .exchange_tracked(req.query, req.deadline, cancellation, &mut tracker)
+        .await;
+    let peer = tracker.peer();
+    let transport = tracker.transport();
+    let outcome = match result {
+        Ok(response) => {
+            let resp_request_id = response.request_id();
+            let resp_response_id = response.response_id();
+            let resp_transport = response.transport();
+            let resp_truncated = response.truncated();
+            let Some((wire, priority)) = crate::execution::qualify_response_owned(
+                response.into_wire(),
+                req.request_id,
+                req.question,
+            ) else {
+                capture_attempt(
+                    req.trace_id,
+                    &owner.target,
+                    entry_index,
+                    req.question,
+                    Err(UpstreamAttemptOutcome::Failed),
+                );
+                tracker.finish(peer, transport, UpstreamAttemptOutcome::Failed);
+                return (entry_index, peer, Err(UpstreamError::MalformedResponse));
+            };
+            capture_attempt(req.trace_id, &owner.target, entry_index, req.question, Ok(&wire));
+            tracker.finish(peer, transport, UpstreamAttemptOutcome::Response);
+            Ok((
+                ExchangeResponse::new(
+                    wire,
+                    resp_request_id,
+                    resp_response_id,
+                    resp_transport,
+                    resp_truncated,
+                ),
+                priority,
+            ))
+        }
+        Err(error) => {
+            capture_attempt(
+                req.trace_id,
+                &owner.target,
+                entry_index,
+                req.question,
+                Err(attempt_outcome(&error)),
+            );
+            tracker.finish(peer, transport, attempt_outcome(&error));
+            Err(error)
+        }
+    };
+    (entry_index, peer, outcome)
 }
 
 impl ForwardCatalog {
+    fn slot(&self, executable: atomdns_sequence_core::ExecutableId) -> Option<&ForwardInvocationSlot> {
+        self.slots.get(executable.index()).and_then(Option::as_ref)
+    }
+
+    fn insert_slot(
+        slots: &mut Vec<Option<ForwardInvocationSlot>>,
+        executable: atomdns_sequence_core::ExecutableId,
+        slot: ForwardInvocationSlot,
+    ) -> Result<(), String> {
+        let index = executable.index();
+        if slots.len() <= index {
+            slots.resize_with(index + 1, || None);
+        }
+        if slots[index].is_some() {
+            return Err(format!("duplicate forward executable {executable:?}"));
+        }
+        slots[index] = Some(slot);
+        Ok(())
+    }
+
     #[cfg(test)]
     fn from_configs(configs: &[crate::config::ForwardConfig]) -> Result<Self, String> {
         Self::from_configs_with_seed(configs, 1)
@@ -1085,31 +1187,24 @@ impl ForwardCatalog {
         configs: &[crate::config::ForwardConfig],
         seed: u64,
     ) -> Result<Self, String> {
-        let mut owners = BTreeMap::new();
+        let mut slots = Vec::new();
         for config in configs {
-            if owners
-                .insert(
-                    config.executable,
-                    vec![Rc::new(ForwardAdapter::new(
+            Self::insert_slot(
+                &mut slots,
+                config.executable,
+                ForwardInvocationSlot {
+                    entry_indexes: vec![0],
+                    owners: vec![Rc::new(ForwardAdapter::new(
                         config.executable,
                         config.endpoint,
                     ))],
-                )
-                .is_some()
-            {
-                return Err(format!(
-                    "duplicate forward executable {:?}",
-                    config.executable
-                ));
-            }
+                    concurrent: 1,
+                },
+            )?;
         }
-        let concurrent = owners.keys().map(|executable| (*executable, 1)).collect();
-        let entry_indexes = owners.keys().map(|id| (*id, vec![0])).collect();
         Ok(Self {
-            entry_indexes,
-            owners,
-            concurrent,
-            rotation: RefCell::new(seed),
+            slots,
+            rotation: std::cell::Cell::new(seed),
         })
     }
 
@@ -1129,8 +1224,8 @@ impl ForwardCatalog {
         if let Some((old, catalog)) = previous {
             for invocation in &old.forward_invocations {
                 let definition = &old.forward_definitions[invocation.definition];
-                if let Some(owners) = catalog.owners.get(&invocation.executable) {
-                    for (&entry_index, owner) in invocation.entries.iter().zip(owners) {
+                if let Some(slot) = catalog.slot(invocation.executable) {
+                    for (&entry_index, owner) in invocation.entries.iter().zip(&slot.owners) {
                         let entry = &definition.entries[entry_index];
                         previous_owners.push((
                             definition.tag.clone(),
@@ -1142,11 +1237,8 @@ impl ForwardCatalog {
                 }
             }
         }
-        let mut entry_indexes = BTreeMap::new();
-        let mut owners: BTreeMap<atomdns_sequence_core::ExecutableId, Vec<Rc<ForwardAdapter>>> =
-            BTreeMap::new();
+        let mut slots = Vec::new();
         let mut shared: BTreeMap<(usize, usize), Rc<ForwardAdapter>> = BTreeMap::new();
-        let mut concurrent = BTreeMap::new();
         for invocation in &config.forward_invocations {
             let definition = config
                 .forward_definitions
@@ -1154,8 +1246,6 @@ impl ForwardCatalog {
                 .ok_or_else(|| {
                     format!("forward definition {} is missing", invocation.definition)
                 })?;
-            concurrent.insert(invocation.executable, definition.concurrent);
-            entry_indexes.insert(invocation.executable, invocation.entries.clone());
             let mut invocation_owners = Vec::with_capacity(invocation.entries.len());
             for &entry_index in &invocation.entries {
                 let entry = definition.entries.get(entry_index).ok_or_else(|| {
@@ -1187,7 +1277,15 @@ impl ForwardCatalog {
                 };
                 invocation_owners.push(owner);
             }
-            owners.insert(invocation.executable, invocation_owners);
+            Self::insert_slot(
+                &mut slots,
+                invocation.executable,
+                ForwardInvocationSlot {
+                    entry_indexes: invocation.entries.clone(),
+                    owners: invocation_owners,
+                    concurrent: definition.concurrent,
+                },
+            )?;
         }
         let mut seed_bytes = [0_u8; 8];
         let seed = if getrandom::fill(&mut seed_bytes).is_ok() {
@@ -1196,10 +1294,8 @@ impl ForwardCatalog {
             0x9e37_79b9_7f4a_7c15
         };
         Ok(Self {
-            entry_indexes,
-            owners,
-            concurrent,
-            rotation: RefCell::new(seed),
+            slots,
+            rotation: std::cell::Cell::new(seed),
         })
     }
 
@@ -1207,19 +1303,34 @@ impl ForwardCatalog {
         if len == 0 {
             return 0;
         }
-        let mut state = self.rotation.borrow_mut();
-        let value = *state;
-        *state = value
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        (value as usize) % len
+        let value = self.rotation.get();
+        self.rotation.set(
+            value
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407),
+        );
+        usize::try_from(value % u64::try_from(len).unwrap_or(1)).unwrap_or(0)
     }
 
-    fn selected_owner_indices(len: usize, concurrent: usize, start: usize) -> Vec<usize> {
+    fn selected_owner_slots(
+        len: usize,
+        concurrent: usize,
+        start: usize,
+    ) -> ([usize; crate::config::aliapi::MAX_CONCURRENT], usize) {
         let limit = concurrent
             .min(crate::config::aliapi::MAX_CONCURRENT)
             .min(len);
-        (0..limit).map(|offset| (start + offset) % len).collect()
+        let mut out = [0usize; crate::config::aliapi::MAX_CONCURRENT];
+        for (offset, slot) in out.iter_mut().take(limit).enumerate() {
+            *slot = (start + offset) % len;
+        }
+        (out, limit)
+    }
+
+    #[cfg(test)]
+    fn selected_owner_indices(len: usize, concurrent: usize, start: usize) -> Vec<usize> {
+        let (out, limit) = Self::selected_owner_slots(len, concurrent, start);
+        out[..limit].to_vec()
     }
 
     #[must_use]
@@ -1227,32 +1338,36 @@ impl ForwardCatalog {
         &self,
         executable: atomdns_sequence_core::ExecutableId,
     ) -> Option<&ForwardAdapter> {
-        self.owners
-            .get(&executable)
-            .and_then(|owners| (owners.len() == 1).then(|| owners[0].as_ref()))
+        self.slot(executable)
+            .and_then(|slot| (slot.owners.len() == 1).then(|| slot.owners[0].as_ref()))
     }
 
     pub(crate) fn runtime_targets(
         &self,
         executable: atomdns_sequence_core::ExecutableId,
     ) -> Vec<String> {
-        self.owners
-            .get(&executable)
+        self.slot(executable)
             .into_iter()
-            .flatten()
+            .flat_map(|slot| slot.owners.iter())
             .filter_map(|owner| owner.runtime_target())
             .collect()
     }
 
     pub(crate) async fn close_exclusive_to(&self, live: &ForwardCatalog) {
         let preserved = live
-            .owners
-            .values()
+            .slots
+            .iter()
             .flatten()
+            .flat_map(|slot| slot.owners.iter())
             .map(|owner| Rc::as_ptr(owner) as usize)
             .collect::<BTreeSet<_>>();
         let mut closed = BTreeSet::new();
-        for owner in self.owners.values().flatten() {
+        for owner in self
+            .slots
+            .iter()
+            .flatten()
+            .flat_map(|slot| slot.owners.iter())
+        {
             let key = Rc::as_ptr(owner) as usize;
             if !preserved.contains(&key) && closed.insert(key) {
                 owner.close().await;
@@ -1262,12 +1377,15 @@ impl ForwardCatalog {
 
     pub async fn close_all(&self) {
         let mut closed = BTreeSet::new();
-        for owners in self.owners.values() {
-            for owner in owners {
-                let key = Rc::as_ptr(owner) as usize;
-                if closed.insert(key) {
-                    owner.close().await;
-                }
+        for owner in self
+            .slots
+            .iter()
+            .flatten()
+            .flat_map(|slot| slot.owners.iter())
+        {
+            let key = Rc::as_ptr(owner) as usize;
+            if closed.insert(key) {
+                owner.close().await;
             }
         }
     }
@@ -1284,9 +1402,8 @@ impl ExchangeExecutor for ForwardCatalog {
         Box<dyn std::future::Future<Output = Result<ExchangeResponse, ExchangeError>> + 'a>,
     > {
         let Some(owner) = self
-            .owners
-            .get(&executable)
-            .and_then(|owners| owners.first())
+            .slot(executable)
+            .and_then(|slot| slot.owners.first())
         else {
             return Box::pin(async move { Err(ExchangeError::UnknownExecutable(executable)) });
         };
@@ -1298,6 +1415,7 @@ impl ExchangeExecutor for ForwardCatalog {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn exchange_invocation<'a>(
         &'a self,
         executable: atomdns_sequence_core::ExecutableId,
@@ -1308,12 +1426,10 @@ impl ExchangeExecutor for ForwardCatalog {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<InvocationExchange, ExchangeError>> + 'a>,
     > {
-        let Some(owners) = self.owners.get(&executable) else {
+        let Some(inv) = self.slot(executable) else {
             return Box::pin(async move { Err(ExchangeError::UnknownExecutable(executable)) });
         };
-        let concurrent = self.concurrent.get(&executable).copied().unwrap_or(1);
-        let query = query.to_vec();
-        let (header, question) = match parse_query(&query) {
+        let (header, question) = match parse_query(query) {
             Ok(parsed) => parsed,
             Err(_) => {
                 return Box::pin(async move {
@@ -1323,86 +1439,133 @@ impl ExchangeExecutor for ForwardCatalog {
                 });
             }
         };
-        if owners.is_empty() {
+        if inv.owners.is_empty() {
             return Box::pin(async move { Err(ExchangeError::Upstream(UpstreamError::Connect)) });
         }
-        let start = self.rotation_start(owners.len());
-        let selected_indices = Self::selected_owner_indices(owners.len(), concurrent, start);
-        if owners.len() <= 1 || concurrent <= 1 {
-            let entry_index = self.entry_indexes[&executable][selected_indices[0]];
-            let owner = Rc::clone(&owners[selected_indices[0]]);
+        let start = self.rotation_start(inv.owners.len());
+        let (selected, selected_len) =
+            Self::selected_owner_slots(inv.owners.len(), inv.concurrent, start);
+        if selected_len <= 1 {
+            let idx = selected[0];
+            let entry_index = inv.entry_indexes[idx];
+            let owner = Rc::clone(&inv.owners[idx]);
             let shared = Rc::clone(&ledger);
             let trace_id = shared.borrow().capture_trace_id();
             let slot = shared.borrow_mut().start(entry_index);
-            let mut tracker =
-                UpstreamAttemptTracker::new(Rc::clone(&shared), slot, cancellation.clone());
             return Box::pin(async move {
-                let result = owner
-                    .exchange_tracked(&query, deadline, cancellation, &mut tracker)
-                    .await;
-                let peer = tracker.peer();
-                let transport = tracker.transport();
+                let req = ForwardLegQuery {
+                    query,
+                    request_id: header.id,
+                    question: &question,
+                    deadline,
+                    trace_id: trace_id.as_deref(),
+                };
+                let (selected_entry, selected_peer, result) =
+                    run_forward_leg(entry_index, owner, &req, cancellation, shared, slot).await;
                 match result {
-                    Ok(response) => {
-                        let Some(wire) = crate::execution::qualify_response(
-                            response.wire(),
-                            header.id,
-                            &question,
-                        ) else {
-                            capture_attempt(
-                                trace_id.as_deref(),
-                                &owner.target,
-                                entry_index,
-                                &question,
-                                Err(UpstreamAttemptOutcome::Failed),
-                            );
-                            tracker.finish(peer, transport, UpstreamAttemptOutcome::Failed);
-                            return Err(ExchangeError::Upstream(UpstreamError::MalformedResponse));
-                        };
-                        capture_attempt(
-                            trace_id.as_deref(),
-                            &owner.target,
-                            entry_index,
-                            &question,
-                            Ok(&wire),
-                        );
-                        tracker.finish(peer, transport, UpstreamAttemptOutcome::Response);
-                        Ok(InvocationExchange {
-                            selected_entry: Some(entry_index),
-                            selected_peer: peer,
-                            response: ExchangeResponse::new(
-                                wire,
-                                response.request_id(),
-                                response.response_id(),
-                                response.transport(),
-                                response.truncated(),
-                            ),
-                        })
-                    }
-                    Err(error) => {
-                        capture_attempt(
-                            trace_id.as_deref(),
-                            &owner.target,
-                            entry_index,
-                            &question,
-                            Err(attempt_outcome(&error)),
-                        );
-                        tracker.finish(peer, transport, attempt_outcome(&error));
-                        Err(ExchangeError::Upstream(error))
-                    }
+                    Ok((response, _priority)) => Ok(InvocationExchange {
+                        selected_entry: Some(selected_entry),
+                        selected_peer,
+                        response,
+                        qualified: true,
+                    }),
+                    Err(error) => Err(ExchangeError::Upstream(error)),
                 }
             });
         }
 
+        // Zero-spawn stack-pinned fast path for the common dual-upstream race
+        // (`concurrent: 2`): eliminates JoinSet, two spawn_local tasks,
+        // BTreeMap, and query/question clones on every cache miss.
+        if selected_len == 2 {
+            let idx0 = selected[0];
+            let idx1 = selected[1];
+            let entry0 = inv.entry_indexes[idx0];
+            let entry1 = inv.entry_indexes[idx1];
+            let owner0 = Rc::clone(&inv.owners[idx0]);
+            let owner1 = Rc::clone(&inv.owners[idx1]);
+            let scope = cancellation.child_token();
+            let shared = Rc::clone(&ledger);
+            let trace_id = shared.borrow().capture_trace_id();
+            let (slot0, slot1) = {
+                let mut guard = shared.borrow_mut();
+                (guard.start(entry0), guard.start(entry1))
+            };
+            return Box::pin(async move {
+                let req = ForwardLegQuery {
+                    query,
+                    request_id: header.id,
+                    question: &question,
+                    deadline,
+                    trace_id: trace_id.as_deref(),
+                };
+                let leg0 = run_forward_leg(
+                    entry0,
+                    owner0,
+                    &req,
+                    scope.clone(),
+                    Rc::clone(&shared),
+                    slot0,
+                );
+                let leg1 = run_forward_leg(entry1, owner1, &req, scope.clone(), shared, slot1);
+                tokio::pin!(leg0);
+                tokio::pin!(leg1);
+
+                let (first, second) = tokio::select! {
+                    res0 = &mut leg0 => {
+                        if matches!(res0, (_, _, Ok((_, 0)))) {
+                            scope.cancel();
+                        }
+                        let res1 = leg1.await;
+                        (res0, res1)
+                    }
+                    res1 = &mut leg1 => {
+                        if matches!(res1, (_, _, Ok((_, 0)))) {
+                            scope.cancel();
+                        }
+                        let res0 = leg0.await;
+                        (res1, res0)
+                    }
+                };
+
+                let mut winner: Option<(usize, Option<std::net::SocketAddr>, ExchangeResponse, u8)> =
+                    None;
+                let mut last_error = None;
+                for (entry_index, peer, res) in [first, second] {
+                    match res {
+                        Ok((response, priority)) => {
+                            let replace = winner
+                                .as_ref()
+                                .is_none_or(|(_, _, _, current)| priority < *current);
+                            if replace {
+                                winner = Some((entry_index, peer, response, priority));
+                            }
+                        }
+                        Err(error) => {
+                            last_error.get_or_insert(error);
+                        }
+                    }
+                }
+                let Some((selected_entry, selected_peer, response, _)) = winner else {
+                    return Err(ExchangeError::Upstream(
+                        last_error.unwrap_or(UpstreamError::MalformedResponse),
+                    ));
+                };
+                Ok(InvocationExchange {
+                    response,
+                    selected_entry: Some(selected_entry),
+                    selected_peer,
+                    qualified: true,
+                })
+            });
+        }
+
+        // General N >= 3 concurrent fan-out path.
+        let query = query.to_vec();
         let scope = cancellation.child_token();
-        let owners = selected_indices
-            .into_iter()
-            .map(|index| {
-                (
-                    self.entry_indexes[&executable][index],
-                    Rc::clone(&owners[index]),
-                )
-            })
+        let owners = selected[..selected_len]
+            .iter()
+            .map(|&index| (inv.entry_indexes[index], Rc::clone(&inv.owners[index])))
             .collect::<Vec<_>>();
         let shared = Rc::clone(&ledger);
         let trace_id = shared.borrow().capture_trace_id();
@@ -1421,84 +1584,34 @@ impl ExchangeExecutor for ForwardCatalog {
                 let request_id = header.id;
                 let trace_id = trace_id.clone();
                 tasks.spawn_local(async move {
-                    let mut tracker =
-                        UpstreamAttemptTracker::new(shared, slot, leg_cancellation.clone());
-                    let result = owner
-                        .exchange_tracked(&leg_query, deadline, leg_cancellation, &mut tracker)
-                        .await;
-                    let peer = tracker.peer();
-                    let transport = tracker.transport();
-                    let result = match result {
-                        Ok(response) => {
-                            let Some(wire) = crate::execution::qualify_response(
-                                response.wire(),
-                                request_id,
-                                &leg_question,
-                            ) else {
-                                capture_attempt(
-                                    trace_id.as_deref(),
-                                    &owner.target,
-                                    entry_index,
-                                    &leg_question,
-                                    Err(UpstreamAttemptOutcome::Failed),
-                                );
-                                tracker.finish(peer, transport, UpstreamAttemptOutcome::Failed);
-                                return (
-                                    entry_index,
-                                    peer,
-                                    transport,
-                                    Err(UpstreamError::MalformedResponse),
-                                );
-                            };
-                            capture_attempt(
-                                trace_id.as_deref(),
-                                &owner.target,
-                                entry_index,
-                                &leg_question,
-                                Ok(&wire),
-                            );
-                            tracker.finish(peer, transport, UpstreamAttemptOutcome::Response);
-                            Ok(ExchangeResponse::new(
-                                wire,
-                                response.request_id(),
-                                response.response_id(),
-                                response.transport(),
-                                response.truncated(),
-                            ))
-                        }
-                        Err(error) => {
-                            capture_attempt(
-                                trace_id.as_deref(),
-                                &owner.target,
-                                entry_index,
-                                &leg_question,
-                                Err(attempt_outcome(&error)),
-                            );
-                            tracker.finish(peer, transport, attempt_outcome(&error));
-                            Err(error)
-                        }
+                    let req = ForwardLegQuery {
+                        query: &leg_query,
+                        request_id,
+                        question: &leg_question,
+                        deadline,
+                        trace_id: trace_id.as_deref(),
                     };
-                    (entry_index, peer, transport, result)
+                    run_forward_leg(entry_index, owner, &req, leg_cancellation, shared, slot).await
                 });
             }
 
-            let mut winner: Option<(usize, ExchangeResponse, u8)> = None;
+            let mut winner: Option<(usize, Option<std::net::SocketAddr>, ExchangeResponse, u8)> =
+                None;
             let mut last_error = None;
             while let Some(result) = tasks.join_next().await {
                 match result {
-                    Ok((entry_index, _peer, _transport, Ok(response))) => {
-                        let priority = crate::execution::response_priority(response.wire());
+                    Ok((entry_index, peer, Ok((response, priority)))) => {
                         let replace = winner
                             .as_ref()
-                            .is_none_or(|(_, _, current_priority)| priority < *current_priority);
+                            .is_none_or(|(_, _, _, current_priority)| priority < *current_priority);
                         if replace {
-                            winner = Some((entry_index, response, priority));
+                            winner = Some((entry_index, peer, response, priority));
                         }
                         if priority == 0 {
                             scope.cancel();
                         }
                     }
-                    Ok((_entry_index, _peer, _transport, Err(error))) => {
+                    Ok((_entry_index, _peer, Err(error))) => {
                         last_error.get_or_insert(error);
                     }
                     Err(_) => {
@@ -1523,24 +1636,16 @@ impl ExchangeExecutor for ForwardCatalog {
                 }
             }
 
-            let Some((selected_entry, response, _)) = winner else {
+            let Some((selected_entry, selected_peer, response, _)) = winner else {
                 return Err(ExchangeError::Upstream(
                     last_error.unwrap_or(UpstreamError::MalformedResponse),
                 ));
             };
-            let selected_peer = shared
-                .borrow()
-                .slots()
-                .iter()
-                .find(|attempt| {
-                    attempt.entry_index == selected_entry
-                        && attempt.outcome == Some(UpstreamAttemptOutcome::Response)
-                })
-                .and_then(|attempt| attempt.peer);
             Ok(InvocationExchange {
                 response,
                 selected_entry: Some(selected_entry),
                 selected_peer,
+                qualified: true,
             })
         })
     }

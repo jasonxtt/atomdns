@@ -79,6 +79,7 @@ pub(crate) trait ExchangeExecutor {
                     response,
                     selected_entry: None,
                     selected_peer: None,
+                    qualified: false,
                 })
         })
     }
@@ -88,6 +89,10 @@ pub(crate) struct InvocationExchange {
     pub response: ExchangeResponse,
     pub selected_entry: Option<usize>,
     pub selected_peer: Option<SocketAddr>,
+    /// True when the executor already ran `qualify_response_owned` against the
+    /// caller's request ID and question, so the execution layer can take the
+    /// owned wire directly without re-cloning and re-validating it.
+    pub qualified: bool,
 }
 
 /// A host dispatch failure that preserves the distinction between a missing
@@ -2851,10 +2856,18 @@ impl<'a> RootRun<'a> {
                 // response is usable and what a rejection means.
                 match exchange {
                     Ok(batch) => {
-                        match qualify_response(batch.response.wire(), header.id, question) {
+                        let response_transport = branch_transport(batch.response.transport());
+                        let selected_entry = batch.selected_entry;
+                        let selected_peer = batch.selected_peer;
+                        let qualified_wire = if batch.qualified {
+                            Some(batch.response.into_wire())
+                        } else {
+                            qualify_response(batch.response.wire(), header.id, question)
+                        };
+                        match qualified_wire {
                             Some(wire) => {
-                                if let Some(selected_entry) = batch.selected_entry {
-                                    facts.selected_peer = batch.selected_peer;
+                                if let Some(selected_entry) = selected_entry {
+                                    facts.selected_peer = selected_peer;
                                     record_invocation_ledger(
                                         config,
                                         Some(dispatch.executable()),
@@ -2873,10 +2886,10 @@ impl<'a> RootRun<'a> {
                                 let origin = invocation_response_origin(
                                     config,
                                     dispatch.executable(),
-                                    batch.selected_entry,
-                                    batch.selected_peer,
+                                    selected_entry,
+                                    selected_peer,
                                     &attempt_ledger,
-                                    branch_transport(batch.response.transport()),
+                                    response_transport,
                                 );
                                 machine
                                     .state_mut()
@@ -3875,21 +3888,33 @@ async fn drive_branch_inner<'a, E: ExchangeExecutor + ?Sized>(
                         branch_transport(batch.response.transport()),
                     )
                 });
-                let response = match &exchange {
-                    Ok(batch) => qualify_response(
-                        batch.response.wire(),
-                        context.view.header.id,
-                        &context.view.question,
-                    )
-                    .map(|wire| {
-                        let identity = batch
-                            .selected_entry
-                            .and_then(|entry| {
-                                invocation_identity(context.config, dispatch.executable(), entry)
-                            })
-                            .or_else(|| upstream_identity(context.config, dispatch.executable()));
-                        (wire, identity)
-                    }),
+                let response = match exchange {
+                    Ok(batch) => {
+                        let wire = if batch.qualified {
+                            Some(batch.response.into_wire())
+                        } else {
+                            qualify_response(
+                                batch.response.wire(),
+                                context.view.header.id,
+                                &context.view.question,
+                            )
+                        };
+                        wire.map(|wire| {
+                            let identity = batch
+                                .selected_entry
+                                .and_then(|entry| {
+                                    invocation_identity(
+                                        context.config,
+                                        dispatch.executable(),
+                                        entry,
+                                    )
+                                })
+                                .or_else(|| {
+                                    upstream_identity(context.config, dispatch.executable())
+                                });
+                            (wire, identity)
+                        })
+                    }
                     Err(_) => None,
                 };
                 ledger_guard.record(
@@ -4261,12 +4286,38 @@ fn run_target<'a, E: ExchangeExecutor + ?Sized>(
                     .as_ref()
                     .ok()
                     .map(|batch| branch_transport(batch.response.transport()));
-                let wire = exchange.as_ref().ok().and_then(|batch| {
-                    qualify_response(
-                        batch.response.wire(),
-                        context.view.header.id,
-                        &context.view.question,
+                let origin = exchange.as_ref().ok().and_then(|batch| {
+                    invocation_response_origin(
+                        context.config,
+                        executable,
+                        batch.selected_entry,
+                        batch.selected_peer,
+                        &ledger.borrow(),
+                        branch_transport(batch.response.transport()),
                     )
+                });
+                let source = exchange
+                    .as_ref()
+                    .ok()
+                    .and_then(|batch| {
+                        batch
+                            .selected_entry
+                            .and_then(|entry| {
+                                invocation_identity(context.config, executable, entry)
+                            })
+                            .or_else(|| upstream_identity(context.config, executable))
+                    })
+                    .map(ResponseSource::Upstream);
+                let wire = exchange.ok().and_then(|batch| {
+                    if batch.qualified {
+                        Some(batch.response.into_wire())
+                    } else {
+                        qualify_response(
+                            batch.response.wire(),
+                            context.view.header.id,
+                            &context.view.question,
+                        )
+                    }
                 });
                 ledger_guard.record(
                     selected_entry,
@@ -4285,27 +4336,6 @@ fn run_target<'a, E: ExchangeExecutor + ?Sized>(
                         )),
                     );
                 };
-                let origin = exchange.as_ref().ok().and_then(|batch| {
-                    invocation_response_origin(
-                        context.config,
-                        executable,
-                        batch.selected_entry,
-                        batch.selected_peer,
-                        &ledger.borrow(),
-                        branch_transport(batch.response.transport()),
-                    )
-                });
-                let source = exchange
-                    .ok()
-                    .and_then(|batch| {
-                        batch
-                            .selected_entry
-                            .and_then(|entry| {
-                                invocation_identity(context.config, executable, entry)
-                            })
-                            .or_else(|| upstream_identity(context.config, executable))
-                    })
-                    .map(ResponseSource::Upstream);
                 successor
                     .state_mut()
                     .set_raw_response_with_origin(wire, origin);
@@ -6233,6 +6263,25 @@ pub(crate) fn qualify_response(
     observe_answer_addresses(&wire).ok()?;
     validate_response(&wire).ok()?;
     Some(wire)
+}
+
+/// Owned, zero-copy qualification that patches ID/RA in place and returns
+/// `(wire, response_priority)` in a single pass so concurrent forward racing
+/// avoids both cloning the response and reparsing it for priority.
+pub(crate) fn qualify_response_owned(
+    mut wire: Vec<u8>,
+    request_id: u16,
+    request_question: &QuestionInfo,
+) -> Option<(Vec<u8>, u8)> {
+    atomdns_dns_core::patch_response_id_ra_in_place(&mut wire, request_id).ok()?;
+    let priority = atomdns_dns_core::qualify_response_summary(
+        &wire,
+        &request_question.qname_wire,
+        request_question.qtype,
+        request_question.qclass,
+    )
+    .ok()??;
+    Some((wire, priority))
 }
 
 pub(crate) fn response_priority(response: &[u8]) -> u8 {
