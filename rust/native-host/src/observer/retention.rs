@@ -626,12 +626,24 @@ impl AuditRetention {
         self.retain_with_response(record, response)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn retain_with_response(
         &mut self,
         mut record: AuditRecord,
         response: AuditResponse,
     ) -> RetainedAuditRecord {
+        let qname = std::mem::take(&mut record.qname).into_boxed_str();
+        self.retain_with_response_and_qname(record, qname, response)
+    }
+
+    pub(crate) fn retain_with_response_and_qname(
+        &mut self,
+        mut record: AuditRecord,
+        qname: Box<str>,
+        response: AuditResponse,
+    ) -> RetainedAuditRecord {
         record.response_details = ResponseDetails::no_response();
+        record.qname = String::new();
         let elapsed = std::mem::replace(&mut record.elapsed, Duration::ZERO);
         let retained_response = match response {
             AuditResponse::Empty { rcode, flags } => RetainedResponse::Empty { rcode, flags },
@@ -657,13 +669,44 @@ impl AuditRetention {
             },
             AuditResponse::Compact(compact) => {
                 RetainedResponse::Shared(self.responses.share(compact, |compact| {
-                    if let CompactPayload::Verbatim(details) = &mut compact.payload {
-                        details.answers.shrink_to_fit();
-                        for answer in &mut details.answers {
-                            answer.data.shrink_to_fit();
+                    // Re-allocate owned buffers on the calling (audit worker)
+                    // thread's heap so retained responses never pin DNS worker
+                    // mimalloc pages after a cache flush.
+                    match &mut compact.payload {
+                        CompactPayload::SingleAaaa { .. } | CompactPayload::TwoA { .. } => {}
+                        CompactPayload::Packed(bytes) => {
+                            *bytes = Box::<[u8]>::from(bytes.as_ref());
                         }
-                        if let Some(error) = &mut details.answer_decode_error {
-                            error.shrink_to_fit();
+                        CompactPayload::Verbatim(details) => {
+                            let mut fresh = ResponseDetails {
+                                rcode: details.rcode,
+                                flags: details.flags.clone(),
+                                answers: details
+                                    .answers
+                                    .iter()
+                                    .map(|answer| AuditAnswer {
+                                        rrtype: answer.rrtype,
+                                        ttl: answer.ttl,
+                                        data: answer.data.clone(),
+                                    })
+                                    .collect(),
+                                answer_details_status: details.answer_details_status,
+                                answer_decode_error: details.answer_decode_error.clone(),
+                            };
+                            fresh.answers.shrink_to_fit();
+                            for answer in &mut fresh.answers {
+                                answer.data.shrink_to_fit();
+                            }
+                            if let Some(error) = &mut fresh.answer_decode_error {
+                                error.shrink_to_fit();
+                            }
+                            // Intentionally allocate a fresh `Box` on the audit
+                            // worker thread's mimalloc heap so the retained box
+                            // does not pin a DNS worker page after cache flush.
+                            #[allow(clippy::replace_box)]
+                            {
+                                *details = Box::new(fresh);
+                            }
                         }
                     }
                 }))
@@ -676,13 +719,22 @@ impl AuditRetention {
             )),
             elapsed_nanos: u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
             client: std::mem::replace(&mut record.client_addr, ([0, 0, 0, 0], 0).into()).into(),
-            qname: std::mem::take(&mut record.qname).into_boxed_str(),
+            qname,
             trace_id: RetainedTraceId::new(
                 std::mem::take(&mut record.trace_id),
                 &mut self.native_prefix,
             ),
             response: retained_response,
-            template: self.templates.share(record, |_| {}),
+            template: self.templates.share(record, |template| {
+                // Re-clone template-owned vectors onto the audit worker heap on
+                // template cache miss (only happens once per unique template).
+                if !template.upstream_attempts.is_empty() {
+                    template.upstream_attempts = template.upstream_attempts.clone();
+                }
+                if let Some(diagnostics) = &mut template.upstream_diagnostics {
+                    *diagnostics = diagnostics.clone();
+                }
+            }),
         }
     }
 }

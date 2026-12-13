@@ -1,12 +1,12 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::ops::Index;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
 
 use atomdns_sequence_core::{ExecutableId, SharedStr};
 use atomdns_upstream_core::TransportCancellation;
@@ -75,16 +75,41 @@ const INITIAL_AUDIT_RECORD_CAPACITY: usize = 1_024;
 /// Rows kept in the slowest-queries list (`/api/v2/audit/rank/slowest`).
 const SLOWEST_RECORDS: usize = 300;
 const MAX_NATIVE_REQUEST_ID: u64 = u64::MAX;
+const TRACE_ID_BATCH_SIZE: u64 = 256;
+const METRIC_SHARD_COUNT: usize = 16;
+const RCODE_INLINE_SLOTS: usize = 16;
+const UPSTREAM_BATCH_FLUSH_THRESHOLD: usize = 64;
+const MAX_PENDING_AUDIT_PER_SHARD: usize = 16_384;
+const MAX_RETAINED_SCRATCH_CAP: usize = 1_024;
+const AUDIT_WAKE_BATCH: usize = 256;
+const AUDIT_COALESCE_WAIT: Duration = Duration::from_millis(2);
+const WORKER_RUNNING: u8 = 0;
+const WORKER_TIMED_WAIT: u8 = 1;
+const WORKER_DEEP_SLEEP: u8 = 2;
+const INLINE_QNAME_WIRE_CAP: usize = 64;
+
+static NEXT_ALLOCATOR_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SHARD_ID: AtomicUsize = AtomicUsize::new(0);
+
+fn current_shard_index() -> usize {
+    thread_local! {
+        static SHARD_INDEX: usize =
+            NEXT_SHARD_ID.fetch_add(1, Ordering::Relaxed) & (METRIC_SHARD_COUNT - 1);
+    }
+    SHARD_INDEX.with(|&index| index)
+}
 
 struct NativeRequestIdAllocator {
-    nonce: [u8; 16],
+    id: u64,
+    nonce_u128: u128,
     next: AtomicU64,
 }
 
 impl NativeRequestIdAllocator {
     fn from_nonce(nonce: [u8; 16]) -> Self {
         Self {
-            nonce,
+            id: NEXT_ALLOCATOR_ID.fetch_add(1, Ordering::Relaxed),
+            nonce_u128: u128::from_be_bytes(nonce),
             next: AtomicU64::new(1),
         }
     }
@@ -95,10 +120,11 @@ impl NativeRequestIdAllocator {
         Ok(Self::from_nonce(nonce))
     }
 
+    #[cfg(test)]
     fn allocate(&self) -> Result<TraceId, AdmissionError> {
         let counter = self
             .next
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 if current == 0 {
                     None
                 } else if current == MAX_NATIVE_REQUEST_ID {
@@ -109,9 +135,60 @@ impl NativeRequestIdAllocator {
             })
             .map_err(|_| AdmissionError::RequestIdExhausted)?;
         Ok(TraceId::Native {
-            nonce: u128::from_be_bytes(self.nonce),
+            nonce: self.nonce_u128,
             counter,
         })
+    }
+
+    /// Reserves blocks of `TRACE_ID_BATCH_SIZE` counters per thread so audited
+    /// queries do not bounce a single global atomic across cores.
+    fn allocate_fast(&self) -> Result<TraceId, AdmissionError> {
+        thread_local! {
+            static BATCH: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+        }
+        let counter = BATCH.with(|cell| {
+            let (id, next, end) = cell.get();
+            if id == self.id && next <= end {
+                let allocated = next;
+                if next == end {
+                    cell.set((0, 0, 0));
+                } else {
+                    cell.set((id, next + 1, end));
+                }
+                return Ok(allocated);
+            }
+            let (start, batch_end) = self.reserve_batch()?;
+            if start < batch_end {
+                cell.set((self.id, start + 1, batch_end));
+            } else {
+                cell.set((0, 0, 0));
+            }
+            Ok(start)
+        })?;
+        Ok(TraceId::Native {
+            nonce: self.nonce_u128,
+            counter,
+        })
+    }
+
+    fn reserve_batch(&self) -> Result<(u64, u64), AdmissionError> {
+        let mut range = (0_u64, 0_u64);
+        self.next
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                if current == 0 {
+                    return None;
+                }
+                let remaining = MAX_NATIVE_REQUEST_ID - current;
+                if remaining < TRACE_ID_BATCH_SIZE {
+                    range = (current, MAX_NATIVE_REQUEST_ID);
+                    Some(0)
+                } else {
+                    range = (current, current + TRACE_ID_BATCH_SIZE - 1);
+                    Some(current + TRACE_ID_BATCH_SIZE)
+                }
+            })
+            .map_err(|_| AdmissionError::RequestIdExhausted)?;
+        Ok(range)
     }
 }
 
@@ -895,46 +972,30 @@ impl Default for DurationHistogramSnapshot {
     }
 }
 
-/// Non-cumulative counters used on the per-query hot path. The public
-/// cumulative view is constructed only when a metrics snapshot is requested.
-#[derive(Clone, Debug, Default)]
-struct DurationHistogramState {
-    bucket_counts: [u64; DURATION_HISTOGRAM_BUCKET_COUNT],
+fn build_duration_histogram_snapshot(
+    bucket_counts: &[u64; DURATION_HISTOGRAM_BUCKET_COUNT],
     count: u64,
     sum_micros: u128,
-}
-
-impl DurationHistogramState {
-    fn observe(&mut self, elapsed: Duration) {
-        let micros = elapsed.as_micros();
-        let bucket_index = DURATION_BUCKET_UPPER_BOUNDS_MICROS
-            .partition_point(|upper_bound| micros > u128::from(*upper_bound));
-        self.bucket_counts[bucket_index] = self.bucket_counts[bucket_index].saturating_add(1);
-        self.count = self.count.saturating_add(1);
-        self.sum_micros = self.sum_micros.saturating_add(micros);
-    }
-
-    fn snapshot(&self) -> DurationHistogramSnapshot {
-        let mut cumulative_count = 0_u64;
-        let mut buckets = Vec::with_capacity(DURATION_HISTOGRAM_BUCKET_COUNT);
-        for (index, upper_bound_micros) in DURATION_BUCKET_UPPER_BOUNDS_MICROS.iter().enumerate() {
-            cumulative_count = cumulative_count.saturating_add(self.bucket_counts[index]);
-            buckets.push(DurationHistogramBucket {
-                upper_bound_micros: Some(*upper_bound_micros),
-                cumulative_count,
-            });
-        }
-        cumulative_count = cumulative_count
-            .saturating_add(self.bucket_counts[DURATION_HISTOGRAM_BUCKET_COUNT - 1]);
+) -> DurationHistogramSnapshot {
+    let mut cumulative_count = 0_u64;
+    let mut buckets = Vec::with_capacity(DURATION_HISTOGRAM_BUCKET_COUNT);
+    for (index, upper_bound_micros) in DURATION_BUCKET_UPPER_BOUNDS_MICROS.iter().enumerate() {
+        cumulative_count = cumulative_count.saturating_add(bucket_counts[index]);
         buckets.push(DurationHistogramBucket {
-            upper_bound_micros: None,
+            upper_bound_micros: Some(*upper_bound_micros),
             cumulative_count,
         });
-        DurationHistogramSnapshot {
-            buckets,
-            count: self.count,
-            sum_micros: self.sum_micros,
-        }
+    }
+    cumulative_count =
+        cumulative_count.saturating_add(bucket_counts[DURATION_HISTOGRAM_BUCKET_COUNT - 1]);
+    buckets.push(DurationHistogramBucket {
+        upper_bound_micros: None,
+        cumulative_count,
+    });
+    DurationHistogramSnapshot {
+        buckets,
+        count,
+        sum_micros,
     }
 }
 
@@ -1103,8 +1164,7 @@ impl Default for TerminalObservation {
 }
 
 #[derive(Debug)]
-pub(crate) struct ExecutionCheckpoint {
-    capture_audit_details: bool,
+struct PartialCheckpoint {
     response: ResponseState,
     response_details: AuditResponse,
     cache_status: CacheStatus,
@@ -1118,77 +1178,35 @@ pub(crate) struct ExecutionCheckpoint {
     selected_upstream: Option<SharedStr>,
     upstream_attempts: UpstreamAttemptList,
     upstream_diagnostics: Option<UpstreamDiagnostics>,
-    attempt_ledger: UpstreamAttemptLedgerHandle,
     failure_provenance: Option<FailureProvenance>,
     in_flight_upstream: Option<SharedStr>,
-    completed_observation: Option<TerminalObservation>,
-    /// The step trace of a running diagnostic capture, set at admission.
-    step_trace: Option<Rc<dyn atomdns_sequence_core::StepTrace>>,
-    /// The trace id behind `step_trace`, for per-attempt capture lines.
-    capture_trace_id: Option<Rc<str>>,
 }
 
-impl ExecutionCheckpoint {
-    pub(crate) fn capture_trace_id(&self) -> Option<Rc<str>> {
-        self.capture_trace_id.clone()
-    }
-
-    pub(crate) fn step_trace(&self) -> Option<Rc<dyn atomdns_sequence_core::StepTrace>> {
-        self.step_trace.clone()
-    }
-
-    pub(crate) fn new(capture_audit_details: bool) -> Self {
+impl PartialCheckpoint {
+    fn from_partial(
+        observation: &TerminalObservation,
+        in_flight_upstream: Option<SharedStr>,
+    ) -> Self {
         Self {
-            step_trace: None,
-            capture_trace_id: None,
-            capture_audit_details,
-            response: ResponseState::NoResponse,
-            response_details: AuditResponse::no_response(),
-            cache_status: CacheStatus::Undetermined,
-            final_sequence: None,
-            matched_group: None,
-            domain_set: None,
-            effective_tag: None,
-            matched_rule_source: None,
-            final_upstream: None,
-            upstream_targets: None,
-            selected_upstream: None,
-            upstream_attempts: UpstreamAttemptList::default(),
-            upstream_diagnostics: None,
-            attempt_ledger: UpstreamAttemptLedger::default().into_shared(),
-            failure_provenance: None,
-            in_flight_upstream: None,
-            completed_observation: None,
+            response: observation.response.clone(),
+            response_details: observation.response_details.clone(),
+            cache_status: observation.cache_status,
+            final_sequence: observation.final_sequence.clone(),
+            matched_group: observation.matched_group.clone(),
+            domain_set: observation.domain_set.clone(),
+            effective_tag: observation.effective_tag.clone(),
+            matched_rule_source: observation.matched_rule_source.clone(),
+            final_upstream: observation.final_upstream.clone(),
+            upstream_targets: observation.upstream_targets.clone(),
+            selected_upstream: observation.selected_upstream.clone(),
+            upstream_attempts: observation.upstream_attempts.clone(),
+            upstream_diagnostics: observation.upstream_diagnostics.clone(),
+            failure_provenance: observation.failure_provenance.clone(),
+            in_flight_upstream,
         }
     }
 
-    pub(crate) fn capture_audit_details(&self) -> bool {
-        self.capture_audit_details
-    }
-
-    pub(crate) fn begin_attempt_ledger(&mut self) {
-        let mut ledger = self.attempt_ledger.borrow_mut();
-        ledger.clear();
-        ledger.set_capture_trace_id(self.capture_trace_id.clone());
-    }
-
-    pub(crate) fn attempt_ledger_handle(&self) -> UpstreamAttemptLedgerHandle {
-        Rc::clone(&self.attempt_ledger)
-    }
-
-    pub(crate) fn take_attempt_ledger(&mut self) -> UpstreamAttemptLedger {
-        std::mem::take(&mut *self.attempt_ledger.borrow_mut())
-    }
-
-    pub(crate) fn attempt_ledger_snapshot(&self) -> UpstreamAttemptLedger {
-        self.attempt_ledger.borrow().clone()
-    }
-
-    pub(crate) fn capture_partial(
-        &mut self,
-        observation: &TerminalObservation,
-        in_flight_upstream: Option<SharedStr>,
-    ) {
+    fn update(&mut self, observation: &TerminalObservation, in_flight_upstream: Option<SharedStr>) {
         self.response = observation.response.clone();
         self.response_details = observation.response_details.clone();
         self.cache_status = observation.cache_status;
@@ -1250,23 +1268,189 @@ impl ExecutionCheckpoint {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct ExecutionCheckpoint {
+    capture_audit_details: bool,
+    partial: Option<Box<PartialCheckpoint>>,
+    attempt_ledger: Option<UpstreamAttemptLedgerHandle>,
+    /// The step trace of a running diagnostic capture, set at admission.
+    step_trace: Option<Rc<dyn atomdns_sequence_core::StepTrace>>,
+    /// The trace id behind `step_trace`, for per-attempt capture lines.
+    capture_trace_id: Option<Rc<str>>,
+}
+
+impl ExecutionCheckpoint {
+    pub(crate) fn capture_trace_id(&self) -> Option<Rc<str>> {
+        self.capture_trace_id.clone()
+    }
+
+    pub(crate) fn step_trace(&self) -> Option<Rc<dyn atomdns_sequence_core::StepTrace>> {
+        self.step_trace.clone()
+    }
+
+    pub(crate) fn new(capture_audit_details: bool) -> Self {
+        Self {
+            capture_audit_details,
+            partial: None,
+            attempt_ledger: None,
+            step_trace: None,
+            capture_trace_id: None,
+        }
+    }
+
+    pub(crate) fn capture_audit_details(&self) -> bool {
+        self.capture_audit_details
+    }
+
+    pub(crate) fn begin_attempt_ledger(&mut self) {
+        let handle = self
+            .attempt_ledger
+            .get_or_insert_with(|| UpstreamAttemptLedger::default().into_shared());
+        let mut ledger = handle.borrow_mut();
+        ledger.clear();
+        ledger.set_capture_trace_id(self.capture_trace_id.clone());
+    }
+
+    pub(crate) fn attempt_ledger_handle(&mut self) -> UpstreamAttemptLedgerHandle {
+        let handle = self
+            .attempt_ledger
+            .get_or_insert_with(|| UpstreamAttemptLedger::default().into_shared());
+        Rc::clone(handle)
+    }
+
+    pub(crate) fn take_attempt_ledger(&mut self) -> UpstreamAttemptLedger {
+        self.attempt_ledger
+            .as_ref()
+            .map(|handle| std::mem::take(&mut *handle.borrow_mut()))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn attempt_ledger_snapshot(&self) -> UpstreamAttemptLedger {
+        self.attempt_ledger
+            .as_ref()
+            .map(|handle| handle.borrow().clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn capture_partial(
+        &mut self,
+        observation: &TerminalObservation,
+        in_flight_upstream: Option<SharedStr>,
+    ) {
+        if let Some(partial) = self.partial.as_mut() {
+            partial.update(observation, in_flight_upstream);
+        } else {
+            self.partial = Some(Box::new(PartialCheckpoint::from_partial(
+                observation,
+                in_flight_upstream,
+            )));
+        }
+    }
+
+    fn terminal_observation(
+        &self,
+        outcome: QueryTerminalOutcome,
+        canceled: bool,
+        elapsed: Duration,
+    ) -> TerminalObservation {
+        match self.partial.as_deref() {
+            Some(partial) => partial.terminal_observation(outcome, canceled, elapsed),
+            None => TerminalObservation {
+                outcome,
+                elapsed,
+                ..TerminalObservation::default()
+            },
+        }
+    }
+}
+
+enum PendingUpstreamMetric {
+    ByKey(UpstreamMetricAttempt),
+    ByName {
+        upstream: SharedStr,
+        outcome: UpstreamAttemptOutcome,
+    },
+    OverflowRcode(u16),
+}
+
+/// Cache-line-padded per-thread metric shard updated completely lock-free on
+/// cache hits and local answers, and batched into [`MetricsState`] on upstream
+/// misses.
+#[repr(align(64))]
+struct MetricShard {
+    admitted_total: AtomicU64,
+    completed_total: AtomicU64,
+    malformed_total: AtomicU64,
+    send_succeeded_total: AtomicU64,
+    send_failed_total: AtomicU64,
+    canceled_total: AtomicU64,
+    no_response_total: AtomicU64,
+    cache_hits_total: AtomicU64,
+    cache_misses_total: AtomicU64,
+    cache_not_applicable_total: AtomicU64,
+    cache_undetermined_total: AtomicU64,
+    rcode_totals: [AtomicU64; RCODE_INLINE_SLOTS],
+    duration_buckets: [AtomicU64; DURATION_HISTOGRAM_BUCKET_COUNT],
+    duration_count: AtomicU64,
+    duration_sum_micros_lo: AtomicU64,
+    duration_sum_micros_hi: AtomicU64,
+    pending_upstreams: Mutex<Vec<PendingUpstreamMetric>>,
+}
+
+impl Default for MetricShard {
+    fn default() -> Self {
+        Self {
+            admitted_total: AtomicU64::new(0),
+            completed_total: AtomicU64::new(0),
+            malformed_total: AtomicU64::new(0),
+            send_succeeded_total: AtomicU64::new(0),
+            send_failed_total: AtomicU64::new(0),
+            canceled_total: AtomicU64::new(0),
+            no_response_total: AtomicU64::new(0),
+            cache_hits_total: AtomicU64::new(0),
+            cache_misses_total: AtomicU64::new(0),
+            cache_not_applicable_total: AtomicU64::new(0),
+            cache_undetermined_total: AtomicU64::new(0),
+            rcode_totals: std::array::from_fn(|_| AtomicU64::new(0)),
+            duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            duration_count: AtomicU64::new(0),
+            duration_sum_micros_lo: AtomicU64::new(0),
+            duration_sum_micros_hi: AtomicU64::new(0),
+            pending_upstreams: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl MetricShard {
+    fn observe_duration(&self, elapsed: Duration) {
+        let micros = elapsed.as_micros();
+        let bucket_index = DURATION_BUCKET_UPPER_BOUNDS_MICROS
+            .partition_point(|upper_bound| micros > u128::from(*upper_bound));
+        self.duration_buckets[bucket_index].fetch_add(1, Ordering::Relaxed);
+        self.duration_count.fetch_add(1, Ordering::Relaxed);
+        let bytes = micros.to_le_bytes();
+        let lo = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let hi = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        let prev = self.duration_sum_micros_lo.fetch_add(lo, Ordering::Relaxed);
+        let carry = u64::from(prev.checked_add(lo).is_none());
+        let hi_add = hi.saturating_add(carry);
+        if hi_add != 0 {
+            self.duration_sum_micros_hi
+                .fetch_add(hi_add, Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct MetricsState {
     metric_identities: BTreeMap<(u64, ExecutableId, usize), Arc<str>>,
-    completed_total: u64,
-    malformed_total: u64,
-    send_succeeded_total: u64,
-    send_failed_total: u64,
-    canceled_total: u64,
-    no_response_total: u64,
-    response_code_totals: BTreeMap<u16, u64>,
-    cache_hits_total: u64,
-    cache_misses_total: u64,
-    cache_not_applicable_total: u64,
-    cache_undetermined_total: u64,
+    response_code_overflow: BTreeMap<u16, u64>,
     forward_attempts_by_upstream: BTreeMap<String, UpstreamAttemptMetricsSnapshot>,
     unknown_forward_attempts_total: u64,
-    duration: DurationHistogramState,
 }
 
 impl MetricsState {
@@ -1304,102 +1488,472 @@ impl MetricsState {
         );
     }
 
-    fn snapshot(&self, in_flight: u64) -> MetricsSnapshot {
-        MetricsSnapshot {
-            admitted_total: self.completed_total.saturating_add(in_flight),
-            completed_total: self.completed_total,
-            in_flight,
-            malformed_total: self.malformed_total,
-            send_succeeded_total: self.send_succeeded_total,
-            send_failed_total: self.send_failed_total,
-            canceled_total: self.canceled_total,
-            no_response_total: self.no_response_total,
-            response_code_totals: self.response_code_totals.clone(),
-            cache_hits_total: self.cache_hits_total,
-            cache_misses_total: self.cache_misses_total,
-            cache_not_applicable_total: self.cache_not_applicable_total,
-            cache_undetermined_total: self.cache_undetermined_total,
-            forward_attempts_by_upstream: self.forward_attempts_by_upstream.clone(),
-            unknown_forward_attempts_total: self.unknown_forward_attempts_total,
-            duration: self.duration.snapshot(),
+    fn apply_pending(&mut self, batch: Vec<PendingUpstreamMetric>) {
+        for item in batch {
+            match item {
+                PendingUpstreamMetric::ByKey(attempt) => self.record_metric_key(&attempt),
+                PendingUpstreamMetric::ByName { upstream, outcome } => {
+                    self.record_metric(&upstream, outcome);
+                }
+                PendingUpstreamMetric::OverflowRcode(rcode) => {
+                    let total = self.response_code_overflow.entry(rcode).or_default();
+                    *total = total.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+enum PendingQname {
+    InlineWire {
+        buf: [u8; INLINE_QNAME_WIRE_CAP],
+        len: u8,
+    },
+    HeapWire(Box<[u8]>),
+    Rendered(String),
+}
+
+impl PendingQname {
+    fn from_wire(wire: &[u8]) -> Self {
+        if wire.len() <= INLINE_QNAME_WIRE_CAP {
+            let mut buf = [0_u8; INLINE_QNAME_WIRE_CAP];
+            buf[..wire.len()].copy_from_slice(wire);
+            Self::InlineWire {
+                buf,
+                len: u8::try_from(wire.len()).expect("inline wire fits u8"),
+            }
+        } else {
+            Self::HeapWire(wire.into())
         }
     }
 
-    fn record_terminal(
-        &mut self,
-        outcome: QueryTerminalOutcome,
-        response: &ResponseState,
-        cache_status: CacheStatus,
-        upstream_attempts: &[UpstreamAttemptRecord],
-        metric_attempts: &[UpstreamMetricAttempt],
-        elapsed: Duration,
-    ) {
-        self.completed_total = self.completed_total.saturating_add(1);
-        match outcome {
-            QueryTerminalOutcome::SendSucceeded => {
-                self.send_succeeded_total = self.send_succeeded_total.saturating_add(1);
-            }
-            QueryTerminalOutcome::SendFailed => {
-                self.send_failed_total = self.send_failed_total.saturating_add(1);
-            }
-            QueryTerminalOutcome::Canceled => {
-                self.canceled_total = self.canceled_total.saturating_add(1);
-            }
-            QueryTerminalOutcome::NoResponse => {
-                self.no_response_total = self.no_response_total.saturating_add(1);
-            }
+    fn render_string(&self) -> String {
+        match self {
+            Self::InlineWire { buf, len } => render_qname(&buf[..usize::from(*len)]),
+            Self::HeapWire(wire) => render_qname(wire),
+            Self::Rendered(text) => text.clone(),
         }
-        if let ResponseState::Dns { rcode, .. } = response {
-            let total = self.response_code_totals.entry(*rcode).or_default();
-            *total = total.saturating_add(1);
+    }
+
+    /// Allocates the final retained `Box<str>` on the calling (audit worker)
+    /// thread's mimalloc heap so DNS worker heaps stay isolated from audit.
+    fn into_worker_boxed_str(self) -> Box<str> {
+        match self {
+            Self::InlineWire { buf, len } => {
+                render_qname(&buf[..usize::from(len)]).into_boxed_str()
+            }
+            Self::HeapWire(wire) => render_qname(&wire).into_boxed_str(),
+            Self::Rendered(text) => Box::<str>::from(text.as_str()),
         }
-        match cache_status {
-            CacheStatus::Undetermined => {
-                self.cache_undetermined_total = self.cache_undetermined_total.saturating_add(1);
-            }
-            CacheStatus::NotApplicable => {
-                self.cache_not_applicable_total = self.cache_not_applicable_total.saturating_add(1);
-            }
-            CacheStatus::Hit => {
-                self.cache_hits_total = self.cache_hits_total.saturating_add(1);
-            }
-            CacheStatus::Miss => {
-                self.cache_misses_total = self.cache_misses_total.saturating_add(1);
-            }
+    }
+}
+
+struct PendingAuditEvent {
+    record: AuditRecord,
+    qname: PendingQname,
+    response: AuditResponse,
+}
+
+#[repr(align(64))]
+struct AuditIngestShard {
+    has_data: AtomicBool,
+    queue: Mutex<Vec<PendingAuditEvent>>,
+}
+
+impl Default for AuditIngestShard {
+    fn default() -> Self {
+        Self {
+            has_data: AtomicBool::new(false),
+            queue: Mutex::new(Vec::new()),
         }
-        if metric_attempts.is_empty() {
-            for attempt in upstream_attempts {
-                self.record_metric(&attempt.upstream, attempt.outcome);
-            }
-        } else {
-            for attempt in metric_attempts {
-                self.record_metric_key(attempt);
-            }
-        }
-        self.duration.observe(elapsed);
+    }
+}
+
+#[repr(align(64))]
+struct PaddedAtomicU8(AtomicU8);
+
+impl PaddedAtomicU8 {
+    const fn new(value: u8) -> Self {
+        Self(AtomicU8::new(value))
     }
 }
 
 #[derive(Default)]
-struct ObserverState {
-    metrics: MetricsState,
+struct AuditStore {
     audit_records: VecDeque<Arc<RetainedAuditRecord>>,
     slowest_records: Vec<Arc<RetainedAuditRecord>>,
     retention: AuditRetention,
     audit_elapsed_micros: u128,
     audit_capacity: usize,
-    capturing: bool,
     evicted_total: u64,
+}
+
+enum AuditOp {
+    Clear,
+    SetCapacity(usize),
+}
+
+#[derive(Default)]
+struct AuditControlState {
+    shutdown: bool,
+    sync_requested: u64,
+    sync_completed: u64,
+    ops_requested: u64,
+    ops_completed: u64,
+    pending_ops: VecDeque<AuditOp>,
+}
+
+struct AuditPipeline {
+    worker_started: AtomicBool,
+    control_pending: AtomicBool,
+    worker_state: PaddedAtomicU8,
+    shards: Box<[AuditIngestShard; METRIC_SHARD_COUNT]>,
+    notify_mu: Mutex<AuditControlState>,
+    worker_cv: Condvar,
+    caller_cv: Condvar,
+    store: Mutex<AuditStore>,
+}
+
+impl AuditPipeline {
+    fn new(audit_enabled: bool, audit_capacity: usize) -> Self {
+        let audit_records = VecDeque::with_capacity(if audit_enabled {
+            audit_capacity.min(INITIAL_AUDIT_RECORD_CAPACITY)
+        } else {
+            0
+        });
+        Self {
+            worker_started: AtomicBool::new(false),
+            control_pending: AtomicBool::new(false),
+            worker_state: PaddedAtomicU8::new(WORKER_RUNNING),
+            shards: Box::new(std::array::from_fn(|_| AuditIngestShard::default())),
+            notify_mu: Mutex::new(AuditControlState::default()),
+            worker_cv: Condvar::new(),
+            caller_cv: Condvar::new(),
+            store: Mutex::new(AuditStore {
+                audit_records,
+                slowest_records: Vec::new(),
+                retention: AuditRetention::default(),
+                audit_elapsed_micros: 0,
+                audit_capacity,
+                evicted_total: 0,
+            }),
+        }
+    }
+
+    fn lock_store(&self) -> std::sync::MutexGuard<'_, AuditStore> {
+        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_notify(&self) -> std::sync::MutexGuard<'_, AuditControlState> {
+        self.notify_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn enqueue(&self, event: PendingAuditEvent) {
+        let shard = &self.shards[current_shard_index()];
+        let len = {
+            let mut queue = shard.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if queue.len() >= MAX_PENDING_AUDIT_PER_SHARD {
+                return;
+            }
+            let was_empty = queue.is_empty();
+            queue.push(event);
+            if was_empty {
+                shard.has_data.store(true, Ordering::Release);
+            }
+            queue.len()
+        };
+        if len == 1 || len == AUDIT_WAKE_BATCH {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let state = self.worker_state.0.load(Ordering::Relaxed);
+            if state == WORKER_DEEP_SLEEP || (len == AUDIT_WAKE_BATCH && state == WORKER_TIMED_WAIT)
+            {
+                let _guard = self.lock_notify();
+                self.worker_state.0.store(WORKER_RUNNING, Ordering::Relaxed);
+                self.worker_cv.notify_one();
+            }
+        }
+    }
+
+    fn sync(&self) {
+        if !self.worker_started.load(Ordering::Acquire) {
+            return;
+        }
+        let mut ctrl = self.lock_notify();
+        if ctrl.shutdown {
+            return;
+        }
+        ctrl.sync_requested = ctrl.sync_requested.saturating_add(1);
+        let target = ctrl.sync_requested;
+        self.control_pending.store(true, Ordering::Release);
+        self.worker_state.0.store(WORKER_RUNNING, Ordering::Relaxed);
+        self.worker_cv.notify_one();
+        while ctrl.sync_completed < target && !ctrl.shutdown {
+            ctrl = self
+                .caller_cv
+                .wait(ctrl)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn run_op(&self, op: AuditOp) {
+        let mut ctrl = self.lock_notify();
+        if ctrl.shutdown {
+            return;
+        }
+        ctrl.pending_ops.push_back(op);
+        ctrl.ops_requested = ctrl.ops_requested.saturating_add(1);
+        let target = ctrl.ops_requested;
+        self.control_pending.store(true, Ordering::Release);
+        self.worker_state.0.store(WORKER_RUNNING, Ordering::Relaxed);
+        self.worker_cv.notify_one();
+        while ctrl.ops_completed < target && !ctrl.shutdown {
+            ctrl = self
+                .caller_cv
+                .wait(ctrl)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn discard_all_shards(&self) {
+        for shard in self.shards.iter() {
+            let mut queue = shard.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if queue.capacity() > MAX_RETAINED_SCRATCH_CAP {
+                *queue = Vec::new();
+            } else {
+                queue.clear();
+            }
+            shard.has_data.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn execute_op_on_worker(&self, op: AuditOp) {
+        self.discard_all_shards();
+        let dropped = {
+            let mut store = self.lock_store();
+            if let AuditOp::SetCapacity(capacity) = op {
+                store.audit_capacity = capacity;
+            }
+            store.audit_elapsed_micros = 0;
+            store.evicted_total = 0;
+            (
+                std::mem::take(&mut store.audit_records),
+                std::mem::take(&mut store.slowest_records),
+                std::mem::take(&mut store.retention),
+            )
+        };
+        drop(dropped);
+        crate::memory::release_free_memory();
+    }
+
+    fn retain_batch_on_worker(&self, batch: &mut Vec<PendingAuditEvent>) {
+        if batch.is_empty() {
+            return;
+        }
+        let mut store = self.lock_store();
+        let slowest_first = |left: &RetainedAuditRecord, right: &RetainedAuditRecord| {
+            right
+                .elapsed()
+                .cmp(&left.elapsed())
+                .then_with(|| right.trace_id.cmp(&left.trace_id))
+        };
+        for event in batch.drain(..) {
+            if store.audit_capacity == 0 {
+                continue;
+            }
+            let ring_ready = store.audit_records.len() == store.audit_capacity
+                || store.audit_records.try_reserve(1).is_ok();
+            if !ring_ready || store.slowest_records.try_reserve(1).is_err() {
+                continue;
+            }
+            let qname = event.qname.into_worker_boxed_str();
+            let record = Arc::new(store.retention.retain_with_response_and_qname(
+                event.record,
+                qname,
+                event.response,
+            ));
+            let enters_slowest = store.slowest_records.len() < SLOWEST_RECORDS
+                || store
+                    .slowest_records
+                    .last()
+                    .is_none_or(|tail| slowest_first(tail, &record).is_gt());
+            if enters_slowest {
+                let position = store
+                    .slowest_records
+                    .partition_point(|row| slowest_first(row, &record).is_le());
+                if position < SLOWEST_RECORDS {
+                    store.slowest_records.insert(position, Arc::clone(&record));
+                    store.slowest_records.truncate(SLOWEST_RECORDS);
+                }
+            }
+            if store.audit_records.len() == store.audit_capacity {
+                if let Some(evicted) = store.audit_records.pop_front() {
+                    store.audit_elapsed_micros = store
+                        .audit_elapsed_micros
+                        .saturating_sub(evicted.elapsed().as_micros());
+                }
+                store.evicted_total = store.evicted_total.saturating_add(1);
+            }
+            store.audit_elapsed_micros = store
+                .audit_elapsed_micros
+                .saturating_add(record.elapsed().as_micros());
+            store.audit_records.push_back(record);
+        }
+    }
+
+    fn drain_shards_on_worker(&self, batch: &mut Vec<PendingAuditEvent>) -> bool {
+        let mut drained_any = false;
+        for shard in self.shards.iter() {
+            if !shard.has_data.load(Ordering::Acquire) {
+                continue;
+            }
+            {
+                let mut queue = shard.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                std::mem::swap(&mut *queue, batch);
+                shard.has_data.store(false, Ordering::Relaxed);
+            }
+            if !batch.is_empty() {
+                drained_any = true;
+                self.retain_batch_on_worker(batch);
+            }
+            if batch.capacity() > MAX_RETAINED_SCRATCH_CAP {
+                *batch = Vec::new();
+            }
+        }
+        drained_any
+    }
+
+    fn run_worker_loop(&self) {
+        let mut batch = Vec::new();
+        let mut saw_work = false;
+        loop {
+            let (shutdown, target_sync, op) = {
+                let mut ctrl = self.lock_notify();
+                (
+                    ctrl.shutdown,
+                    ctrl.sync_requested,
+                    ctrl.pending_ops.pop_front(),
+                )
+            };
+            if shutdown {
+                break;
+            }
+            if let Some(op) = op {
+                self.execute_op_on_worker(op);
+                let mut ctrl = self.lock_notify();
+                ctrl.ops_completed = ctrl.ops_completed.saturating_add(1);
+                if ctrl.pending_ops.is_empty()
+                    && ctrl.sync_completed >= ctrl.sync_requested
+                    && !ctrl.shutdown
+                {
+                    self.control_pending.store(false, Ordering::Release);
+                }
+                self.caller_cv.notify_all();
+                continue;
+            }
+            if self.drain_shards_on_worker(&mut batch) {
+                saw_work = true;
+            }
+            if target_sync > 0 {
+                let mut ctrl = self.lock_notify();
+                if ctrl.sync_completed < target_sync {
+                    ctrl.sync_completed = target_sync;
+                }
+                if ctrl.pending_ops.is_empty()
+                    && ctrl.sync_completed >= ctrl.sync_requested
+                    && !ctrl.shutdown
+                {
+                    self.control_pending.store(false, Ordering::Release);
+                }
+                self.caller_cv.notify_all();
+            }
+
+            let sleep_state = if saw_work {
+                WORKER_TIMED_WAIT
+            } else {
+                WORKER_DEEP_SLEEP
+            };
+            self.worker_state.0.store(sleep_state, Ordering::SeqCst);
+            let must_continue = self.control_pending.load(Ordering::Acquire)
+                || (sleep_state == WORKER_DEEP_SLEEP
+                    && self
+                        .shards
+                        .iter()
+                        .any(|shard| shard.has_data.load(Ordering::Acquire)));
+            if must_continue {
+                self.worker_state.0.store(WORKER_RUNNING, Ordering::Relaxed);
+                continue;
+            }
+            let mut ctrl = self.lock_notify();
+            if ctrl.shutdown {
+                break;
+            }
+            if !ctrl.pending_ops.is_empty() || ctrl.sync_completed < ctrl.sync_requested {
+                self.worker_state.0.store(WORKER_RUNNING, Ordering::Relaxed);
+                continue;
+            }
+            if self.worker_state.0.load(Ordering::Acquire) == WORKER_RUNNING {
+                continue;
+            }
+            if sleep_state == WORKER_TIMED_WAIT {
+                let (guard, _) = self
+                    .worker_cv
+                    .wait_timeout(ctrl, AUDIT_COALESCE_WAIT)
+                    .unwrap_or_else(PoisonError::into_inner);
+                ctrl = guard;
+                saw_work = false;
+            } else {
+                ctrl = self
+                    .worker_cv
+                    .wait(ctrl)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            self.worker_state.0.store(WORKER_RUNNING, Ordering::Relaxed);
+            if ctrl.shutdown {
+                break;
+            }
+        }
+    }
 }
 
 /// Thread-safe observer state owned by one host assembly.
 #[cfg_attr(not(test), allow(dead_code))] // Listener terminalization is wired in Slice 2.
 pub(crate) struct QueryObserver {
     audit_enabled: AtomicBool,
+    capturing: AtomicBool,
+    audit_capacity: AtomicUsize,
+    capture_lock: Mutex<()>,
     audit_clock: Arc<dyn AuditClock>,
     request_ids: NativeRequestIdAllocator,
-    in_flight: AtomicU64,
-    state: Mutex<ObserverState>,
+    shards: Box<[MetricShard; METRIC_SHARD_COUNT]>,
+    metrics_state: Mutex<MetricsState>,
+    audit: Arc<AuditPipeline>,
+    worker_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for QueryObserver {
+    fn drop(&mut self) {
+        let handle = self
+            .worker_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
+            {
+                let mut ctrl = self.audit.lock_notify();
+                ctrl.shutdown = true;
+                self.audit.control_pending.store(true, Ordering::Release);
+                self.audit
+                    .worker_state
+                    .0
+                    .store(WORKER_RUNNING, Ordering::Relaxed);
+                self.audit.worker_cv.notify_one();
+                self.audit.caller_cv.notify_all();
+            }
+            let _ = handle.join();
+        }
+    }
 }
 
 impl QueryObserver {
@@ -1478,7 +2032,7 @@ impl QueryObserver {
         audit_clock: Arc<dyn AuditClock>,
         request_ids: NativeRequestIdAllocator,
     ) -> Self {
-        let forward_attempts_by_upstream = upstream_identities
+        let mut forward_attempts_by_upstream = upstream_identities
             .into_iter()
             .map(|identity| (identity, UpstreamAttemptMetricsSnapshot::default()))
             .collect::<BTreeMap<_, _>>();
@@ -1488,47 +2042,192 @@ impl QueryObserver {
                 ((0, executable, entry_index), Arc::<str>::from(identity))
             })
             .collect::<BTreeMap<_, _>>();
-        let mut forward_attempts_by_upstream = forward_attempts_by_upstream;
         for identity in metric_identities.values() {
             forward_attempts_by_upstream
                 .entry(identity.to_string())
                 .or_default();
         }
-        let audit_records = VecDeque::with_capacity(if audit_enabled {
-            audit_capacity.min(INITIAL_AUDIT_RECORD_CAPACITY)
-        } else {
-            0
-        });
         Self {
             audit_enabled: AtomicBool::new(audit_enabled),
+            capturing: AtomicBool::new(audit_enabled),
+            audit_capacity: AtomicUsize::new(audit_capacity),
+            capture_lock: Mutex::new(()),
             audit_clock,
             request_ids,
-            in_flight: AtomicU64::new(0),
-            state: Mutex::new(ObserverState {
-                metrics: MetricsState {
-                    forward_attempts_by_upstream,
-                    metric_identities,
-                    ..MetricsState::default()
-                },
-                audit_records,
-                slowest_records: Vec::new(),
-                audit_elapsed_micros: 0,
-                audit_capacity,
-                capturing: audit_enabled,
-                ..ObserverState::default()
+            shards: Box::new(std::array::from_fn(|_| MetricShard::default())),
+            metrics_state: Mutex::new(MetricsState {
+                forward_attempts_by_upstream,
+                metric_identities,
+                ..MetricsState::default()
             }),
+            audit: Arc::new(AuditPipeline::new(audit_enabled, audit_capacity)),
+            worker_handle: Mutex::new(None),
         }
+    }
+
+    fn ensure_audit_worker_started(&self) {
+        if self.audit.worker_started.load(Ordering::Acquire) {
+            return;
+        }
+        let mut slot = self
+            .worker_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.is_some() {
+            return;
+        }
+        let pipeline = Arc::clone(&self.audit);
+        let handle = std::thread::Builder::new()
+            .name("atomdns-audit".to_owned())
+            .spawn(move || pipeline.run_worker_loop())
+            .expect("spawn audit worker thread");
+        *slot = Some(handle);
+        self.audit.worker_started.store(true, Ordering::Release);
     }
 
     #[cfg_attr(not(test), allow(dead_code))] // Listener admission is wired in Slice 2.
     pub(crate) fn admit_query(&self) {
-        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.shards[current_shard_index()]
+            .admitted_total
+            .fetch_add(1, Ordering::Release);
     }
 
     #[cfg_attr(not(test), allow(dead_code))] // Malformed-input accounting is wired in Slice 2.
     pub(crate) fn record_malformed(&self) {
-        let mut state = self.lock();
-        state.metrics.malformed_total = state.metrics.malformed_total.saturating_add(1);
+        self.shards[current_shard_index()]
+            .malformed_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn push_pending_upstreams(&self, shard: &MetricShard, items: &[PendingUpstreamMetric]) {
+        let mut batch_to_flush = None;
+        {
+            let mut pending = shard
+                .pending_upstreams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pending.reserve(items.len());
+            for item in items {
+                match item {
+                    PendingUpstreamMetric::ByKey(attempt) => {
+                        pending.push(PendingUpstreamMetric::ByKey(*attempt));
+                    }
+                    PendingUpstreamMetric::ByName { upstream, outcome } => {
+                        pending.push(PendingUpstreamMetric::ByName {
+                            upstream: upstream.clone(),
+                            outcome: *outcome,
+                        });
+                    }
+                    PendingUpstreamMetric::OverflowRcode(rcode) => {
+                        pending.push(PendingUpstreamMetric::OverflowRcode(*rcode));
+                    }
+                }
+            }
+            if pending.len() >= UPSTREAM_BATCH_FLUSH_THRESHOLD {
+                batch_to_flush = Some(std::mem::take(&mut *pending));
+            }
+        }
+        if let Some(batch) = batch_to_flush {
+            self.lock_metrics().apply_pending(batch);
+        }
+    }
+
+    fn flush_pending_upstreams(&self) {
+        let mut drained = Vec::new();
+        for shard in self.shards.iter() {
+            let mut pending = shard
+                .pending_upstreams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !pending.is_empty() {
+                drained.append(&mut *pending);
+            }
+        }
+        if !drained.is_empty() {
+            self.lock_metrics().apply_pending(drained);
+        }
+    }
+
+    fn record_metrics_lockfree(&self, observation: &TerminalObservation) {
+        let shard = &self.shards[current_shard_index()];
+        match observation.outcome {
+            QueryTerminalOutcome::SendSucceeded => {
+                shard.send_succeeded_total.fetch_add(1, Ordering::Relaxed);
+            }
+            QueryTerminalOutcome::SendFailed => {
+                shard.send_failed_total.fetch_add(1, Ordering::Relaxed);
+            }
+            QueryTerminalOutcome::Canceled => {
+                shard.canceled_total.fetch_add(1, Ordering::Relaxed);
+            }
+            QueryTerminalOutcome::NoResponse => {
+                shard.no_response_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut overflow_rcode = None;
+        if let ResponseState::Dns { rcode, .. } = &observation.response {
+            let slot = usize::from(*rcode);
+            if slot < RCODE_INLINE_SLOTS {
+                shard.rcode_totals[slot].fetch_add(1, Ordering::Relaxed);
+            } else {
+                overflow_rcode = Some(*rcode);
+            }
+        }
+        match observation.cache_status {
+            CacheStatus::Undetermined => {
+                shard
+                    .cache_undetermined_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            CacheStatus::NotApplicable => {
+                shard
+                    .cache_not_applicable_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            CacheStatus::Hit => {
+                shard.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+            }
+            CacheStatus::Miss => {
+                shard.cache_misses_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        shard.observe_duration(observation.elapsed);
+
+        let metric_attempts = observation.upstream_attempts.metric_attempts();
+        let upstream_attempts = observation.upstream_attempts.as_slice();
+        if overflow_rcode.is_some() || !metric_attempts.is_empty() || !upstream_attempts.is_empty()
+        {
+            let mut batch_to_flush = None;
+            {
+                let mut pending = shard
+                    .pending_upstreams
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(rcode) = overflow_rcode {
+                    pending.push(PendingUpstreamMetric::OverflowRcode(rcode));
+                }
+                if metric_attempts.is_empty() {
+                    for attempt in upstream_attempts {
+                        pending.push(PendingUpstreamMetric::ByName {
+                            upstream: attempt.upstream.clone(),
+                            outcome: attempt.outcome,
+                        });
+                    }
+                } else {
+                    for attempt in metric_attempts {
+                        pending.push(PendingUpstreamMetric::ByKey(*attempt));
+                    }
+                }
+                if pending.len() >= UPSTREAM_BATCH_FLUSH_THRESHOLD {
+                    batch_to_flush = Some(std::mem::take(&mut *pending));
+                }
+            }
+            if let Some(batch) = batch_to_flush {
+                self.lock_metrics().apply_pending(batch);
+            }
+        }
+
+        shard.completed_total.fetch_add(1, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -1562,162 +2261,126 @@ impl QueryObserver {
         listener_audit: bool,
         make_audit_record: impl FnOnce(TerminalObservation) -> (AuditRecord, AuditResponse),
     ) {
-        let capture_at_terminal =
-            listener_audit && self.audit_enabled.load(Ordering::SeqCst) && self.lock().capturing;
-        if capture_at_terminal {
-            let mut state = self.lock();
-            let can_retain = if state.audit_capacity == 0 {
-                true
-            } else {
-                let ring_ready = state.audit_records.len() == state.audit_capacity
-                    || state.audit_records.try_reserve(1).is_ok();
-                ring_ready && state.slowest_records.try_reserve(1).is_ok()
-            };
-            if !can_retain {
-                // Retention is best-effort at the configured fallible
-                // boundary: a recoverable variable-detail allocation failure
-                // must not lose lifetime metrics or admitted-query
-                // terminalization. Read-side recoverable projections use the
-                // explicit 500 policy; hard allocator OOM is not catchable.
-                state.metrics.record_terminal(
-                    observation.outcome,
-                    &observation.response,
-                    observation.cache_status,
-                    observation.upstream_attempts.as_slice(),
-                    observation.upstream_attempts.metric_attempts(),
-                    observation.elapsed,
-                );
-                self.decrement_in_flight();
-                return;
+        self.record_terminal_pending(observation, listener_audit, |observation| {
+            let (mut record, response) = make_audit_record(observation);
+            let qname = PendingQname::Rendered(std::mem::take(&mut record.qname));
+            PendingAuditEvent {
+                record,
+                qname,
+                response,
             }
-            state.metrics.record_terminal(
-                observation.outcome,
-                &observation.response,
-                observation.cache_status,
-                observation.upstream_attempts.as_slice(),
-                observation.upstream_attempts.metric_attempts(),
-                observation.elapsed,
-            );
-            let (record, response_details) = make_audit_record(observation);
-            self.decrement_in_flight();
-            if state.audit_capacity == 0 {
-                return;
-            }
-            let record = Arc::new(
-                state
-                    .retention
-                    .retain_with_response(record, response_details),
-            );
-            // The list stays sorted slowest first, so one binary-search insert
-            // replaces re-sorting all 300 rows on every query. The position is
-            // after equal rows, as the former push + stable sort placed it.
-            let slowest_first = |left: &RetainedAuditRecord, right: &RetainedAuditRecord| {
-                right
-                    .elapsed()
-                    .cmp(&left.elapsed())
-                    .then_with(|| right.trace_id.cmp(&left.trace_id))
-            };
-            let position = state
-                .slowest_records
-                .partition_point(|row| slowest_first(row, &record).is_le());
-            if position < SLOWEST_RECORDS {
-                state.slowest_records.insert(position, Arc::clone(&record));
-                state.slowest_records.truncate(SLOWEST_RECORDS);
-            }
-            if state.audit_records.len() == state.audit_capacity {
-                if let Some(evicted) = state.audit_records.pop_front() {
-                    state.audit_elapsed_micros = state
-                        .audit_elapsed_micros
-                        .saturating_sub(evicted.elapsed().as_micros());
-                }
-                state.evicted_total = state.evicted_total.saturating_add(1);
-            }
-            state.audit_elapsed_micros = state
-                .audit_elapsed_micros
-                .saturating_add(record.elapsed().as_micros());
-            state.audit_records.push_back(record);
-        } else {
-            let mut state = self.lock();
-            state.metrics.record_terminal(
-                observation.outcome,
-                &observation.response,
-                observation.cache_status,
-                observation.upstream_attempts.as_slice(),
-                observation.upstream_attempts.metric_attempts(),
-                observation.elapsed,
-            );
-            self.decrement_in_flight();
+        });
+    }
+
+    fn record_terminal_pending(
+        &self,
+        observation: TerminalObservation,
+        listener_audit: bool,
+        make_event: impl FnOnce(TerminalObservation) -> PendingAuditEvent,
+    ) {
+        self.record_metrics_lockfree(&observation);
+        if listener_audit
+            && self.capturing.load(Ordering::Acquire)
+            && self.audit_capacity.load(Ordering::Relaxed) > 0
+        {
+            self.ensure_audit_worker_started();
+            self.audit.enqueue(make_event(observation));
         }
     }
 
     pub(crate) fn start_capture(&self) -> bool {
-        let mut state = self.lock();
-        if !self.audit_enabled.load(Ordering::SeqCst) {
+        let _guard = self
+            .capture_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.audit_enabled.load(Ordering::Acquire) {
             return false;
         }
-        state.capturing = true;
+        self.capturing.store(true, Ordering::Release);
         true
     }
 
     pub(crate) fn stop_capture(&self) -> bool {
-        let mut state = self.lock();
-        if !self.audit_enabled.load(Ordering::SeqCst) {
+        let _guard = self
+            .capture_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.audit_enabled.load(Ordering::Acquire) {
             return false;
         }
-        state.capturing = false;
+        self.capturing.store(false, Ordering::Release);
         true
     }
 
     pub(crate) fn clear_audit(&self) {
-        let dropped = {
-            let mut state = self.lock();
-            state.audit_elapsed_micros = 0;
-            state.evicted_total = 0;
-            (
-                std::mem::take(&mut state.audit_records),
-                std::mem::take(&mut state.slowest_records),
-                std::mem::take(&mut state.retention),
-            )
-        };
-        drop(dropped);
-        crate::memory::release_free_memory();
+        {
+            let worker = self
+                .worker_handle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if worker.is_none() {
+                let dropped = {
+                    let mut store = self.audit.lock_store();
+                    store.audit_elapsed_micros = 0;
+                    store.evicted_total = 0;
+                    (
+                        std::mem::take(&mut store.audit_records),
+                        std::mem::take(&mut store.slowest_records),
+                        std::mem::take(&mut store.retention),
+                    )
+                };
+                drop(dropped);
+                crate::memory::release_free_memory();
+                return;
+            }
+        }
+        self.audit.run_op(AuditOp::Clear);
     }
 
     pub(crate) fn set_audit_capacity(&self, capacity: usize) {
-        let dropped = {
-            let mut state = self.lock();
-            state.audit_capacity = capacity;
-            state.audit_elapsed_micros = 0;
-            state.evicted_total = 0;
-            (
-                std::mem::take(&mut state.audit_records),
-                std::mem::take(&mut state.slowest_records),
-                std::mem::take(&mut state.retention),
-            )
-        };
-        drop(dropped);
-        crate::memory::release_free_memory();
+        self.audit_capacity.store(capacity, Ordering::Release);
+        {
+            let worker = self
+                .worker_handle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if worker.is_none() {
+                let dropped = {
+                    let mut store = self.audit.lock_store();
+                    store.audit_capacity = capacity;
+                    store.audit_elapsed_micros = 0;
+                    store.evicted_total = 0;
+                    (
+                        std::mem::take(&mut store.audit_records),
+                        std::mem::take(&mut store.slowest_records),
+                        std::mem::take(&mut store.retention),
+                    )
+                };
+                drop(dropped);
+                crate::memory::release_free_memory();
+                return;
+            }
+        }
+        self.audit.run_op(AuditOp::SetCapacity(capacity));
     }
 
     pub(crate) fn audit_capacity(&self) -> usize {
-        self.lock().audit_capacity
+        self.audit_capacity.load(Ordering::Acquire)
     }
 
     pub(crate) fn is_capturing(&self) -> bool {
-        self.lock().capturing
+        self.capturing.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
     fn audit_capturing(&self) -> bool {
-        self.lock().capturing
+        self.capturing.load(Ordering::Acquire)
     }
 
-    fn decrement_in_flight(&self) {
-        self.in_flight
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                current.checked_sub(1)
-            })
-            .expect("terminal query must have a matching admission");
+    #[cfg(test)]
+    fn audit_ring_capacity(&self) -> usize {
+        self.audit.sync();
+        self.audit.lock_store().audit_records.capacity()
     }
 
     #[cfg(test)]
@@ -1739,22 +2402,27 @@ impl QueryObserver {
         question: &atomdns_dns_core::QuestionInfo,
         cancellation: TransportCancellation,
     ) -> Result<AdmittedQueryGuard, AdmissionError> {
-        let enabled = listener_audit && self.audit_enabled.load(Ordering::SeqCst);
+        let enabled = listener_audit && self.audit_enabled.load(Ordering::Relaxed);
         let admitted_at = Instant::now();
-        let trace_id = self.request_ids.allocate()?;
         // A running diagnostic capture traces the queries of audit listeners even while
         // the audit collection itself is off, as the reference's trace mark does.
         let traced = listener_audit && crate::capture::hint();
-        let audit_context = (enabled || traced).then(|| AuditContext {
-            timestamp: self.audit_clock.now(),
-            client_addr,
-            transport,
-            qname: render_qname(&question.qname_wire),
-            qtype: question.qtype,
-            qclass: question.qclass,
-            trace_id,
-        });
-        let mut execution_checkpoint = Box::new(ExecutionCheckpoint::new(enabled || traced));
+        let need_context = enabled || traced;
+        let audit_context = if need_context {
+            let trace_id = self.request_ids.allocate_fast()?;
+            Some(AuditContext {
+                timestamp: self.audit_clock.now(),
+                client_addr,
+                transport,
+                qname: PendingQname::from_wire(&question.qname_wire),
+                qtype: question.qtype,
+                qclass: question.qclass,
+                trace_id,
+            })
+        } else {
+            None
+        };
+        let mut execution_checkpoint = ExecutionCheckpoint::new(need_context);
         if let Some(context) = audit_context.as_ref().filter(|_| traced) {
             let trace_id = context.trace_id.to_string();
             execution_checkpoint.capture_trace_id = Some(Rc::from(trace_id.as_str()));
@@ -1768,6 +2436,7 @@ impl QueryObserver {
             audit: enabled,
             cancellation,
             execution_checkpoint,
+            completed_observation: None,
             finalized: false,
         })
     }
@@ -1789,9 +2458,14 @@ impl QueryObserver {
             .listeners
             .iter()
             .any(|listener| listener.enable_audit)
-            && !self.audit_enabled.swap(true, Ordering::SeqCst)
         {
-            self.lock().capturing = true;
+            let _guard = self
+                .capture_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !self.audit_enabled.swap(true, Ordering::AcqRel) {
+                self.capturing.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -1799,24 +2473,19 @@ impl QueryObserver {
         &self,
         config: &crate::config::CompiledConfig,
     ) -> Vec<String> {
-        let mut state = self.lock();
+        let mut metrics = self.lock_metrics();
         let mut added = Vec::new();
         for invocation in &config.forward_invocations {
             let definition = &config.forward_definitions[invocation.definition];
             for &entry in &invocation.entries {
                 let identity = &definition.entries[entry].identity;
-                if !state
-                    .metrics
-                    .forward_attempts_by_upstream
-                    .contains_key(identity)
-                {
+                if !metrics.forward_attempts_by_upstream.contains_key(identity) {
                     added.push(identity.clone());
-                    state
-                        .metrics
+                    metrics
                         .forward_attempts_by_upstream
                         .insert(identity.clone(), UpstreamAttemptMetricsSnapshot::default());
                 }
-                state.metrics.metric_identities.insert(
+                metrics.metric_identities.insert(
                     (config.generation, invocation.executable, entry),
                     Arc::from(identity.as_str()),
                 );
@@ -1827,81 +2496,186 @@ impl QueryObserver {
 
     pub(crate) fn discard_generation(&self, generation: u64, added: &[String]) {
         self.retire_generation(generation);
-        let mut state = self.lock();
+        let mut metrics = self.lock_metrics();
         for identity in added {
-            if !state
-                .metrics
+            if !metrics
                 .metric_identities
                 .values()
                 .any(|value| value.as_ref() == identity)
-                && state.metrics.forward_attempts_by_upstream.get(identity)
+                && metrics.forward_attempts_by_upstream.get(identity)
                     == Some(&UpstreamAttemptMetricsSnapshot::default())
             {
-                state.metrics.forward_attempts_by_upstream.remove(identity);
+                metrics.forward_attempts_by_upstream.remove(identity);
             }
         }
     }
 
     pub(crate) fn retire_generation(&self, generation: u64) {
-        self.lock()
-            .metrics
+        self.flush_pending_upstreams();
+        self.lock_metrics()
             .metric_identities
             .retain(|(owner, _, _), _| *owner != generation);
     }
 
     pub(crate) fn record_background_attempts(&self, attempts: &UpstreamAttemptList) {
-        let mut state = self.lock();
-        for attempt in attempts.metric_attempts() {
-            state.metrics.record_metric_key(attempt);
+        let metric_attempts = attempts.metric_attempts();
+        if metric_attempts.is_empty() {
+            return;
         }
+        let shard = &self.shards[current_shard_index()];
+        let items: Vec<PendingUpstreamMetric> = metric_attempts
+            .iter()
+            .copied()
+            .map(PendingUpstreamMetric::ByKey)
+            .collect();
+        self.push_pending_upstreams(shard, &items);
     }
 
     pub(crate) fn metrics_snapshot(&self) -> MetricsSnapshot {
-        let state = self.lock();
-        state
-            .metrics
-            .snapshot(self.in_flight.load(Ordering::SeqCst))
+        // Read completed_total (Acquire) before admitted_total (Acquire) so
+        // cross-shard admission -> completion never underflows in_flight, and
+        // detail counters + pending upstream batches written before Release
+        // completed_total are guaranteed visible below.
+        let mut completed_total = 0_u64;
+        for shard in self.shards.iter() {
+            completed_total =
+                completed_total.saturating_add(shard.completed_total.load(Ordering::Acquire));
+        }
+        let mut admitted_sum = 0_u64;
+        for shard in self.shards.iter() {
+            admitted_sum =
+                admitted_sum.saturating_add(shard.admitted_total.load(Ordering::Acquire));
+        }
+        let in_flight = admitted_sum.saturating_sub(completed_total);
+
+        let mut malformed_total = 0_u64;
+        let mut send_succeeded_total = 0_u64;
+        let mut send_failed_total = 0_u64;
+        let mut canceled_total = 0_u64;
+        let mut no_response_total = 0_u64;
+        let mut cache_hits_total = 0_u64;
+        let mut cache_misses_total = 0_u64;
+        let mut cache_not_applicable_total = 0_u64;
+        let mut cache_undetermined_total = 0_u64;
+        let mut inline_rcodes = [0_u64; RCODE_INLINE_SLOTS];
+        let mut duration_buckets = [0_u64; DURATION_HISTOGRAM_BUCKET_COUNT];
+        let mut duration_count = 0_u64;
+        let mut duration_sum_micros = 0_u128;
+
+        for shard in self.shards.iter() {
+            malformed_total =
+                malformed_total.saturating_add(shard.malformed_total.load(Ordering::Relaxed));
+            send_succeeded_total = send_succeeded_total
+                .saturating_add(shard.send_succeeded_total.load(Ordering::Relaxed));
+            send_failed_total =
+                send_failed_total.saturating_add(shard.send_failed_total.load(Ordering::Relaxed));
+            canceled_total =
+                canceled_total.saturating_add(shard.canceled_total.load(Ordering::Relaxed));
+            no_response_total =
+                no_response_total.saturating_add(shard.no_response_total.load(Ordering::Relaxed));
+            cache_hits_total =
+                cache_hits_total.saturating_add(shard.cache_hits_total.load(Ordering::Relaxed));
+            cache_misses_total =
+                cache_misses_total.saturating_add(shard.cache_misses_total.load(Ordering::Relaxed));
+            cache_not_applicable_total = cache_not_applicable_total
+                .saturating_add(shard.cache_not_applicable_total.load(Ordering::Relaxed));
+            cache_undetermined_total = cache_undetermined_total
+                .saturating_add(shard.cache_undetermined_total.load(Ordering::Relaxed));
+            for (slot, counter) in inline_rcodes.iter_mut().zip(shard.rcode_totals.iter()) {
+                *slot = slot.saturating_add(counter.load(Ordering::Relaxed));
+            }
+            for (slot, counter) in duration_buckets
+                .iter_mut()
+                .zip(shard.duration_buckets.iter())
+            {
+                *slot = slot.saturating_add(counter.load(Ordering::Relaxed));
+            }
+            duration_count =
+                duration_count.saturating_add(shard.duration_count.load(Ordering::Relaxed));
+            let lo = u128::from(shard.duration_sum_micros_lo.load(Ordering::Relaxed));
+            let hi = u128::from(shard.duration_sum_micros_hi.load(Ordering::Relaxed));
+            duration_sum_micros = duration_sum_micros
+                .saturating_add(lo)
+                .saturating_add(hi << 64);
+        }
+
+        self.flush_pending_upstreams();
+        let metrics = self.lock_metrics();
+        let mut response_code_totals = metrics.response_code_overflow.clone();
+        for (rcode, count) in inline_rcodes.into_iter().enumerate() {
+            if count > 0 {
+                let code = u16::try_from(rcode).expect("inline rcode fits u16");
+                response_code_totals.insert(code, count);
+            }
+        }
+        MetricsSnapshot {
+            admitted_total: completed_total.saturating_add(in_flight),
+            completed_total,
+            in_flight,
+            malformed_total,
+            send_succeeded_total,
+            send_failed_total,
+            canceled_total,
+            no_response_total,
+            response_code_totals,
+            cache_hits_total,
+            cache_misses_total,
+            cache_not_applicable_total,
+            cache_undetermined_total,
+            forward_attempts_by_upstream: metrics.forward_attempts_by_upstream.clone(),
+            unknown_forward_attempts_total: metrics.unknown_forward_attempts_total,
+            duration: build_duration_histogram_snapshot(
+                &duration_buckets,
+                duration_count,
+                duration_sum_micros,
+            ),
+        }
     }
 
     pub(crate) fn audit_snapshot(&self) -> AuditSnapshot {
-        let state = self.lock();
+        self.audit.sync();
+        let store = self.audit.lock_store();
         AuditSnapshot {
-            records: state
+            records: store
                 .audit_records
                 .iter()
                 .map(|record| record.expand())
                 .collect(),
-            evicted_total: state.evicted_total,
+            evicted_total: store.evicted_total,
         }
     }
 
     pub(crate) fn audit_read_snapshot(&self) -> Result<AuditReadSnapshot, ()> {
-        let state = self.lock();
+        self.audit.sync();
+        let store = self.audit.lock_store();
         let mut records = Vec::new();
         records
-            .try_reserve(state.audit_records.len())
+            .try_reserve(store.audit_records.len())
             .map_err(|_| ())?;
-        records.extend(state.audit_records.iter().cloned());
+        records.extend(store.audit_records.iter().cloned());
         let mut slowest = Vec::new();
         slowest
-            .try_reserve(state.slowest_records.len())
+            .try_reserve(store.slowest_records.len())
             .map_err(|_| ())?;
-        slowest.extend(state.slowest_records.iter().cloned());
+        slowest.extend(store.slowest_records.iter().cloned());
         Ok(AuditReadSnapshot { records, slowest })
     }
 
     pub(crate) fn audit_stats_snapshot(&self) -> AuditStatsSnapshot {
-        let state = self.lock();
+        self.audit.sync();
+        let store = self.audit.lock_store();
         AuditStatsSnapshot {
-            total_queries: state.audit_records.len(),
-            elapsed_micros: state.audit_elapsed_micros,
+            total_queries: store.audit_records.len(),
+            elapsed_micros: store.audit_elapsed_micros,
         }
     }
 
     pub(crate) fn audit_timing_snapshot(&self) -> Vec<AuditTimingSnapshot> {
+        self.audit.sync();
         // One coherent ring generation. Timings are a read-side projection,
         // rather than a second permanently retained copy of every row.
-        self.lock()
+        self.audit
+            .lock_store()
             .audit_records
             .iter()
             .map(|record| AuditTimingSnapshot {
@@ -1911,10 +2685,10 @@ impl QueryObserver {
             .collect()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ObserverState> {
-        self.state
+    fn lock_metrics(&self) -> std::sync::MutexGuard<'_, MetricsState> {
+        self.metrics_state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -1922,7 +2696,7 @@ struct AuditContext {
     timestamp: SystemTime,
     client_addr: SocketAddr,
     transport: QueryTransport,
-    qname: String,
+    qname: PendingQname,
     qtype: u16,
     qclass: u16,
     trace_id: TraceId,
@@ -1939,7 +2713,8 @@ pub(crate) struct AdmittedQueryGuard {
     /// only for a diagnostic capture).
     audit: bool,
     cancellation: TransportCancellation,
-    execution_checkpoint: Box<ExecutionCheckpoint>,
+    execution_checkpoint: ExecutionCheckpoint,
+    completed_observation: Option<TerminalObservation>,
     finalized: bool,
 }
 
@@ -1955,12 +2730,11 @@ impl AdmittedQueryGuard {
     }
 
     pub(crate) fn capture_execution(&mut self, observation: TerminalObservation) {
-        self.execution_checkpoint.completed_observation = Some(observation);
+        self.completed_observation = Some(observation);
     }
 
     pub(crate) fn finish(mut self, outcome: QueryTerminalOutcome) {
         let mut observation = self
-            .execution_checkpoint
             .completed_observation
             .take()
             .expect("terminal query must carry completed execution facts");
@@ -1979,7 +2753,7 @@ impl AdmittedQueryGuard {
         }
         let enabled = self.audit;
         self.observer
-            .record_terminal_on_listener(observation, enabled, |observation| {
+            .record_terminal_pending(observation, enabled, |observation| {
                 let context = audit_context.expect("audit context exists when capture is enabled");
                 let derived_final_upstream = match &observation.response {
                     ResponseState::Dns {
@@ -1989,13 +2763,13 @@ impl AdmittedQueryGuard {
                     ResponseState::Dns { .. } | ResponseState::NoResponse => None,
                 };
                 let final_upstream = observation.final_upstream.or(derived_final_upstream);
-                let response_details = observation.response_details;
-                (
-                    AuditRecord {
+                let response = observation.response_details;
+                PendingAuditEvent {
+                    record: AuditRecord {
                         timestamp: context.timestamp,
                         client_addr: context.client_addr,
                         transport: context.transport,
-                        qname: context.qname,
+                        qname: String::new(),
                         qtype: context.qtype,
                         qclass: context.qclass,
                         trace_id: context.trace_id,
@@ -2016,8 +2790,9 @@ impl AdmittedQueryGuard {
                         upstream_diagnostics: observation.upstream_diagnostics,
                         failure_provenance: observation.failure_provenance,
                     },
-                    response_details,
-                )
+                    qname: context.qname,
+                    response,
+                }
             });
     }
 }
@@ -2031,17 +2806,13 @@ impl Drop for AdmittedQueryGuard {
             } else {
                 QueryTerminalOutcome::NoResponse
             };
-            let mut observation = self
-                .execution_checkpoint
-                .completed_observation
-                .take()
-                .unwrap_or_else(|| {
-                    self.execution_checkpoint.terminal_observation(
-                        outcome,
-                        canceled,
-                        self.admitted_at.elapsed(),
-                    )
-                });
+            let mut observation = self.completed_observation.take().unwrap_or_else(|| {
+                self.execution_checkpoint.terminal_observation(
+                    outcome,
+                    canceled,
+                    self.admitted_at.elapsed(),
+                )
+            });
             observation.outcome = outcome;
             observation.elapsed = self.admitted_at.elapsed();
             self.record(observation);
@@ -2103,6 +2874,7 @@ fn capture_query_line(context: &AuditContext, observation: &TerminalObservation)
     use crate::capture::Field;
     let trace_id = context.trace_id.to_string();
     let client = context.client_addr.to_string();
+    let qname = context.qname.render_string();
     let transport = format!("{:?}", context.transport).to_lowercase();
     let outcome = format!("{:?}", observation.outcome);
     let cache = format!("{:?}", observation.cache_status).to_lowercase();
@@ -2116,7 +2888,7 @@ fn capture_query_line(context: &AuditContext, observation: &TerminalObservation)
         .or(observation.selected_upstream.as_deref());
     let mut fields = vec![
         ("trace_id", Field::Str(&trace_id)),
-        ("domain", Field::Str(context.qname.trim_end_matches('.'))),
+        ("domain", Field::Str(qname.trim_end_matches('.'))),
         ("qtype", Field::Uint(u64::from(context.qtype))),
         ("client", Field::Str(&client)),
         ("transport", Field::Str(&transport)),
@@ -2579,6 +3351,13 @@ mod tests {
             (vec![1, b'a', 1, b'b', 0], "a.b."),
             (vec![4, b'.', b'\\', 0, 255, 0], "\\.\\\\\\000\\255."),
         ] {
+            let rendered = super::render_qname(&wire);
+            assert_eq!(rendered, expected);
+            assert_eq!(
+                rendered.capacity(),
+                expected.len(),
+                "reserve only final output"
+            );
             let question = atomdns_dns_core::QuestionInfo {
                 qname_wire: wire,
                 qtype: 1,
@@ -2590,9 +3369,13 @@ mod tests {
                 &question,
                 TransportCancellation::new(),
             );
-            let name = &guard.audit_context.as_ref().expect("audit enabled").qname;
+            let name = guard
+                .audit_context
+                .as_ref()
+                .expect("audit enabled")
+                .qname
+                .render_string();
             assert_eq!(name, expected);
-            assert_eq!(name.capacity(), expected.len(), "reserve only final output");
             drop(guard);
         }
         assert_eq!(observer.metrics_snapshot().completed_total, 3);
@@ -2628,16 +3411,13 @@ mod tests {
     #[test]
     fn audit_ring_reserves_a_bounded_initial_capacity_only_when_enabled() {
         let enabled = observer(true, 100_000);
-        assert_eq!(
-            enabled.lock().audit_records.capacity(),
-            INITIAL_AUDIT_RECORD_CAPACITY
-        );
+        assert_eq!(enabled.audit_ring_capacity(), INITIAL_AUDIT_RECORD_CAPACITY);
 
         let small = observer(true, 2);
-        assert_eq!(small.lock().audit_records.capacity(), 2);
+        assert_eq!(small.audit_ring_capacity(), 2);
 
         let disabled = observer(false, 100_000);
-        assert_eq!(disabled.lock().audit_records.capacity(), 0);
+        assert_eq!(disabled.audit_ring_capacity(), 0);
     }
 
     #[test]
@@ -3145,5 +3925,128 @@ mod tests {
     fn observer_is_send_and_sync_for_a_future_multicore_host() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<QueryObserver>();
+    }
+
+    #[test]
+    fn sharded_metrics_aggregate_concurrent_threads_and_overflow_rcodes() {
+        let observer = std::sync::Arc::new(observer(false, 8));
+        let threads: Vec<_> = (0..6)
+            .map(|worker| {
+                let observer = std::sync::Arc::clone(&observer);
+                std::thread::spawn(move || {
+                    for index in 0..200_u64 {
+                        observer.admit_query();
+                        let rcode = if index % 50 == 0 { 23 } else { (index % 4) as u16 };
+                        let mut event = observation(Duration::from_micros(100 + index));
+                        event.response = ResponseState::Dns {
+                            rcode,
+                            source: ResponseSource::Upstream("route-a".into()),
+                        };
+                        if worker % 2 == 0 {
+                            event.cache_status = CacheStatus::Hit;
+                            event.upstream_attempts = UpstreamAttemptList::default();
+                        }
+                        observer.record_terminal(event, |_| {
+                            unreachable!("disabled audit must not build record")
+                        });
+                    }
+                    observer.record_malformed();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let metrics = observer.metrics_snapshot();
+        assert_eq!(metrics.admitted_total, 1_200);
+        assert_eq!(metrics.completed_total, 1_200);
+        assert_eq!(metrics.in_flight, 0);
+        assert_eq!(metrics.malformed_total, 6);
+        assert_eq!(metrics.cache_hits_total, 600);
+        assert_eq!(metrics.cache_misses_total, 600);
+        assert_eq!(metrics.response_code_totals.get(&23), Some(&24));
+        assert_eq!(
+            metrics
+                .forward_attempts_by_upstream
+                .get("route-a")
+                .expect("route-a")
+                .attempts_total,
+            600
+        );
+        assert_eq!(metrics.duration.count, 1_200);
+        assert!(observer.worker_handle.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn fast_trace_id_batches_isolate_observers_and_respect_exhaustion() {
+        let first = NativeRequestIdAllocator::from_nonce([0xaa; 16]);
+        let second = NativeRequestIdAllocator::from_nonce([0xbb; 16]);
+        let a1 = first.allocate_fast().expect("first #1");
+        let b1 = second.allocate_fast().expect("second #1");
+        let a2 = first.allocate_fast().expect("first #2");
+        assert_eq!(
+            a1.to_string(),
+            "n-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-0000000000000001"
+        );
+        assert_eq!(
+            b1.to_string(),
+            "n-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-0000000000000001"
+        );
+        // Switching observers refilled cleanly without colliding with `second`.
+        assert_ne!(a1, a2);
+
+        let exhausted = NativeRequestIdAllocator::from_nonce([0xcc; 16]);
+        exhausted
+            .next
+            .store(MAX_NATIVE_REQUEST_ID - 1, Ordering::Relaxed);
+        assert_eq!(
+            exhausted.allocate_fast().expect("max - 1"),
+            TraceId::Native {
+                nonce: u128::from_be_bytes([0xcc; 16]),
+                counter: MAX_NATIVE_REQUEST_ID - 1,
+            }
+        );
+        assert_eq!(
+            exhausted.allocate_fast().expect("max"),
+            TraceId::Native {
+                nonce: u128::from_be_bytes([0xcc; 16]),
+                counter: MAX_NATIVE_REQUEST_ID,
+            }
+        );
+        assert!(exhausted.allocate_fast().is_err());
+    }
+
+    #[test]
+    fn async_audit_worker_handles_long_wire_qnames_and_linearizes_clear() {
+        let observer = std::sync::Arc::new(observer(true, 16));
+        let mut long_wire = Vec::new();
+        for _ in 0..6 {
+            long_wire.push(12);
+            long_wire.extend_from_slice(b"abcdefghijkl");
+        }
+        long_wire.push(0);
+        assert!(long_wire.len() > super::INLINE_QNAME_WIRE_CAP);
+
+        let question = atomdns_dns_core::QuestionInfo {
+            qname_wire: long_wire.clone(),
+            qtype: 1,
+            qclass: 1,
+        };
+        let guard = observer.admit(
+            "192.0.2.77:53000".parse().expect("client"),
+            QueryTransport::Udp,
+            &question,
+            TransportCancellation::new(),
+        );
+        drop(guard);
+
+        let snapshot = observer.audit_snapshot();
+        assert_eq!(snapshot.records.len(), 1);
+        assert_eq!(snapshot.records[0].qname, super::render_qname(&long_wire));
+        assert!(observer.worker_handle.lock().unwrap().is_some());
+
+        observer.clear_audit();
+        assert!(observer.audit_snapshot().records.is_empty());
+        assert_eq!(observer.audit_stats_snapshot().total_queries, 0);
     }
 }
