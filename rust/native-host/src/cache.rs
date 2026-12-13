@@ -305,7 +305,102 @@ impl NativeCacheAdapter {
             key,
             question,
             generation: self.owner.generation.get(),
+            flight: None,
         }))
+    }
+
+    /// Single-pass cache lookup with optional miss singleflight admission.
+    ///
+    /// Computes the cache key at most once for both hit and miss paths. When
+    /// `allow_singleflight` is true and another request is already resolving
+    /// the same `(cache, key)`, returns [`CacheLookupOrFlight::Follower`] so
+    /// concurrent misses coalesce into a single upstream resolution.
+    pub(crate) fn lookup_or_begin_flight(
+        &self,
+        query: &[u8],
+        foreground: bool,
+        allow_lazy: bool,
+        allow_singleflight: bool,
+    ) -> Result<CacheLookupOrFlight, CacheAdapterError> {
+        if foreground {
+            self.owner
+                .queries
+                .set(self.owner.queries.get().saturating_add(1));
+        }
+        if self.owner.failed.get() {
+            return Err(CacheAdapterError::Closed);
+        }
+        let Some((key, header, question)) = query_key_question(query, self.enable_ecs)? else {
+            return Ok(CacheLookupOrFlight::Bypass);
+        };
+        let now = self.clock.now_seconds()?;
+        if let Some(lookup) = self.cache.lookup(&key, now)? {
+            if lookup.state == atomdns_cache_core::LookupState::Fresh || allow_lazy {
+                if foreground {
+                    self.owner.hits.set(self.owner.hits.get().saturating_add(1));
+                    if lookup.state == atomdns_cache_core::LookupState::Lazy {
+                        self.owner
+                            .lazy_hits
+                            .set(self.owner.lazy_hits.get().saturating_add(1));
+                    }
+                }
+                let mut response = lookup.response;
+                patch_response_id_ra_in_place(&mut response, header.id)
+                    .map_err(|_| CacheAdapterError::InvalidQuery)?;
+                return Ok(CacheLookupOrFlight::Hit(CacheHit {
+                    origin: lookup
+                        .attachment
+                        .as_ref()
+                        .and_then(|attachment| {
+                            attachment.downcast_ref::<atomdns_sequence_core::ResponseOrigin>()
+                        })
+                        .cloned(),
+                    response,
+                    domain_set: String::from_utf8(lookup.domain_set)
+                        .map_err(|_| CacheAdapterError::InvalidQuery)?,
+                    state: lookup.state,
+                }));
+            }
+        }
+        let flight = if allow_singleflight
+            && !self.owner.stopped.get()
+            && !self.owner.failed.get()
+            && !self.owner.blocked.get()
+        {
+            match self.owner.inflight.acquire(&key) {
+                AcquireFlight::Leader(guard) => Some(guard),
+                AcquireFlight::Follower(waiter) => {
+                    return Ok(CacheLookupOrFlight::Follower(waiter));
+                }
+            }
+        } else {
+            None
+        };
+        Ok(CacheLookupOrFlight::Leader(PendingStore {
+            adapter: self.clone(),
+            key,
+            question,
+            generation: self.owner.generation.get(),
+            flight,
+        }))
+    }
+
+    pub(crate) fn record_coalesced_hit(&self, lazy: bool) {
+        self.owner.hits.set(self.owner.hits.get().saturating_add(1));
+        if lazy {
+            self.owner
+                .lazy_hits
+                .set(self.owner.lazy_hits.get().saturating_add(1));
+        }
+    }
+
+    pub(crate) fn owner_id(&self) -> usize {
+        Rc::as_ptr(&self.owner) as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inflight_len(&self) -> usize {
+        self.owner.inflight.len()
     }
 
     /// Admits an owner-owned refresh without waiting or queueing. A follower
@@ -360,6 +455,7 @@ impl NativeCacheAdapter {
 
     pub fn stop_admission(&self) {
         self.owner.stopped.set(true);
+        self.owner.inflight.abandon_all();
     }
 
     pub async fn stop_refreshes(&self) -> Result<(), CacheAdapterError> {
@@ -559,6 +655,7 @@ impl NativeCacheAdapter {
                 }
                 // All recoverable operations precede rename. No await/error follows this commit.
                 self.cache.flush();
+                self.owner.inflight.abandon_all();
                 self.owner.generation.set(generation);
                 self.owner.revision.set(revision);
                 if self.dump_file.is_some() {
@@ -772,6 +869,202 @@ impl Drop for PreparedPeriodic {
     }
 }
 
+const INFLIGHT_SHARDS: usize = 64;
+
+fn inflight_shard_index(key: &[u8]) -> usize {
+    let mut hash: usize = 2_166_136_261;
+    for &byte in key {
+        hash ^= usize::from(byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    hash & (INFLIGHT_SHARDS - 1)
+}
+
+pub(crate) struct FlightHit {
+    pub(crate) wire: Vec<u8>,
+    pub(crate) domain_set: String,
+    pub(crate) origin: Option<atomdns_sequence_core::ResponseOrigin>,
+}
+
+#[derive(Clone)]
+pub(crate) enum FlightOutcome {
+    Cached(Arc<FlightHit>),
+    Uncacheable,
+    Abandoned,
+}
+
+pub(crate) struct FlightWaiter {
+    rx: tokio::sync::watch::Receiver<Option<FlightOutcome>>,
+}
+
+impl FlightWaiter {
+    pub(crate) async fn wait(&mut self) -> FlightOutcome {
+        if let Some(outcome) = self.rx.borrow().clone() {
+            return outcome;
+        }
+        loop {
+            if self.rx.changed().await.is_err() {
+                return FlightOutcome::Abandoned;
+            }
+            if let Some(outcome) = self.rx.borrow_and_update().clone() {
+                return outcome;
+            }
+        }
+    }
+}
+
+pub(crate) enum CacheLookupOrFlight {
+    Hit(CacheHit),
+    Leader(PendingStore),
+    Follower(FlightWaiter),
+    Bypass,
+}
+
+struct InflightEntry {
+    flight_id: u64,
+    /// Lazily created only when the first follower joins so unique misses
+    /// allocate zero channels and perform zero wakeups.
+    tx: Option<tokio::sync::watch::Sender<Option<FlightOutcome>>>,
+}
+
+enum AcquireFlight {
+    Leader(FlightLeaderGuard),
+    Follower(FlightWaiter),
+}
+
+struct InflightTable {
+    shards: [std::sync::Mutex<std::collections::HashMap<Vec<u8>, InflightEntry>>; INFLIGHT_SHARDS],
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+impl InflightTable {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| std::sync::Mutex::new(std::collections::HashMap::new())),
+            next_id: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>, key: &[u8]) -> AcquireFlight {
+        let idx = inflight_shard_index(key);
+        let mut shard = self.shards[idx]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = shard.get_mut(key) {
+            let tx = entry
+                .tx
+                .get_or_insert_with(|| tokio::sync::watch::channel(None).0);
+            return AcquireFlight::Follower(FlightWaiter { rx: tx.subscribe() });
+        }
+        let flight_id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let owned_key = key.to_vec();
+        shard.insert(
+            owned_key.clone(),
+            InflightEntry {
+                flight_id,
+                tx: None,
+            },
+        );
+        AcquireFlight::Leader(FlightLeaderGuard {
+            table: Arc::clone(self),
+            key: owned_key,
+            flight_id,
+            finished: false,
+        })
+    }
+
+    fn remove_entry(
+        &self,
+        key: &[u8],
+        flight_id: u64,
+    ) -> Option<tokio::sync::watch::Sender<Option<FlightOutcome>>> {
+        let idx = inflight_shard_index(key);
+        let mut shard = self.shards[idx]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shard.get(key).is_some_and(|entry| entry.flight_id == flight_id) {
+            shard.remove(key).and_then(|entry| entry.tx)
+        } else {
+            None
+        }
+    }
+
+    fn abandon_all(&self) {
+        let mut senders = Vec::new();
+        for shard in &self.shards {
+            let mut guard = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (_, entry) in guard.drain() {
+                if let Some(tx) = entry.tx {
+                    senders.push(tx);
+                }
+            }
+        }
+        for tx in senders {
+            let _ = tx.send(Some(FlightOutcome::Abandoned));
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| {
+                shard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len()
+            })
+            .sum()
+    }
+}
+
+struct FlightLeaderGuard {
+    table: Arc<InflightTable>,
+    key: Vec<u8>,
+    flight_id: u64,
+    finished: bool,
+}
+
+impl FlightLeaderGuard {
+    fn finish_cached(
+        mut self,
+        wire: Vec<u8>,
+        domain_set: &str,
+        origin: Option<atomdns_sequence_core::ResponseOrigin>,
+    ) {
+        self.finished = true;
+        if let Some(tx) = self.table.remove_entry(&self.key, self.flight_id) {
+            let hit = Arc::new(FlightHit {
+                wire,
+                domain_set: domain_set.to_owned(),
+                origin,
+            });
+            let _ = tx.send(Some(FlightOutcome::Cached(hit)));
+        }
+    }
+
+    fn finish_with(mut self, outcome: FlightOutcome) {
+        self.finished = true;
+        if let Some(tx) = self.table.remove_entry(&self.key, self.flight_id) {
+            let _ = tx.send(Some(outcome));
+        }
+    }
+}
+
+impl Drop for FlightLeaderGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let Some(tx) = self.table.remove_entry(&self.key, self.flight_id) {
+                let _ = tx.send(Some(FlightOutcome::Abandoned));
+            }
+        }
+    }
+}
+
 struct CacheOwner {
     generation: Cell<u64>,
     revision: Cell<u64>,
@@ -791,6 +1084,7 @@ struct CacheOwner {
     cancellation: TransportCancellation,
     host_shutdown: RefCell<Option<TransportCancellation>>,
     active: RefCell<BTreeSet<Vec<u8>>>,
+    inflight: Arc<InflightTable>,
     tasks: RefCell<tokio::task::JoinSet<()>>,
     interrupted_refresh_joins: RefCell<Vec<tokio::task::JoinSet<()>>>,
 }
@@ -837,6 +1131,7 @@ impl CacheOwner {
             cancellation: TransportCancellation::new(),
             host_shutdown: RefCell::new(None),
             active: RefCell::new(BTreeSet::new()),
+            inflight: Arc::new(InflightTable::new()),
             tasks: RefCell::new(tokio::task::JoinSet::new()),
             interrupted_refresh_joins: RefCell::new(Vec::new()),
         }
@@ -1229,9 +1524,24 @@ pub struct PendingStore {
     key: Vec<u8>,
     question: ResponseQuestion,
     generation: u64,
+    flight: Option<FlightLeaderGuard>,
 }
 
 impl PendingStore {
+    pub(crate) fn same_owner(&self, adapter: &NativeCacheAdapter) -> bool {
+        Rc::ptr_eq(&self.adapter.owner, &adapter.owner)
+    }
+
+    pub(crate) fn owner_id(&self) -> usize {
+        self.adapter.owner_id()
+    }
+
+    fn finish_uncacheable(&mut self) {
+        if let Some(flight) = self.flight.take() {
+            flight.finish_with(FlightOutcome::Uncacheable);
+        }
+    }
+
     /// Validates and publishes one successful upstream response. Consuming the
     /// token makes duplicate publication impossible at the API boundary.
     pub fn publish(self, response: &[u8]) -> Result<bool, CacheAdapterError> {
@@ -1247,7 +1557,7 @@ impl PendingStore {
     }
 
     pub(crate) fn publish_with_origin(
-        self,
+        mut self,
         response: &[u8],
         domain_set: &str,
         origin: Option<atomdns_sequence_core::ResponseOrigin>,
@@ -1267,9 +1577,11 @@ impl PendingStore {
             .checked_add(1)
             .ok_or(CacheAdapterError::ExpiryOverflow)?;
         let Some(metadata) = response_metadata(response) else {
+            self.finish_uncacheable();
             return Ok(false);
         };
         if !eligible_response(&metadata, &self.question) || validate_response(response).is_err() {
+            self.finish_uncacheable();
             return Ok(false);
         }
         let addresses = atomdns_dns_core::observe_answer_addresses(response)?;
@@ -1277,6 +1589,7 @@ impl PendingStore {
             .iter()
             .any(|ip| self.adapter.exclusions.contains(*ip))
         {
+            self.finish_uncacheable();
             return Ok(false);
         }
         // Decode/re-encode when removing OPT: names and known name-bearing RDATA
@@ -1284,19 +1597,26 @@ impl PendingStore {
         let clean = if metadata.has_opt {
             let mut message = match Message::from_vec(response) {
                 Ok(msg) => msg,
-                Err(_) => return Ok(false),
+                Err(_) => {
+                    self.finish_uncacheable();
+                    return Ok(false);
+                }
             };
             if message
                 .extensions()
                 .as_ref()
                 .is_some_and(|edns| edns.version() != 0 || edns.rcode_high() != 0)
             {
+                self.finish_uncacheable();
                 return Ok(false);
             }
             *message.extensions_mut() = None;
             match message.to_vec() {
                 Ok(wire) => wire,
-                Err(_) => return Ok(false),
+                Err(_) => {
+                    self.finish_uncacheable();
+                    return Ok(false);
+                }
             }
         } else {
             response.to_vec()
@@ -1327,9 +1647,12 @@ impl PendingStore {
                 add(stored_at, cache_ttl)?,
             ],
             Some([wall, add(wall, retention)?, add(wall, cache_ttl)?]),
-            origin.map(shared_origin_attachment),
+            origin.clone().map(shared_origin_attachment),
         )?;
         self.adapter.owner.revision.set(next_revision);
+        if let Some(flight) = self.flight.take() {
+            flight.finish_cached(clean, domain_set, origin);
+        }
         Ok(true)
     }
 }
@@ -1969,6 +2292,163 @@ mod persistence_tests {
             assert!(failures.contains("cache 0:"));
             assert!(failures.contains("cache 1:"));
             std::fs::remove_file(path).unwrap();
+        });
+    }
+
+    #[test]
+    fn singleflight_coalesces_concurrent_misses_and_cleans_up_inflight() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let cache = NativeCacheAdapter::for_test(CacheTestClock::new(1000)).unwrap();
+            let (query, response) = query_response();
+
+            let leader = match cache
+                .lookup_or_begin_flight(&query, true, false, true)
+                .unwrap()
+            {
+                CacheLookupOrFlight::Leader(token) => token,
+                _ => panic!("first cold miss must become leader"),
+            };
+            assert_eq!(cache.inflight_len(), 1);
+
+            let mut waiters = Vec::new();
+            for _ in 0..31 {
+                match cache
+                    .lookup_or_begin_flight(&query, true, false, true)
+                    .unwrap()
+                {
+                    CacheLookupOrFlight::Follower(waiter) => waiters.push(waiter),
+                    _ => panic!("concurrent miss must coalesce as follower"),
+                }
+            }
+            assert_eq!(cache.inflight_len(), 1);
+            assert!(
+                leader
+                    .publish_with_domain(&response, "cn-direct")
+                    .unwrap()
+            );
+            assert_eq!(cache.inflight_len(), 0);
+
+            for mut waiter in waiters {
+                match waiter.wait().await {
+                    FlightOutcome::Cached(hit) => {
+                        assert_eq!(hit.wire, response);
+                        assert_eq!(hit.domain_set, "cn-direct");
+                    }
+                    _ => panic!("follower must receive published cached hit"),
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn singleflight_leader_drop_wakes_followers_with_abandoned_and_releases_slot() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let cache = NativeCacheAdapter::for_test(CacheTestClock::new(1000)).unwrap();
+            let (query, _) = query_response();
+
+            let leader = match cache
+                .lookup_or_begin_flight(&query, true, false, true)
+                .unwrap()
+            {
+                CacheLookupOrFlight::Leader(token) => token,
+                _ => panic!("first miss must become leader"),
+            };
+            let mut waiters = Vec::new();
+            for _ in 0..4 {
+                match cache
+                    .lookup_or_begin_flight(&query, true, false, true)
+                    .unwrap()
+                {
+                    CacheLookupOrFlight::Follower(waiter) => waiters.push(waiter),
+                    _ => panic!("follower expected"),
+                }
+            }
+            drop(leader);
+            assert_eq!(cache.inflight_len(), 0);
+
+            for mut waiter in waiters {
+                assert!(matches!(waiter.wait().await, FlightOutcome::Abandoned));
+            }
+            assert!(matches!(
+                cache
+                    .lookup_or_begin_flight(&query, true, false, true)
+                    .unwrap(),
+                CacheLookupOrFlight::Leader(_)
+            ));
+            assert_eq!(cache.inflight_len(), 0);
+        });
+    }
+
+    #[test]
+    fn singleflight_exclude_ip_uncacheable_wakes_followers_as_uncacheable() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let cache = NativeCacheAdapter::for_test(CacheTestClock::new(1000))
+                .unwrap()
+                .with_exclusions(&["192.0.2.0/24".to_owned()]);
+            let (query, response) = query_response();
+
+            let leader = match cache
+                .lookup_or_begin_flight(&query, true, false, true)
+                .unwrap()
+            {
+                CacheLookupOrFlight::Leader(token) => token,
+                _ => panic!("leader expected"),
+            };
+            let mut follower = match cache
+                .lookup_or_begin_flight(&query, true, false, true)
+                .unwrap()
+            {
+                CacheLookupOrFlight::Follower(waiter) => waiter,
+                _ => panic!("follower expected"),
+            };
+            assert!(!leader.publish(&response).unwrap());
+            assert_eq!(cache.inflight_len(), 0);
+            assert!(matches!(follower.wait().await, FlightOutcome::Uncacheable));
+        });
+    }
+
+    #[test]
+    fn singleflight_flush_abandons_inflight_waiters() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let cache = NativeCacheAdapter::for_test(CacheTestClock::new(1000)).unwrap();
+            let (query, response) = query_response();
+
+            let leader = match cache
+                .lookup_or_begin_flight(&query, true, false, true)
+                .unwrap()
+            {
+                CacheLookupOrFlight::Leader(token) => token,
+                _ => panic!("leader expected"),
+            };
+            let mut follower = match cache
+                .lookup_or_begin_flight(&query, true, false, true)
+                .unwrap()
+            {
+                CacheLookupOrFlight::Follower(waiter) => waiter,
+                _ => panic!("follower expected"),
+            };
+            cache.flush().await.unwrap();
+            assert_eq!(cache.inflight_len(), 0);
+            assert!(matches!(follower.wait().await, FlightOutcome::Abandoned));
+            // Old-generation leader can no longer publish after flush.
+            assert!(!leader.publish(&response).unwrap());
+            assert_eq!(cache.inflight_len(), 0);
         });
     }
 }
