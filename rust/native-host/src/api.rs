@@ -268,6 +268,7 @@ pub struct ApiServer {
     audit_read_slots: Arc<Semaphore>,
     external_ui: Arc<crate::external_ui::Registry>,
     static_slots: Arc<Semaphore>,
+    auth: Option<crate::web_auth::WebAuth>,
     accept_fault_after: Cell<Option<usize>>,
 }
 
@@ -307,6 +308,7 @@ impl ApiServer {
             audit_clock,
             audit_read_slots: Arc::new(Semaphore::new(2)),
             static_slots: Arc::new(Semaphore::new(4)),
+            auth: None,
             accept_fault_after: Cell::new(None),
         })
     }
@@ -317,6 +319,11 @@ impl ApiServer {
         }
         self.control = Some(control);
         self.fixed = None;
+        self
+    }
+
+    pub(crate) fn with_auth(mut self, auth: Option<crate::web_auth::WebAuth>) -> Self {
+        self.auth = auth;
         self
     }
 
@@ -375,6 +382,7 @@ impl ApiServer {
                             let audit_read_slots = Arc::clone(&self.audit_read_slots);
                             let static_slots = self.static_slots.clone();
                             let external_ui = self.external_ui.clone();
+                            let auth = self.auth.clone();
                             let connection_shutdown = shutdown.child_token();
                             tasks.spawn_local(crate::update::api::HOLD.scope(
                                 Default::default(),
@@ -391,6 +399,7 @@ impl ApiServer {
                                         audit_read_slots,
                                         static_slots,
                                         external_ui,
+                                        auth,
                                         connection_shutdown,
                                     )
                                     .await;
@@ -422,6 +431,7 @@ impl ApiServer {
 /// Failures that can occur while owning the management listener.
 #[derive(Debug)]
 pub enum ApiServerError {
+    Auth(String),
     Bind(io::Error),
     LocalAddr(io::Error),
     Accept(io::Error),
@@ -431,6 +441,12 @@ pub enum ApiServerError {
 impl fmt::Display for ApiServerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Auth(error) => {
+                write!(
+                    formatter,
+                    "invalid WebUI authentication configuration: {error}"
+                )
+            }
             Self::Bind(error) => write!(formatter, "cannot bind the management listener: {error}"),
             Self::LocalAddr(error) => write!(formatter, "management listener address: {error}"),
             Self::Accept(error) => write!(formatter, "management accept failed: {error}"),
@@ -551,6 +567,18 @@ impl Response {
     fn method_not_allowed() -> Self {
         Self::error(405, "method not allowed")
     }
+
+    fn unauthorized() -> Self {
+        Self {
+            status: 401,
+            content_type: Some("text/plain; charset=utf-8"),
+            body: b"unauthorized\n".to_vec(),
+            headers: vec![(
+                "WWW-Authenticate",
+                "Basic realm=\"AtomDNS\", charset=\"UTF-8\"".to_owned(),
+            )],
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -566,18 +594,20 @@ async fn process_connection(
     audit_read_slots: Arc<Semaphore>,
     static_slots: Arc<Semaphore>,
     external_ui: Arc<crate::external_ui::Registry>,
+    auth: Option<crate::web_auth::WebAuth>,
     shutdown: TransportCancellation,
 ) -> io::Result<()> {
     let request = tokio::select! {
         biased;
         () = shutdown.cancelled() => return Ok(()),
-        request = read_request(&mut stream) => match request {
+        request = read_request(&mut stream, auth.as_ref()) => match request {
             Ok(Some(request)) => request,
             // The client closed before sending a complete request.
             Ok(None) => return Ok(()),
             Err(error) => {
-                let message = error.to_string();
-                let response = if message == "request body too large" {
+                let response = if error.kind() == io::ErrorKind::PermissionDenied {
+                    Response::unauthorized()
+                } else if error.to_string() == "request body too large" {
                     Response::error(413, "bad request")
                 } else {
                     Response::error(400, "bad request")
@@ -847,8 +877,12 @@ where
 }
 
 /// Reads one complete request head and its declared body. Returns `None` when
-/// the peer closed first, and an error when the request is unusable.
-async fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
+/// the peer closed first, and an error when the request is unusable or
+/// unauthorized.
+async fn read_request(
+    stream: &mut TcpStream,
+    auth: Option<&crate::web_auth::WebAuth>,
+) -> io::Result<Option<Request>> {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 1024];
     let header_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -887,15 +921,32 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
             .ok_or_else(|| io::Error::other("missing request target"))?;
 
         let mut content_length = 0_usize;
+        let mut authorization: Option<&str> = None;
+        let mut duplicate_authorization = false;
         for line in lines {
             if let Some((key, value)) = line.split_once(':') {
-                if key.trim().eq_ignore_ascii_case("content-length") {
+                let key = key.trim();
+                if key.eq_ignore_ascii_case("content-length") {
                     content_length = value
                         .trim()
                         .parse()
                         .map_err(|_| io::Error::other("invalid content length"))?;
+                } else if key.eq_ignore_ascii_case("authorization") {
+                    if authorization.is_some() {
+                        duplicate_authorization = true;
+                    } else {
+                        authorization = Some(value.trim());
+                    }
                 }
             }
+        }
+        if let Some(auth) = auth
+            && (duplicate_authorization || !auth.authorize(authorization))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unauthorized",
+            ));
         }
         (method.to_owned(), target.to_owned(), content_length)
     };
@@ -973,6 +1024,7 @@ const fn reason_phrase(status: u16) -> &'static str {
         202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
         403 => "Forbidden",
@@ -4325,5 +4377,113 @@ mod tests {
             Some("1970-01-01T00:00:00Z".to_owned())
         );
         assert!(windows.items[0].complete);
+    }
+
+    #[test]
+    fn basic_auth_guards_health_api_and_static_ui_before_reading_body() {
+        let dir =
+            std::env::temp_dir().join(format!("atomdns-native-web-auth-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui/main")).expect("ui fixture dir");
+        fs::write(dir.join("ui/main/index.html"), "<h1>AtomDNS</h1>").expect("ui fixture");
+        let yaml = "log: {level: error}\nplugins:\n  - tag: upstream\n    type: forward\n    args:\n      upstreams:\n        - addr: udp://127.0.0.1:19000\n  - tag: main\n    type: sequence\n    args:\n      - exec: $upstream\n  - tag: listener\n    type: udp_server\n    args:\n      entry: main\n      listen: 127.0.0.1:19112\n      enable_audit: false\n";
+        let host = crate::HostAssembly::from_config(
+            crate::compile_yaml_with_base(yaml, &dir).expect("auth config"),
+        )
+        .expect("assembly");
+        let auth = crate::web_auth::WebAuth::new("admin", "s3cr3t:pass").expect("valid auth");
+        let valid_header = auth.authorization_header();
+        host.block_on(async {
+            let control = host.control();
+            let shutdown = TransportCancellation::new();
+            let server = super::ApiServer::bind(
+                host.config_handle(),
+                host.cache_handle(),
+                host.observer_handle(),
+                None,
+                super::AuditPersistenceFaults::default(),
+                host.options().audit_clock.clone(),
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .await
+            .unwrap()
+            .with_control(control.clone())
+            .with_auth(Some(auth));
+            let address = server.local_addr().unwrap();
+            let serving = tokio::task::spawn_local(server.serve(shutdown.clone()));
+
+            async fn raw_call(address: std::net::SocketAddr, request: &str) -> (u16, String, String) {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+                client.write_all(request.as_bytes()).await.unwrap();
+                let mut bytes = Vec::new();
+                client.read_to_end(&mut bytes).await.unwrap();
+                let text = String::from_utf8(bytes).unwrap();
+                let (head, body) = text.split_once("\r\n\r\n").unwrap();
+                let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+                (status, head.to_owned(), body.to_owned())
+            }
+
+            // Missing credentials are rejected everywhere, including health and static UI.
+            for path in ["/", "/api/v1/system/health", "/api/v1/capabilities"] {
+                let (status, head, _) = raw_call(
+                    address,
+                    &format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n"),
+                )
+                .await;
+                assert_eq!(status, 401, "{path}: {head}");
+                assert!(
+                    head.contains("WWW-Authenticate: Basic realm=\"AtomDNS\", charset=\"UTF-8\""),
+                    "{head}"
+                );
+            }
+
+            // Wrong or duplicate Authorization headers are rejected before reading a large body.
+            let (status, _, _) = raw_call(
+                address,
+                "POST /api/v1/capabilities HTTP/1.1\r\nHost: test\r\nAuthorization: Basic d3Jvbmc6cGFzcw==\r\nContent-Length: 999999999\r\n\r\n",
+            )
+            .await;
+            assert_eq!(status, 401);
+            let (status, _, _) = raw_call(
+                address,
+                &format!(
+                    "GET /api/v1/capabilities HTTP/1.1\r\nHost: test\r\nAuthorization: {valid_header}\r\nAuthorization: {valid_header}\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(status, 401);
+
+            // Valid credentials allow health, API, and UI routes.
+            let (status, _, body) = raw_call(
+                address,
+                &format!(
+                    "GET /api/v1/system/health HTTP/1.1\r\nHost: test\r\nAuthorization: {valid_header}\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(status == 200 || status == 503, "{status}: {body}");
+            assert!(body.contains("\"runtime\":\"rust\""), "{body}");
+            let (status, _, body) = raw_call(
+                address,
+                &format!(
+                    "GET /api/v1/capabilities HTTP/1.1\r\nHost: test\r\nAuthorization: {valid_header}\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            let (status, _, body) = raw_call(
+                address,
+                &format!("GET / HTTP/1.1\r\nHost: test\r\nAuthorization: {valid_header}\r\n\r\n"),
+            )
+            .await;
+            assert_ne!(status, 401, "{body}");
+            assert!(body.contains("atomdns"), "{body}");
+
+            shutdown.cancel();
+            serving.await.unwrap().unwrap();
+            control.close().await.unwrap();
+        });
+        let _ = fs::remove_dir_all(&dir);
     }
 }

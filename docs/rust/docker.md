@@ -61,4 +61,4 @@ Docker Hub 页面的概览和 compose 示例来自 [docker/README.md](../../dock
 只改说明时直接在本机运行该脚本即可（用 `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN`，未设置时读 `~/.docker/config.json` 的登录）。改 compose 示例要同时改 `docker/docker-compose.*.yml` 与 `docker/README.md`。
 推送镜像属于对外发布，先核对再确认。Dockerfile 里没有针对目标平台的 `RUN`，多平台构建不需要模拟器。
 
-环境变量：`ATOMDNS_CONTAINER=1` 打开容器模式（镜像已设）；`ATOMDNS_CONTAINER_ASSETS` 改内置文件目录（默认 `/usr/share/atomdns`，测试用）。
+环境变量：`ATOMDNS_CONTAINER=1` 打开容器模式（镜像已设）；`ATOMDNS_CONTAINER_ASSETS` 改内置文件目录（默认 `/usr/share/atomdns`，测试用）；同时设置 `ATOMDNS_WEB_USER` 与 `ATOMDNS_WEB_PASS` 可开启 WebUI 和管理 API 的 HTTP Basic 认证（默认关闭）。
