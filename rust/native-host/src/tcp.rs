@@ -1509,7 +1509,8 @@ plugins:
 
             let mut client = TcpStream::connect(server_addr).await.expect("connect");
             let slow_f = frame_response(&query(0x7201, "slow.example"), FrameMode::Stream).unwrap();
-            let partial_f = frame_response(&query(0x7202, "part.example"), FrameMode::Stream).unwrap();
+            let partial_f =
+                frame_response(&query(0x7202, "part.example"), FrameMode::Stream).unwrap();
             // Send complete frame 1 plus only the first 4 bytes of frame 2.
             let mut combined = slow_f;
             combined.extend_from_slice(&partial_f[..4]);
@@ -1521,17 +1522,19 @@ plugins:
             tokio::time::sleep(std::time::Duration::from_millis(180)).await;
             release_tx.send(()).expect("release upstream");
 
-            let reply = tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
-                .await
-                .expect("in-flight reply must still arrive")
-                .expect("read reply")
-                .expect("reply body");
+            let reply =
+                tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
+                    .await
+                    .expect("in-flight reply must still arrive")
+                    .expect("read reply")
+                    .expect("reply body");
             assert_eq!(&reply[..2], &[0x72, 0x01]);
 
-            let after = tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
-                .await
-                .expect("connection must close after draining in-flight request")
-                .expect("eof read");
+            let after =
+                tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
+                    .await
+                    .expect("connection must close after draining in-flight request")
+                    .expect("eof read");
             assert!(after.is_none());
 
             shutdown.cancel();
@@ -1587,11 +1590,12 @@ plugins:
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             client.write_all(&full[split2..]).await.unwrap();
 
-            let reply = tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
-                .await
-                .expect("segmented frame reply")
-                .expect("read reply")
-                .expect("reply body");
+            let reply =
+                tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
+                    .await
+                    .expect("segmented frame reply")
+                    .expect("read reply")
+                    .expect("reply body");
             assert_eq!(&reply[..2], &[0x73, 0x01]);
 
             shutdown.cancel();

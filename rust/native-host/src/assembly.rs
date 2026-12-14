@@ -795,9 +795,8 @@ impl BoundDnsSocket {
     ) -> Result<Self, HostRunError> {
         match declared.kind {
             crate::config::ListenerKind::Udp => {
-                let socket =
-                    crate::bind::udp_std(bind_addr, crate::bind::BindMode::Sibling, false)
-                        .map_err(|error| HostRunError::Udp(UdpServerError::Bind(error)))?;
+                let socket = crate::bind::udp_std(bind_addr, crate::bind::BindMode::Sibling, false)
+                    .map_err(|error| HostRunError::Udp(UdpServerError::Bind(error)))?;
                 Ok(Self::Udp {
                     socket,
                     control,
@@ -2825,8 +2824,8 @@ plugins:
         let query = |id: u16| -> Vec<u8> {
             let mut q = Vec::from(id.to_be_bytes());
             q.extend_from_slice(&[
-                1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 4, b'e', b'x', b'c', b'l', 7, b'e', b'x', b'a',
-                b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1,
+                1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 4, b'e', b'x', b'c', b'l', 7, b'e', b'x', b'a', b'm',
+                b'p', b'l', b'e', 0, 0, 1, 0, 1,
             ]);
             q
         };
@@ -2840,11 +2839,9 @@ plugins:
                 listener.listen.set_port(0);
             }
             config.listener.listen.set_port(0);
-            let host = HostAssembly::with_options(
-                config,
-                HostOptions::default().with_workers(workers),
-            )
-            .unwrap();
+            let host =
+                HostAssembly::with_options(config, HostOptions::default().with_workers(workers))
+                    .unwrap();
             let ports = host.block_on(async {
                 let bound = host.bind_host().await.unwrap();
                 let udp_addr = bound.dns[0].local_addr().unwrap();

@@ -73,7 +73,11 @@ impl Drop for ListenerUpdates {
 }
 
 fn bindings(config: &CompiledConfig) -> BTreeSet<BindingKey> {
-    config.listeners.iter().map(|l| (l.kind, l.listen)).collect()
+    config
+        .listeners
+        .iter()
+        .map(|l| (l.kind, l.listen))
+        .collect()
 }
 struct Control {
     updates: Arc<ListenerMailbox>,
@@ -2017,7 +2021,7 @@ mod admission_tests {
 
     #[test]
     fn same_endpoint_tag_rename_reuses_sockets_atomically_and_failed_reload_preserves_live_listeners()
-    {
+     {
         let udp_port = free_pair();
         let tcp_port = free_pair();
         let occupied_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2028,7 +2032,8 @@ mod admission_tests {
             )
         };
         let workers = if cfg!(target_os = "linux") { 4 } else { 1 };
-        let initial = crate::compile_yaml(&build_yaml("udp_v1", "tcp_v1", "192.0.2.10", "")).unwrap();
+        let initial =
+            crate::compile_yaml(&build_yaml("udp_v1", "tcp_v1", "192.0.2.10", "")).unwrap();
         let host = crate::HostAssembly::with_options(
             initial,
             crate::HostOptions::default().with_workers(workers),
@@ -2037,8 +2042,8 @@ mod admission_tests {
         let query = |id: u16| -> Vec<u8> {
             let mut q = Vec::from(id.to_be_bytes());
             q.extend_from_slice(&[
-                1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 6, b'r', b'e', b'n', b'a', b'm', b'e', 7, b'e',
-                b'x', b'a', b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1,
+                1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 6, b'r', b'e', b'n', b'a', b'm', b'e', 7, b'e', b'x',
+                b'a', b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1,
             ]);
             q
         };
@@ -2205,8 +2210,8 @@ mod admission_tests {
             // Live [::]:port listener still serves IPv4 queries cleanly.
             let mut q = vec![0x77, 0x11];
             q.extend_from_slice(&[
-                1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 4, b'w', b'i', b'l', b'd', 7, b'e', b'x', b'a',
-                b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1,
+                1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 4, b'w', b'i', b'l', b'd', 7, b'e', b'x', b'a', b'm',
+                b'p', b'l', b'e', 0, 0, 1, 0, 1,
             ]);
             let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             sock.send_to(&q, ("127.0.0.1", port)).await.unwrap();
