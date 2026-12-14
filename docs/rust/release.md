@@ -74,7 +74,7 @@
 
 ## 带配置包的发版顺序
 
-配置源与配置包在本仓库的 `config/` 目录（v0.7.2 起；布局见 [config/README.md](../../config/README.md)）：`config/full/config_rust/` 是配置源，
+配置源与配置包在本仓库的 `config/` 目录（v0.8.0 起；布局见 [config/README.md](../../config/README.md)）：`config/full/config_rust/` 是配置源，
 `config/incremental/config_rust_up.zip` 是在线更新用的增量包（提交进仓库），全新安装包 `config_rust.zip` 在构建时生成、不提交。
 
 1. **改配置源**：在 `config/full/config_rust/` 里修改托管文件（`config_custom.yaml`、`sub_config/*.yaml`）。
@@ -85,9 +85,9 @@
 5. 回到上面的第 2 步构建并发布。更新器只在 `applied_config_schema < required_config_schema` 时下载配置包。
 
 配置包的存放位置变过几次，已发布的清单不受影响：v0.4.2 及更早是同一 Release 的资产；v0.5.0–v0.7.1 的清单指向 file 仓库按提交固定的地址
-（该仓库已改为私有，这些地址不再能下载，所以从 schema 8 以下升级要装 v0.7.2 或更新的版本）；v0.7.2 起又回到同一 Release 的资产，源码在本仓库 `config/`。
+（该仓库已改为私有，这些地址不再能下载，所以从 schema 8 以下升级要装 v0.8.0 或更新的版本）；v0.8.0 起又回到同一 Release 的资产，源码在本仓库 `config/`。
 
-## v0.7.2 升级须知（弱网重传、缓存未命中合流、Flush 退还内存）
+## v0.8.0 升级须知（弱网重传、缓存未命中合流、Flush 退还内存、配置包随 Release 发布）
 
 - 只改程序，配置 schema 仍为 8，**没有新配置包**：在线更新换程序，并在已安装 `ui/main` 时一并换成新界面。配置、规则语义、接口输出与持久化格式不变。
 - **上游 UDP 丢包自动重传**：按该上游的往返时间估算重传时机（约 100–600 ms，最多重传 3 次，不超过请求截止时间）。之前一次发送丢失就要等到超时；测试环境里双上游各 5% 丢包时，超时由约 0.2% 降到 0，最慢约 120 ms。

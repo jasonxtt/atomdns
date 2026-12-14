@@ -1,7 +1,7 @@
 # config
 
 Configuration packages of atomdns. They are attached to every GitHub Release; nothing here is
-downloaded from the repository itself. Until v0.7.1 this directory lived in a separate repository
+downloaded from the repository itself. Up to v0.7.1 this directory lived in a separate repository
 (`jasonxtt/file`, `atomdns/config/`).
 
 | Path | Content |
