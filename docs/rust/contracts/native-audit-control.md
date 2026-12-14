@@ -336,3 +336,30 @@ are separate evidence; a smaller struct alone does not establish an RSS PASS.
 Wrong: deep-expand the full ring under the DNS-thread observer lock for every
 HTTP read. Correct: snapshot compact Arc handles, filter/rank on a bounded
 worker and expand only output rows through the unchanged projector.
+
+## Bounded async audit ingest queue and drop accounting (2026-12-14)
+
+Multi-core DNS workers enqueue detailed audit records into 16 thread-sharded
+bounded ingest queues (`MAX_PENDING_AUDIT_PER_SHARD = 16,384` per shard) drained
+in 2 ms coalescing batches by a dedicated `atomdns-audit` background thread.
+This preserves non-blocking DNS forwarding and bounded memory without relying on
+unbounded queues or synchronous DNS-thread audit retention.
+
+- **Overload policy**: if a shard's ingest queue is full when a query
+  terminalizes, only that detailed audit record is dropped at ingest. DNS
+  responses and lifetime metrics (`completed_total`, rcodes, cache/upstream
+  counters, latency histogram) are unaffected.
+- **Explicit drop accounting (distinct from ring eviction)**: every queue-full
+  rejection increments a dedicated monotonic lifetime counter exposed in
+  `MetricsSnapshot::audit_dropped_total` and on `GET /metrics` as
+  `atomdns_audit_dropped_total` (Prometheus `counter`). Ring-front evictions
+  remain accounted separately in `AuditSnapshot::evicted_total`.
+- **Lifecycle rules**:
+  - Stopping capture (`POST /api/v1/audit/stop`), setting capacity to `0`, or
+    non-audit listeners bypass ingest and **do not** increment
+    `atomdns_audit_dropped_total`.
+  - `POST /api/v1/audit/clear` and capacity changes clear retained records and
+    reset ring `evicted_total`, while `atomdns_audit_dropped_total` remains
+    monotonic for the process lifetime and resets only on process restart.
+  - Existing `/api/v1/audit/*` and `/api/v2/audit/*` JSON response shapes are
+    unchanged.

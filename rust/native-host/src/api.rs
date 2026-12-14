@@ -3023,6 +3023,19 @@ async fn dispatch(
                 crate::upstream_metrics::series(config, &snapshot),
                 &mut text,
             );
+            {
+                use std::fmt::Write;
+                let _ = writeln!(
+                    text,
+                    "# HELP atomdns_audit_dropped_total Total detailed audit records dropped because the bounded async ingest queue was full."
+                );
+                let _ = writeln!(text, "# TYPE atomdns_audit_dropped_total counter");
+                let _ = writeln!(
+                    text,
+                    "atomdns_audit_dropped_total {}",
+                    snapshot.audit_dropped_total
+                );
+            }
             let names = ["query_total", "hit_total", "lazy_hit_total", "size_current"];
             for (index, name) in names.iter().enumerate() {
                 use std::fmt::Write;

@@ -576,6 +576,16 @@ fn v2_stats_windows_and_logs_use_retained_real_dns_records() {
         assert_eq!(stats_json["total_queries"], 3);
         assert!(stats_json["average_duration_ms"].as_f64().is_some());
 
+        let metrics = http_request(api, "GET", "/metrics").await;
+        assert_eq!(metrics.status, 200);
+        assert!(
+            metrics
+                .body
+                .contains("# TYPE atomdns_audit_dropped_total counter\natomdns_audit_dropped_total 0\n"),
+            "metrics must expose explicit async audit ingest drop counter: {}",
+            metrics.body
+        );
+
         let windows = http_request(api, "GET", "/api/v2/audit/stats/windows").await;
         assert_eq!(windows.status, 200);
         let windows_json: Value = serde_json::from_str(&windows.body).expect("windows JSON");

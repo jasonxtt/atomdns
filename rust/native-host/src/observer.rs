@@ -1090,6 +1090,10 @@ pub struct MetricsSnapshot {
     pub forward_attempts_by_upstream: BTreeMap<String, UpstreamAttemptMetricsSnapshot>,
     /// Forward attempts whose identity was absent from the compiled catalog.
     pub unknown_forward_attempts_total: u64,
+    /// Detailed audit records dropped at ingest because the bounded async queue
+    /// was full. Distinct from retention-ring eviction (`AuditSnapshot::evicted_total`)
+    /// and monotonic across capture stop/start and clear (resets on restart).
+    pub audit_dropped_total: u64,
     /// Fixed cumulative end-to-end latency distribution.
     pub duration: DurationHistogramSnapshot,
 }
@@ -1581,6 +1585,7 @@ struct PendingAuditEvent {
 #[repr(align(64))]
 struct AuditIngestShard {
     has_data: AtomicBool,
+    dropped_total: AtomicU64,
     queue: Mutex<Vec<PendingAuditEvent>>,
 }
 
@@ -1588,6 +1593,7 @@ impl Default for AuditIngestShard {
     fn default() -> Self {
         Self {
             has_data: AtomicBool::new(false),
+            dropped_total: AtomicU64::new(0),
             queue: Mutex::new(Vec::new()),
         }
     }
@@ -1630,6 +1636,9 @@ struct AuditControlState {
 struct AuditPipeline {
     worker_started: AtomicBool,
     control_pending: AtomicBool,
+    max_pending_per_shard: AtomicUsize,
+    #[cfg(test)]
+    drain_paused: AtomicBool,
     worker_state: PaddedAtomicU8,
     shards: Box<[AuditIngestShard; METRIC_SHARD_COUNT]>,
     notify_mu: Mutex<AuditControlState>,
@@ -1648,6 +1657,9 @@ impl AuditPipeline {
         Self {
             worker_started: AtomicBool::new(false),
             control_pending: AtomicBool::new(false),
+            max_pending_per_shard: AtomicUsize::new(MAX_PENDING_AUDIT_PER_SHARD),
+            #[cfg(test)]
+            drain_paused: AtomicBool::new(false),
             worker_state: PaddedAtomicU8::new(WORKER_RUNNING),
             shards: Box::new(std::array::from_fn(|_| AuditIngestShard::default())),
             notify_mu: Mutex::new(AuditControlState::default()),
@@ -1664,6 +1676,14 @@ impl AuditPipeline {
         }
     }
 
+    fn dropped_total(&self) -> u64 {
+        let mut total = 0_u64;
+        for shard in self.shards.iter() {
+            total = total.saturating_add(shard.dropped_total.load(Ordering::Relaxed));
+        }
+        total
+    }
+
     fn lock_store(&self) -> std::sync::MutexGuard<'_, AuditStore> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1676,9 +1696,11 @@ impl AuditPipeline {
 
     fn enqueue(&self, event: PendingAuditEvent) {
         let shard = &self.shards[current_shard_index()];
+        let limit = self.max_pending_per_shard.load(Ordering::Relaxed);
         let len = {
             let mut queue = shard.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            if queue.len() >= MAX_PENDING_AUDIT_PER_SHARD {
+            if queue.len() >= limit {
+                shard.dropped_total.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             let was_empty = queue.is_empty();
@@ -1831,6 +1853,10 @@ impl AuditPipeline {
         batch: &mut Vec<PendingAuditEvent>,
         scratch: &mut Vec<PendingAuditEvent>,
     ) -> bool {
+        #[cfg(test)]
+        if self.drain_paused.load(Ordering::Acquire) {
+            return false;
+        }
         let mut non_empty_shards = 0_usize;
         for shard in self.shards.iter() {
             if !shard.has_data.load(Ordering::Acquire) {
@@ -2713,6 +2739,7 @@ impl QueryObserver {
             cache_undetermined_total,
             forward_attempts_by_upstream: metrics.forward_attempts_by_upstream.clone(),
             unknown_forward_attempts_total: metrics.unknown_forward_attempts_total,
+            audit_dropped_total: self.audit.dropped_total(),
             duration: build_duration_histogram_snapshot(
                 &duration_buckets,
                 duration_count,
@@ -4147,5 +4174,90 @@ mod tests {
         observer.clear_audit();
         assert!(observer.audit_snapshot().records.is_empty());
         assert_eq!(observer.audit_stats_snapshot().total_queries, 0);
+    }
+
+    #[test]
+    fn bounded_audit_ingest_queue_accounts_drops_separately_from_ring_eviction_and_clear() {
+        let observer = std::sync::Arc::new(observer(true, 2));
+        observer
+            .audit
+            .max_pending_per_shard
+            .store(2, Ordering::Release);
+        observer.audit.drain_paused.store(true, Ordering::Release);
+
+        let record_one = |label: &[u8]| {
+            let mut qname_wire = Vec::with_capacity(label.len() + 2);
+            qname_wire.push(u8::try_from(label.len()).expect("label len"));
+            qname_wire.extend_from_slice(label);
+            qname_wire.push(0);
+            let question = atomdns_dns_core::QuestionInfo {
+                qname_wire,
+                qtype: 1,
+                qclass: 1,
+            };
+            let mut guard = observer.admit(
+                "192.0.2.88:53000".parse().expect("client"),
+                QueryTransport::Udp,
+                &question,
+                TransportCancellation::new(),
+            );
+            guard.capture_execution(observation(Duration::from_micros(50)));
+            guard.finish(QueryTerminalOutcome::SendSucceeded);
+        };
+
+        // While drain is paused with shard ingest limit = 2, the first 2 enter
+        // the queue and the next 2 are rejected at ingest without affecting
+        // lifetime DNS completion metrics.
+        record_one(b"q1");
+        record_one(b"q2");
+        record_one(b"q3");
+        record_one(b"q4");
+
+        let metrics = observer.metrics_snapshot();
+        assert_eq!(metrics.completed_total, 4);
+        assert_eq!(metrics.send_succeeded_total, 4);
+        assert_eq!(metrics.audit_dropped_total, 2);
+
+        // Resume drain: 2 queued records commit to the ring with 0 evictions.
+        observer.audit.drain_paused.store(false, Ordering::Release);
+        let snap = observer.audit_snapshot();
+        assert_eq!(snap.records.len(), 2);
+        assert_eq!(snap.evicted_total, 0);
+        assert_eq!(observer.metrics_snapshot().audit_dropped_total, 2);
+
+        // One more record overflows the ring (capacity 2) -> ring eviction = 1,
+        // ingest drop stays 2.
+        record_one(b"q5");
+        let snap = observer.audit_snapshot();
+        assert_eq!(snap.records.len(), 2);
+        assert_eq!(snap.evicted_total, 1);
+        assert_eq!(observer.metrics_snapshot().audit_dropped_total, 2);
+
+        // Stopping capture omits detailed retention and MUST NOT count as dropped.
+        assert!(observer.stop_capture());
+        record_one(b"q6");
+        record_one(b"q7");
+        let metrics = observer.metrics_snapshot();
+        assert_eq!(metrics.completed_total, 7);
+        assert_eq!(metrics.audit_dropped_total, 2);
+        let snap = observer.audit_snapshot();
+        assert_eq!(snap.records.len(), 2);
+        assert_eq!(snap.evicted_total, 1);
+
+        // Clear resets retained records and ring eviction count, while the
+        // lifetime ingest-drop counter stays monotonic.
+        observer.clear_audit();
+        let snap = observer.audit_snapshot();
+        assert!(snap.records.is_empty());
+        assert_eq!(snap.evicted_total, 0);
+        assert_eq!(observer.metrics_snapshot().audit_dropped_total, 2);
+
+        // Re-enabling capture records new queries without altering drop count.
+        assert!(observer.start_capture());
+        record_one(b"q8");
+        let snap = observer.audit_snapshot();
+        assert_eq!(snap.records.len(), 1);
+        assert_eq!(snap.records[0].qname, "q8.");
+        assert_eq!(observer.metrics_snapshot().audit_dropped_total, 2);
     }
 }
