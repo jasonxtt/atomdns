@@ -532,7 +532,11 @@ impl HostAssembly {
     pub async fn bind_host(&self) -> Result<BoundHost, HostRunError> {
         self.cache.load_startup().await;
         let worker_count = resolve_worker_count_with(self.options.workers);
-        let reuse_port = worker_count > 1;
+        let primary_mode = if worker_count > 1 {
+            crate::bind::BindMode::PrimaryShared
+        } else {
+            crate::bind::BindMode::Exclusive
+        };
         self.control.set_worker_count(worker_count);
         let mut dns = Vec::new();
         let mut worker_sockets: Vec<Vec<BoundDnsSocket>> =
@@ -540,23 +544,23 @@ impl HostAssembly {
         for listener in &self.config.listeners {
             let server = match listener.kind {
                 crate::config::ListenerKind::Udp => DnsServer::Udp(
-                    UdpServer::bind_listener_with_reuseport(
+                    UdpServer::bind_listener_with_mode(
                         self,
                         listener,
                         listener.listen,
                         true,
-                        reuse_port,
+                        primary_mode,
                     )
                     .await
                     .map_err(HostRunError::Udp)?,
                 ),
                 crate::config::ListenerKind::Tcp => DnsServer::Tcp(
-                    TcpServer::bind_listener_with_reuseport(
+                    TcpServer::bind_listener_with_mode(
                         self,
                         listener,
                         listener.listen,
                         true,
-                        reuse_port,
+                        primary_mode,
                     )
                     .await
                     .map_err(HostRunError::Tcp)?,
@@ -771,7 +775,6 @@ pub(crate) enum BoundDnsSocket {
         socket: std::net::UdpSocket,
         control: crate::runtime_snapshot::RuntimeControl,
         observer: Arc<QueryObserver>,
-        listener_tag: String,
         listener_addr: std::net::SocketAddr,
     },
     Tcp {
@@ -779,7 +782,6 @@ pub(crate) enum BoundDnsSocket {
         idle_timeout: Duration,
         control: crate::runtime_snapshot::RuntimeControl,
         observer: Arc<QueryObserver>,
-        listener_tag: String,
         listener_addr: std::net::SocketAddr,
     },
 }
@@ -793,13 +795,13 @@ impl BoundDnsSocket {
     ) -> Result<Self, HostRunError> {
         match declared.kind {
             crate::config::ListenerKind::Udp => {
-                let socket = crate::bind::udp_std(bind_addr, true, false)
-                    .map_err(|error| HostRunError::Udp(UdpServerError::Bind(error)))?;
+                let socket =
+                    crate::bind::udp_std(bind_addr, crate::bind::BindMode::Sibling, false)
+                        .map_err(|error| HostRunError::Udp(UdpServerError::Bind(error)))?;
                 Ok(Self::Udp {
                     socket,
                     control,
                     observer,
-                    listener_tag: declared.tag.clone(),
                     listener_addr: declared.listen,
                 })
             }
@@ -807,14 +809,13 @@ impl BoundDnsSocket {
                 let idle_timeout = declared
                     .idle_timeout
                     .ok_or(HostRunError::Tcp(TcpServerError::MissingIdleTimeout))?;
-                let listener = crate::bind::tcp_std(bind_addr, true)
+                let listener = crate::bind::tcp_std(bind_addr, crate::bind::BindMode::Sibling)
                     .map_err(|error| HostRunError::Tcp(TcpServerError::Bind(error)))?;
                 Ok(Self::Tcp {
                     listener,
                     idle_timeout,
                     control,
                     observer,
-                    listener_tag: declared.tag.clone(),
                     listener_addr: declared.listen,
                 })
             }
@@ -827,9 +828,8 @@ impl BoundDnsSocket {
                 socket,
                 control,
                 observer,
-                listener_tag,
                 listener_addr,
-            } => UdpServer::from_std_socket(socket, control, observer, listener_tag, listener_addr)
+            } => UdpServer::from_std_socket(socket, control, observer, listener_addr)
                 .map(DnsServer::Udp)
                 .map_err(HostRunError::Udp),
             Self::Tcp {
@@ -837,14 +837,12 @@ impl BoundDnsSocket {
                 idle_timeout,
                 control,
                 observer,
-                listener_tag,
                 listener_addr,
             } => TcpServer::from_std_listener(
                 listener,
                 idle_timeout,
                 control,
                 observer,
-                listener_tag,
                 listener_addr,
             )
             .map(DnsServer::Tcp)
@@ -874,9 +872,8 @@ async fn run_sibling_worker(
         let server = bound.into_server()?;
         let key = server.binding_key();
         let scope = shutdown.child_token();
-        scopes.insert(key.clone(), scope.clone());
-        let task_key = key.clone();
-        let task = tasks.spawn_local(async move { (task_key, server.serve(scope).await) });
+        scopes.insert(key, scope.clone());
+        let task = tasks.spawn_local(async move { (key, server.serve(scope).await) });
         task_keys.insert(task.id(), key);
     }
     let mut failure: Option<HostRunError> = None;
@@ -897,10 +894,9 @@ async fn run_sibling_worker(
                             match bound.into_server() {
                                 Ok(server) => {
                                     let scope = shutdown.child_token();
-                                    scopes.insert(key.clone(), scope.clone());
-                                    let task_key = key.clone();
+                                    scopes.insert(key, scope.clone());
                                     let task = tasks.spawn_local(async move {
-                                        (task_key, server.serve(scope).await)
+                                        (key, server.serve(scope).await)
                                     });
                                     task_keys.insert(task.id(), key);
                                 }
@@ -1080,9 +1076,8 @@ impl BoundHost {
         for dns in dns {
             let key = dns.binding_key();
             let scope = shutdown.child_token();
-            scopes.insert(key.clone(), scope.clone());
-            let task_key = key.clone();
-            let task = tasks.spawn_local(async move { (Some(task_key), dns.serve(scope).await) });
+            scopes.insert(key, scope.clone());
+            let task = tasks.spawn_local(async move { (Some(key), dns.serve(scope).await) });
             task_keys.insert(task.id(), Some(key));
         }
         if let Some(api) = api {
@@ -1129,9 +1124,8 @@ impl BoundHost {
                         }
                         for (key, server) in update.add {
                             let scope = shutdown.child_token();
-                            scopes.insert(key.clone(), scope.clone());
-                            let task_key = key.clone();
-                            let task = tasks.spawn_local(async move { (Some(task_key), server.serve(scope).await) });
+                            scopes.insert(key, scope.clone());
+                            let task = tasks.spawn_local(async move { (Some(key), server.serve(scope).await) });
                             task_keys.insert(task.id(), Some(key));
                         }
                     }
@@ -2795,6 +2789,216 @@ plugins:
                 .await
                 .expect("serve join")
                 .expect("clean 4-worker shutdown");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_worker_enforces_cross_instance_exclusivity_port_zero_wildcard_and_clean_rebind() {
+        use super::{HostRunError, TcpServerError, UdpServerError};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let make_yaml = |udp_listen: &str, tcp_listen: &str| {
+            format!(
+                r#"log: {{level: error}}
+plugins:
+  - tag: unused_fwd
+    type: forward
+    args: {{upstreams: [{{addr: "udp://127.0.0.1:15999"}}]}}
+  - tag: local_hosts
+    type: hosts
+    args: {{entries: ["excl.example 192.0.2.88"]}}
+  - tag: main
+    type: sequence
+    args:
+      - exec: $local_hosts
+      - exec: accept
+  - tag: udp_in
+    type: udp_server
+    args: {{entry: main, listen: "{udp_listen}", enable_audit: false}}
+  - tag: tcp_in
+    type: tcp_server
+    args: {{entry: main, listen: "{tcp_listen}", idle_timeout: 5, enable_audit: false}}
+"#
+            )
+        };
+        let query = |id: u16| -> Vec<u8> {
+            let mut q = Vec::from(id.to_be_bytes());
+            q.extend_from_slice(&[
+                1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 4, b'e', b'x', b'c', b'l', 7, b'e', b'x', b'a',
+                b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1,
+            ]);
+            q
+        };
+
+        // 1. Port 0 + IPv6 dual-stack wildcard (`[::]:0`) across 4 workers AND 1 worker.
+        // YAML rejects port 0 at parse time, so mutate the compiled listeners to port 0
+        // to exercise `bind_host()`'s ephemeral-port primary + sibling resolution path.
+        for workers in [1_usize, 4_usize] {
+            let mut config = crate::compile_yaml(&make_yaml("[::]:15353", "[::]:15354")).unwrap();
+            for listener in &mut config.listeners {
+                listener.listen.set_port(0);
+            }
+            config.listener.listen.set_port(0);
+            let host = HostAssembly::with_options(
+                config,
+                HostOptions::default().with_workers(workers),
+            )
+            .unwrap();
+            let ports = host.block_on(async {
+                let bound = host.bind_host().await.unwrap();
+                let udp_addr = bound.dns[0].local_addr().unwrap();
+                let tcp_addr = bound.dns[1].local_addr().unwrap();
+                assert_ne!(udp_addr.port(), 0);
+                assert_ne!(tcp_addr.port(), 0);
+
+                // Second 4-worker AND 1-worker instances on the same resolved ports must fail AddrInUse.
+                // Run the competing `HostAssembly` on its own OS thread because each `HostAssembly`
+                // owns a Tokio runtime that must not be dropped inside another async runtime.
+                for second_workers in [1_usize, 4_usize] {
+                    let udp_yaml =
+                        make_yaml(&format!("[::]:{}", udp_addr.port()), "127.0.0.1:15355");
+                    let dup_udp_err = std::thread::spawn(move || {
+                        let mut cfg = crate::compile_yaml(&udp_yaml).unwrap();
+                        cfg.listeners[1].listen.set_port(0);
+                        let dup = HostAssembly::with_options(
+                            cfg,
+                            HostOptions::default().with_workers(second_workers),
+                        )
+                        .unwrap();
+                        dup.block_on(dup.bind_host()).err().expect("UDP dup must fail")
+                    })
+                    .join()
+                    .unwrap();
+                    assert!(
+                        matches!(
+                            dup_udp_err,
+                            HostRunError::Udp(UdpServerError::Bind(ref io))
+                                if io.kind() == std::io::ErrorKind::AddrInUse
+                        ),
+                        "expected UDP AddrInUse (workers={workers}/{second_workers}), got {dup_udp_err:?}"
+                    );
+
+                    let tcp_yaml =
+                        make_yaml("127.0.0.1:15356", &format!("[::]:{}", tcp_addr.port()));
+                    let dup_tcp_err = std::thread::spawn(move || {
+                        let mut cfg = crate::compile_yaml(&tcp_yaml).unwrap();
+                        cfg.listeners[0].listen.set_port(0);
+                        cfg.listener.listen.set_port(0);
+                        let dup = HostAssembly::with_options(
+                            cfg,
+                            HostOptions::default().with_workers(second_workers),
+                        )
+                        .unwrap();
+                        dup.block_on(dup.bind_host()).err().expect("TCP dup must fail")
+                    })
+                    .join()
+                    .unwrap();
+                    assert!(
+                        matches!(
+                            dup_tcp_err,
+                            HostRunError::Tcp(TcpServerError::Bind(ref io))
+                                if io.kind() == std::io::ErrorKind::AddrInUse
+                        ),
+                        "expected TCP AddrInUse (workers={workers}/{second_workers}), got {dup_tcp_err:?}"
+                    );
+                }
+
+                // Serve and answer IPv4 queries on the dual-stack wildcard listeners.
+                let shutdown = atomdns_upstream_core::TransportCancellation::new();
+                let serving = tokio::task::spawn_local(bound.serve(shutdown.clone()));
+
+                for i in 0..16_u16 {
+                    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    sock.send_to(&query(0x7000 + i), ("127.0.0.1", udp_addr.port()))
+                        .await
+                        .unwrap();
+                    let mut buf = [0_u8; 512];
+                    let (n, _) =
+                        tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    assert_eq!(&buf[n - 4..n], &[192, 0, 2, 88]);
+                }
+                let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", tcp_addr.port()))
+                    .await
+                    .unwrap();
+                let q = query(0x7100);
+                stream
+                    .write_all(&u16::try_from(q.len()).unwrap().to_be_bytes())
+                    .await
+                    .unwrap();
+                stream.write_all(&q).await.unwrap();
+                let mut len_buf = [0_u8; 2];
+                tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut len_buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut body = vec![0_u8; usize::from(u16::from_be_bytes(len_buf))];
+                stream.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body[body.len() - 4..], &[192, 0, 2, 88]);
+
+                shutdown.cancel();
+                serving.await.unwrap().unwrap();
+                (udp_addr.port(), tcp_addr.port())
+            });
+            // Rebind exact same UDP & TCP ports immediately after shutdown.
+            let rebound = HostAssembly::with_options(
+                crate::compile_yaml(&make_yaml(
+                    &format!("[::]:{}", ports.0),
+                    &format!("[::]:{}", ports.1),
+                ))
+                .unwrap(),
+                HostOptions::default().with_workers(workers),
+            )
+            .unwrap();
+            rebound.block_on(async {
+                let bound2 = rebound.bind_host().await.expect("rebind after shutdown");
+                drop(bound2);
+            });
+        }
+
+        // 2. Overlapping addresses within a single config (`[::]:P` + `127.0.0.1:P`) fail bind cleanly.
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let overlap_yaml = format!(
+            r#"log: {{level: error}}
+plugins:
+  - tag: unused_fwd
+    type: forward
+    args: {{upstreams: [{{addr: "udp://127.0.0.1:15999"}}]}}
+  - tag: main
+    type: sequence
+    args: [{{exec: reject 3}}]
+  - tag: wild
+    type: udp_server
+    args: {{entry: main, listen: "[::]:{port}", enable_audit: false}}
+  - tag: v4
+    type: udp_server
+    args: {{entry: main, listen: "127.0.0.1:{port}", enable_audit: false}}
+"#
+        );
+        let overlap = HostAssembly::with_options(
+            crate::compile_yaml(&overlap_yaml).unwrap(),
+            HostOptions::default().with_workers(4),
+        )
+        .unwrap();
+        overlap.block_on(async {
+            let err = overlap
+                .bind_host()
+                .await
+                .err()
+                .expect("overlapping listeners must fail");
+            assert!(
+                matches!(
+                    err,
+                    HostRunError::Udp(UdpServerError::Bind(ref io))
+                        if io.kind() == std::io::ErrorKind::AddrInUse
+                ),
+                "expected AddrInUse for overlapping config listeners, got {err:?}"
+            );
         });
     }
 

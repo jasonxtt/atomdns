@@ -54,7 +54,6 @@ pub struct UdpServer {
     socket: Arc<UdpSocket>,
     observer: Arc<QueryObserver>,
     control: crate::runtime_snapshot::RuntimeControl,
-    listener_tag: String,
     listener_addr: SocketAddr,
     /// True on the primary listener (Worker 0 / standalone); sibling
     /// `SO_REUSEPORT` workers leave the health-endpoint buffer entry owned by
@@ -104,20 +103,27 @@ impl UdpServer {
         listen: SocketAddr,
         supervised: bool,
     ) -> Result<Self, UdpServerError> {
-        Self::bind_listener_with_reuseport(assembly, declared, listen, supervised, false).await
+        Self::bind_listener_with_mode(
+            assembly,
+            declared,
+            listen,
+            supervised,
+            crate::bind::BindMode::Exclusive,
+        )
+        .await
     }
 
-    pub(crate) async fn bind_listener_with_reuseport(
+    pub(crate) async fn bind_listener_with_mode(
         assembly: &HostAssembly,
         declared: &crate::config::ListenerConfig,
         listen: SocketAddr,
         supervised: bool,
-        reuse_port: bool,
+        mode: crate::bind::BindMode,
     ) -> Result<Self, UdpServerError> {
         if declared.kind != ListenerKind::Udp {
             return Err(UdpServerError::WrongListener(declared.kind));
         }
-        let socket = crate::bind::udp_with_reuseport(listen, reuse_port)
+        let socket = crate::bind::udp_with_mode(listen, mode)
             .await
             .map_err(UdpServerError::Bind)?;
         let server = Self {
@@ -125,7 +131,6 @@ impl UdpServer {
             socket: Arc::new(socket),
             observer: assembly.observer_handle(),
             control: assembly.control(),
-            listener_tag: declared.tag.clone(),
             listener_addr: declared.listen,
             owns_buffer_stat: true,
             #[cfg(test)]
@@ -141,7 +146,6 @@ impl UdpServer {
         socket: std::net::UdpSocket,
         control: crate::runtime_snapshot::RuntimeControl,
         observer: Arc<QueryObserver>,
-        listener_tag: String,
         listener_addr: SocketAddr,
     ) -> Result<Self, UdpServerError> {
         let socket = UdpSocket::from_std(socket).map_err(UdpServerError::Bind)?;
@@ -150,7 +154,6 @@ impl UdpServer {
             socket: Arc::new(socket),
             observer,
             control,
-            listener_tag,
             listener_addr,
             owns_buffer_stat: false,
             #[cfg(test)]
@@ -172,13 +175,13 @@ impl UdpServer {
         );
     }
 
-    pub(crate) async fn bind_snapshot_with_reuseport(
+    pub(crate) async fn bind_snapshot_with_mode(
         control: crate::runtime_snapshot::RuntimeControl,
         observer: Arc<QueryObserver>,
         declared: &crate::config::ListenerConfig,
-        reuse_port: bool,
+        mode: crate::bind::BindMode,
     ) -> Result<Self, UdpServerError> {
-        let bound = crate::bind::udp_with_reuseport(declared.listen, reuse_port)
+        let bound = crate::bind::udp_with_mode(declared.listen, mode)
             .await
             .map_err(UdpServerError::Bind)?;
         let server = Self {
@@ -186,7 +189,6 @@ impl UdpServer {
             socket: Arc::new(bound),
             observer,
             control,
-            listener_tag: declared.tag.clone(),
             listener_addr: declared.listen,
             owns_buffer_stat: true,
             #[cfg(test)]
@@ -197,11 +199,7 @@ impl UdpServer {
     }
 
     pub(crate) fn binding_key(&self) -> crate::runtime_snapshot::BindingKey {
-        (
-            self.listener_tag.clone(),
-            ListenerKind::Udp,
-            self.listener_addr,
-        )
+        (ListenerKind::Udp, self.listener_addr)
     }
 
     /// Binds the listener address declared by the compiled W1 YAML.
@@ -267,7 +265,6 @@ impl UdpServer {
                         Ok(count) => {
                             let mut panicked = None;
                             self.control.with_admitted(
-                                &self.listener_tag,
                                 ListenerKind::Udp,
                                 self.listener_addr,
                                 |snapshot, entry_sequence, enable_audit| {
@@ -508,7 +505,6 @@ impl UdpServer {
         shutdown: &TransportCancellation,
     ) {
         self.control.with_admitted(
-            &self.listener_tag,
             ListenerKind::Udp,
             self.listener_addr,
             |snapshot, entry_sequence, enable_audit| {
@@ -843,10 +839,7 @@ impl UdpServer {
     ) {
         let raw = packet.to_vec();
         let socket = Arc::clone(&self.socket);
-        let Some(admission) =
-            self.control
-                .capture(&self.listener_tag, ListenerKind::Udp, self.listener_addr)
-        else {
+        let Some(admission) = self.control.capture(ListenerKind::Udp, self.listener_addr) else {
             return;
         };
         let config = admission.snapshot.config.clone();

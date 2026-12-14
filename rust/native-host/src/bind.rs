@@ -19,15 +19,35 @@ use tokio::net::{TcpListener, UdpSocket};
 /// `rmem_max`) already gives 4 MiB without privileges.
 pub(crate) const UDP_RECEIVE_BUFFER_TARGET: usize = 4 * 1024 * 1024;
 
+/// How a listener socket participates in port ownership and Linux multi-worker
+/// `SO_REUSEPORT` sharing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BindMode {
+    /// Single-worker (or non-Linux): never enables `SO_REUSEPORT`.
+    Exclusive,
+    /// Primary socket of an intra-process Linux `SO_REUSEPORT` worker group.
+    ///
+    /// Binds with `SO_REUSEPORT` cleared so the kernel enforces cross-instance
+    /// port exclusivity (including against same-UID processes already holding
+    /// `SO_REUSEPORT`), then enables `SO_REUSEPORT` after `bind()` (and before
+    /// `listen()` on TCP) so intra-process [`BindMode::Sibling`] sockets can
+    /// join the load-balancing group.
+    PrimaryShared,
+    /// Sibling socket of an intra-process Linux `SO_REUSEPORT` worker group:
+    /// enables `SO_REUSEPORT` before `bind()` to join the already-claimed
+    /// primary socket's group.
+    Sibling,
+}
+
 pub(crate) fn udp_std(
     address: SocketAddr,
-    reuse_port: bool,
+    mode: BindMode,
     log_buffer: bool,
 ) -> io::Result<std::net::UdpSocket> {
-    let socket = match wildcard(Type::DGRAM, Protocol::UDP, address, reuse_port)? {
+    let socket = match wildcard(Type::DGRAM, Protocol::UDP, address, mode)? {
         Wildcard::Bound(socket) => socket,
-        Wildcard::Other => plain_udp(address, reuse_port)?,
-        Wildcard::NoIpv6(reason) => plain_udp(fallback(address, &reason), reuse_port)?,
+        Wildcard::Other => plain_udp(address, mode)?,
+        Wildcard::NoIpv6(reason) => plain_udp(fallback(address, &reason), mode)?,
     };
     tune_receive_buffer(&socket, address, log_buffer);
     Ok(socket.into())
@@ -35,14 +55,11 @@ pub(crate) fn udp_std(
 
 #[cfg(test)]
 pub(crate) async fn udp(address: SocketAddr) -> io::Result<UdpSocket> {
-    UdpSocket::from_std(udp_std(address, false, true)?)
+    UdpSocket::from_std(udp_std(address, BindMode::Exclusive, true)?)
 }
 
-pub(crate) async fn udp_with_reuseport(
-    address: SocketAddr,
-    reuse_port: bool,
-) -> io::Result<UdpSocket> {
-    UdpSocket::from_std(udp_std(address, reuse_port, true)?)
+pub(crate) async fn udp_with_mode(address: SocketAddr, mode: BindMode) -> io::Result<UdpSocket> {
+    UdpSocket::from_std(udp_std(address, mode, true)?)
 }
 
 /// The receive buffer the kernel actually granted (`None` when unreadable).
@@ -51,42 +68,48 @@ pub(crate) fn receive_buffer(socket: &UdpSocket) -> Option<usize> {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_reuse_port(socket: &Socket, reuse_port: bool) -> io::Result<()> {
-    if reuse_port {
-        socket.set_reuse_address(true)?;
-        socket.set_reuse_port(true)?;
-    }
-    Ok(())
+fn enable_reuse_port(socket: &Socket) -> io::Result<()> {
+    socket.set_reuse_port(true)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn apply_reuse_port(_socket: &Socket, _reuse_port: bool) -> io::Result<()> {
+fn enable_reuse_port(_socket: &Socket) -> io::Result<()> {
     Ok(())
 }
 
 /// A bound, non-blocking UDP socket for exactly `address`.
-fn plain_udp(address: SocketAddr, reuse_port: bool) -> io::Result<Socket> {
+fn plain_udp(address: SocketAddr, mode: BindMode) -> io::Result<Socket> {
     let socket = Socket::new(
         Domain::for_address(address),
         Type::DGRAM,
         Some(Protocol::UDP),
     )?;
-    apply_reuse_port(&socket, reuse_port)?;
+    if mode == BindMode::Sibling {
+        enable_reuse_port(&socket)?;
+    }
     socket.bind(&address.into())?;
+    if mode == BindMode::PrimaryShared {
+        enable_reuse_port(&socket)?;
+    }
     socket.set_nonblocking(true)?;
     Ok(socket)
 }
 
 /// A bound, listening, non-blocking TCP socket for exactly `address`.
-fn plain_tcp(address: SocketAddr, reuse_port: bool) -> io::Result<Socket> {
+fn plain_tcp(address: SocketAddr, mode: BindMode) -> io::Result<Socket> {
     let socket = Socket::new(
         Domain::for_address(address),
         Type::STREAM,
         Some(Protocol::TCP),
     )?;
     socket.set_reuse_address(true)?;
-    apply_reuse_port(&socket, reuse_port)?;
+    if mode == BindMode::Sibling {
+        enable_reuse_port(&socket)?;
+    }
     socket.bind(&address.into())?;
+    if mode == BindMode::PrimaryShared {
+        enable_reuse_port(&socket)?;
+    }
     socket.listen(1024)?;
     socket.set_nonblocking(true)?;
     Ok(socket)
@@ -182,23 +205,20 @@ fn tune_receive_buffer(socket: &Socket, address: SocketAddr, log_buffer: bool) {
     }
 }
 
-pub(crate) fn tcp_std(address: SocketAddr, reuse_port: bool) -> io::Result<std::net::TcpListener> {
-    let socket = match wildcard(Type::STREAM, Protocol::TCP, address, reuse_port)? {
+pub(crate) fn tcp_std(address: SocketAddr, mode: BindMode) -> io::Result<std::net::TcpListener> {
+    let socket = match wildcard(Type::STREAM, Protocol::TCP, address, mode)? {
         Wildcard::Bound(socket) => {
             socket.listen(1024)?;
             socket
         }
-        Wildcard::Other => plain_tcp(address, reuse_port)?,
-        Wildcard::NoIpv6(reason) => plain_tcp(fallback(address, &reason), reuse_port)?,
+        Wildcard::Other => plain_tcp(address, mode)?,
+        Wildcard::NoIpv6(reason) => plain_tcp(fallback(address, &reason), mode)?,
     };
     Ok(socket.into())
 }
 
-pub(crate) async fn tcp_with_reuseport(
-    address: SocketAddr,
-    reuse_port: bool,
-) -> io::Result<TcpListener> {
-    TcpListener::from_std(tcp_std(address, reuse_port)?)
+pub(crate) async fn tcp_with_mode(address: SocketAddr, mode: BindMode) -> io::Result<TcpListener> {
+    TcpListener::from_std(tcp_std(address, mode)?)
 }
 
 /// The peer address with an IPv4-mapped IPv6 address unmapped.
@@ -230,7 +250,7 @@ fn wildcard(
     ty: Type,
     protocol: Protocol,
     address: SocketAddr,
-    reuse_port: bool,
+    mode: BindMode,
 ) -> io::Result<Wildcard> {
     let SocketAddr::V6(v6) = address else {
         return Ok(Wildcard::Other);
@@ -246,8 +266,13 @@ fn wildcard(
     if ty == Type::STREAM {
         socket.set_reuse_address(true)?;
     }
-    apply_reuse_port(&socket, reuse_port)?;
+    if mode == BindMode::Sibling {
+        enable_reuse_port(&socket)?;
+    }
     socket.bind(&address.into())?;
+    if mode == BindMode::PrimaryShared {
+        enable_reuse_port(&socket)?;
+    }
     socket.set_nonblocking(true)?;
     Ok(Wildcard::Bound(socket))
 }
@@ -268,15 +293,20 @@ mod tests {
     #[test]
     fn the_ipv6_wildcard_is_bound_dual_stack_and_other_addresses_are_not_touched() {
         // `NoIpv6` (a system without IPv6) is the only other acceptable outcome.
-        if let Wildcard::Bound(socket) =
-            wildcard(Type::DGRAM, Protocol::UDP, "[::]:0".parse().unwrap(), false).unwrap()
+        if let Wildcard::Bound(socket) = wildcard(
+            Type::DGRAM,
+            Protocol::UDP,
+            "[::]:0".parse().unwrap(),
+            BindMode::Exclusive,
+        )
+        .unwrap()
         {
             assert!(!socket.only_v6().unwrap(), "IPV6_V6ONLY must be cleared");
         }
         for address in ["127.0.0.1:0", "[::1]:0"] {
             let address: SocketAddr = address.parse().unwrap();
             assert!(matches!(
-                wildcard(Type::STREAM, Protocol::TCP, address, false).unwrap(),
+                wildcard(Type::STREAM, Protocol::TCP, address, BindMode::Exclusive).unwrap(),
                 Wildcard::Other
             ));
         }
@@ -399,7 +429,7 @@ mod tests {
                 assert!(receive_buffer(socket).unwrap() >= reachable());
             }
             // The fallback path itself: the plain creation the NoIpv6 case uses.
-            let fallback = plain_udp("0.0.0.0:0".parse().unwrap(), false).unwrap();
+            let fallback = plain_udp("0.0.0.0:0".parse().unwrap(), BindMode::Exclusive).unwrap();
             tune_receive_buffer(&fallback, "0.0.0.0:0".parse().unwrap(), true);
             assert!(fallback.recv_buffer_size().unwrap() >= reachable());
             // Unchanged behaviour: a second bind of a bound UDP address is still refused.
@@ -409,6 +439,141 @@ mod tests {
                 io::ErrorKind::AddrInUse
             );
         });
+    }
+
+    #[test]
+    fn exclusive_mode_rejects_duplicate_and_allows_rebind_after_drop() {
+        for raw in ["127.0.0.1:0", "0.0.0.0:0", "[::]:0"] {
+            let addr: SocketAddr = raw.parse().unwrap();
+            let udp_primary = udp_std(addr, BindMode::Exclusive, false).unwrap();
+            let udp_bound = udp_primary.local_addr().unwrap();
+            assert_eq!(
+                udp_std(udp_bound, BindMode::Exclusive, false)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::AddrInUse,
+                "UDP exclusive duplicate must fail for {raw}"
+            );
+            drop(udp_primary);
+            let udp_rebound = udp_std(udp_bound, BindMode::Exclusive, false).unwrap();
+            assert_eq!(udp_rebound.local_addr().unwrap(), udp_bound);
+            drop(udp_rebound);
+
+            let tcp_primary = tcp_std(addr, BindMode::Exclusive).unwrap();
+            let tcp_bound = tcp_primary.local_addr().unwrap();
+            assert_eq!(
+                tcp_std(tcp_bound, BindMode::Exclusive).unwrap_err().kind(),
+                io::ErrorKind::AddrInUse,
+                "TCP exclusive duplicate must fail for {raw}"
+            );
+            drop(tcp_primary);
+            let tcp_rebound = tcp_std(tcp_bound, BindMode::Exclusive).unwrap();
+            assert_eq!(tcp_rebound.local_addr().unwrap(), tcp_bound);
+            drop(tcp_rebound);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn primary_shared_and_sibling_enforce_port_exclusivity_across_udp_tcp_and_wildcards() {
+        for raw in ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0", "[::]:0"] {
+            let addr: SocketAddr = raw.parse().unwrap();
+
+            // UDP: PrimaryShared claims exclusive ownership, siblings join, second primary fails.
+            let udp_primary = udp_std(addr, BindMode::PrimaryShared, false).unwrap();
+            let udp_actual = udp_primary.local_addr().unwrap();
+            let udp_siblings: Vec<_> = (0..3)
+                .map(|_| udp_std(udp_actual, BindMode::Sibling, false).unwrap())
+                .collect();
+            for conflict_mode in [BindMode::PrimaryShared, BindMode::Exclusive] {
+                assert_eq!(
+                    udp_std(udp_actual, conflict_mode, false)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::AddrInUse,
+                    "UDP {raw} must reject second instance ({conflict_mode:?})"
+                );
+            }
+            if raw == "[::]:0" {
+                let port = udp_actual.port();
+                for overlapping in [
+                    SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
+                    SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+                ] {
+                    assert_eq!(
+                        udp_std(overlapping, BindMode::PrimaryShared, false)
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::AddrInUse,
+                        "UDP [::]:{port} must block overlapping {overlapping}"
+                    );
+                }
+            }
+            drop(udp_siblings);
+            drop(udp_primary);
+            let udp_rebound = udp_std(udp_actual, BindMode::PrimaryShared, false).unwrap();
+            assert_eq!(udp_rebound.local_addr().unwrap(), udp_actual);
+            drop(udp_rebound);
+
+            // TCP: PrimaryShared claims exclusive ownership, siblings join, second primary fails.
+            let tcp_primary = tcp_std(addr, BindMode::PrimaryShared).unwrap();
+            let tcp_actual = tcp_primary.local_addr().unwrap();
+            let tcp_siblings: Vec<_> = (0..3)
+                .map(|_| tcp_std(tcp_actual, BindMode::Sibling).unwrap())
+                .collect();
+            for conflict_mode in [BindMode::PrimaryShared, BindMode::Exclusive] {
+                assert_eq!(
+                    tcp_std(tcp_actual, conflict_mode).unwrap_err().kind(),
+                    io::ErrorKind::AddrInUse,
+                    "TCP {raw} must reject second instance ({conflict_mode:?})"
+                );
+            }
+            if raw == "[::]:0" {
+                let port = tcp_actual.port();
+                for overlapping in [
+                    SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
+                    SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+                ] {
+                    assert_eq!(
+                        tcp_std(overlapping, BindMode::PrimaryShared)
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::AddrInUse,
+                        "TCP [::]:{port} must block overlapping {overlapping}"
+                    );
+                }
+            }
+            drop(tcp_siblings);
+            drop(tcp_primary);
+            let tcp_rebound = tcp_std(tcp_actual, BindMode::PrimaryShared).unwrap();
+            assert_eq!(tcp_rebound.local_addr().unwrap(), tcp_actual);
+            drop(tcp_rebound);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn primary_shared_rejects_preexisting_reuseport_socket_of_same_uid() {
+        // Simulate an already-running process of the same UID holding SO_REUSEPORT.
+        let ext_udp = udp_std("127.0.0.1:0".parse().unwrap(), BindMode::Sibling, false).unwrap();
+        let udp_addr = ext_udp.local_addr().unwrap();
+        assert_eq!(
+            udp_std(udp_addr, BindMode::PrimaryShared, false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AddrInUse
+        );
+        drop(ext_udp);
+
+        let ext_tcp = tcp_std("127.0.0.1:0".parse().unwrap(), BindMode::Sibling).unwrap();
+        let tcp_addr = ext_tcp.local_addr().unwrap();
+        assert_eq!(
+            tcp_std(tcp_addr, BindMode::PrimaryShared)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AddrInUse
+        );
+        drop(ext_tcp);
     }
 
     #[test]

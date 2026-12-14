@@ -45,7 +45,6 @@ pub struct TcpServer {
     idle_timeout: Duration,
     observer: Arc<QueryObserver>,
     control: crate::runtime_snapshot::RuntimeControl,
-    listener_tag: String,
     listener_addr: SocketAddr,
 }
 
@@ -72,27 +71,30 @@ impl TcpServer {
         listen: SocketAddr,
         supervised: bool,
     ) -> Result<Self, TcpServerError> {
-        Self::bind_listener_with_reuseport(assembly, declared, listen, supervised, false).await
+        Self::bind_listener_with_mode(
+            assembly,
+            declared,
+            listen,
+            supervised,
+            crate::bind::BindMode::Exclusive,
+        )
+        .await
     }
 
-    pub(crate) async fn bind_listener_with_reuseport(
+    pub(crate) async fn bind_listener_with_mode(
         assembly: &HostAssembly,
         declared: &crate::config::ListenerConfig,
         listen: SocketAddr,
         supervised: bool,
-        reuse_port: bool,
+        mode: crate::bind::BindMode,
     ) -> Result<Self, TcpServerError> {
         if declared.kind != ListenerKind::Tcp {
             return Err(TcpServerError::WrongListener(declared.kind));
         }
-        let idle_timeout = assembly
-            .config()
-            .listeners
-            .iter()
-            .find(|listener| listener.tag == declared.tag)
-            .and_then(|listener| listener.idle_timeout)
+        let idle_timeout = declared
+            .idle_timeout
             .ok_or(TcpServerError::MissingIdleTimeout)?;
-        let listener = crate::bind::tcp_with_reuseport(listen, reuse_port)
+        let listener = crate::bind::tcp_with_mode(listen, mode)
             .await
             .map_err(TcpServerError::Bind)?;
         Ok(Self {
@@ -101,7 +103,6 @@ impl TcpServer {
             idle_timeout,
             observer: assembly.observer_handle(),
             control: assembly.control(),
-            listener_tag: declared.tag.clone(),
             listener_addr: declared.listen,
         })
     }
@@ -113,7 +114,6 @@ impl TcpServer {
         idle_timeout: Duration,
         control: crate::runtime_snapshot::RuntimeControl,
         observer: Arc<QueryObserver>,
-        listener_tag: String,
         listener_addr: SocketAddr,
     ) -> Result<Self, TcpServerError> {
         let listener = TcpListener::from_std(listener).map_err(TcpServerError::Bind)?;
@@ -123,18 +123,17 @@ impl TcpServer {
             idle_timeout,
             observer,
             control,
-            listener_tag,
             listener_addr,
         })
     }
 
-    pub(crate) async fn bind_snapshot_with_reuseport(
+    pub(crate) async fn bind_snapshot_with_mode(
         control: crate::runtime_snapshot::RuntimeControl,
         observer: Arc<QueryObserver>,
         declared: &crate::config::ListenerConfig,
-        reuse_port: bool,
+        mode: crate::bind::BindMode,
     ) -> Result<Self, TcpServerError> {
-        let bound = crate::bind::tcp_with_reuseport(declared.listen, reuse_port)
+        let bound = crate::bind::tcp_with_mode(declared.listen, mode)
             .await
             .map_err(TcpServerError::Bind)?;
         Ok(Self {
@@ -142,7 +141,6 @@ impl TcpServer {
             listener: Arc::new(bound),
             observer,
             control,
-            listener_tag: declared.tag.clone(),
             listener_addr: declared.listen,
             idle_timeout: declared
                 .idle_timeout
@@ -151,11 +149,7 @@ impl TcpServer {
     }
 
     pub(crate) fn binding_key(&self) -> crate::runtime_snapshot::BindingKey {
-        (
-            self.listener_tag.clone(),
-            ListenerKind::Tcp,
-            self.listener_addr,
-        )
+        (ListenerKind::Tcp, self.listener_addr)
     }
 
     /// Binds the listener address declared by the compiled W1 YAML.
@@ -194,16 +188,20 @@ impl TcpServer {
                         Ok((stream, peer)) => {
                             let _ = stream.set_nodelay(true);
                             let control = self.control.clone();
-                            let listener_tag = self.listener_tag.clone();
                             let listener_addr = self.listener_addr;
                             let observer = Arc::clone(&self.observer);
-                            let idle_timeout = self.idle_timeout;
+                            let idle_timeout = if self.owners.is_none() {
+                                self.control
+                                    .tcp_idle_timeout(self.listener_addr)
+                                    .unwrap_or(self.idle_timeout)
+                            } else {
+                                self.idle_timeout
+                            };
                             let connection_shutdown = worker_shutdown.child_token();
                             tasks.spawn_local(async move {
                                 process_connection(ConnectionTask {
                                     stream,
                                     control,
-                                    listener_tag,
                                     listener_addr,
                                     observer,
                                     // A dual-stack socket reports IPv4 peers as
@@ -248,7 +246,6 @@ impl TcpServer {
 struct ConnectionTask {
     stream: TcpStream,
     control: crate::runtime_snapshot::RuntimeControl,
-    listener_tag: String,
     listener_addr: SocketAddr,
     observer: Arc<QueryObserver>,
     client_addr: SocketAddr,
@@ -661,7 +658,6 @@ async fn process_connection(task: ConnectionTask) {
     let ConnectionTask {
         mut stream,
         control,
-        listener_tag,
         listener_addr,
         observer,
         client_addr,
@@ -687,7 +683,6 @@ async fn process_connection(task: ConnectionTask) {
             let mut handled_sync = 0_usize;
             let mut frames_taken = 0_usize;
             let admitted_batch = control.with_admitted(
-                &listener_tag,
                 ListenerKind::Tcp,
                 listener_addr,
                 |snapshot, entry_sequence, enable_audit| {

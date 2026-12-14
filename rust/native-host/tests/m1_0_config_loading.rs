@@ -626,6 +626,87 @@ fn a_fatal_startup_error_reaches_both_stderr_and_the_log_file() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn second_multi_worker_process_with_same_uid_gets_port_conflict_and_rebinds_after_stop() {
+    let dir = TempDir::new("dual-process-reuseport");
+    let ((mut first, _stderr), port) = common::ports::retry_addr_in_use(|| {
+        let port = free_port();
+        dir.write(
+            "config.yaml",
+            &format!(
+                "log: {{ level: error }}\nplugins:\n  - tag: fwd\n    type: forward\n    args: {{ upstreams: [{{ addr: \"udp://127.0.0.1:15453\" }}] }}\n  - tag: entry\n    type: sequence\n    args: [{{ exec: reject 3 }}]\n{}{}",
+                listener("udp", "udp_server", &format!("127.0.0.1:{port}"), ""),
+                listener("tcp", "tcp_server", &format!("127.0.0.1:{port}"), "")
+            ),
+        );
+        let mut command = Command::new(env!("CARGO_BIN_EXE_atomdns"));
+        command
+            .env("ATOMDNS_WORKERS", "4")
+            .args(["start", "-d"])
+            .arg(dir.path())
+            .args(["-c", "config.yaml"])
+            .stdout(Stdio::null());
+        common::ports::spawn_ready(&mut command, Duration::from_secs(15), || {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            socket.send_to(&query(), ("127.0.0.1", port)).unwrap();
+            socket.recv_from(&mut [0; 512]).is_ok()
+        })
+        .map(|ready| (ready, port))
+    });
+
+    // A second multi-worker process running under the exact same UID must fail
+    // with a clear bind conflict instead of silently joining SO_REUSEPORT.
+    let second = Command::new(env!("CARGO_BIN_EXE_atomdns"))
+        .env("ATOMDNS_WORKERS", "4")
+        .args(["start", "-d"])
+        .arg(dir.path())
+        .args(["-c", "config.yaml"])
+        .output()
+        .unwrap();
+    assert_eq!(second.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains("bind failed"),
+        "expected bind conflict from second instance, got: {stderr}"
+    );
+
+    // First instance stays healthy and keeps answering queries.
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    sock.send_to(&query(), ("127.0.0.1", port)).unwrap();
+    let mut reply = [0_u8; 512];
+    let (n, _) = sock.recv_from(&mut reply).unwrap();
+    assert!(n >= 12 && (reply[3] & 15) == 3);
+
+    // Stopping the first instance releases the port cleanly for a fresh multi-worker start.
+    first.kill().unwrap();
+    first.wait().unwrap();
+
+    let mut third_cmd = Command::new(env!("CARGO_BIN_EXE_atomdns"));
+    third_cmd
+        .env("ATOMDNS_WORKERS", "4")
+        .args(["start", "-d"])
+        .arg(dir.path())
+        .args(["-c", "config.yaml"])
+        .stdout(Stdio::null());
+    let (mut third, _stderr3) =
+        common::ports::spawn_ready(&mut third_cmd, Duration::from_secs(15), || {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            socket.send_to(&query(), ("127.0.0.1", port)).unwrap();
+            socket.recv_from(&mut [0; 512]).is_ok()
+        })
+        .expect("rebind after stop must succeed");
+    third.kill().unwrap();
+    third.wait().unwrap();
+}
+
 #[test]
 fn log_file_is_appended_not_truncated() {
     let dir = TempDir::new("append");

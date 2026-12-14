@@ -21,7 +21,12 @@ pub(crate) struct RuntimeSnapshot {
 /// Stable host control handle; query graphs are captured at packet/frame admission.
 #[derive(Clone)]
 pub struct RuntimeControl(Arc<Control>);
-pub(crate) type BindingKey = (String, ListenerKind, std::net::SocketAddr);
+/// Listener ownership key: protocol + declared listen address (not YAML `tag`).
+///
+/// Keying by OS endpoint lets same-endpoint tag renames or routing/audit/timeout
+/// updates reuse the already-serving socket group atomically without prebinding
+/// unserved sockets on an active `SO_REUSEPORT` port.
+pub(crate) type BindingKey = (ListenerKind, std::net::SocketAddr);
 pub(crate) struct ListenerUpdate {
     pub add: Vec<(BindingKey, crate::assembly::DnsServer)>,
     pub worker_adds: Vec<Vec<(BindingKey, crate::assembly::BoundDnsSocket)>>,
@@ -68,11 +73,7 @@ impl Drop for ListenerUpdates {
 }
 
 fn bindings(config: &CompiledConfig) -> BTreeSet<BindingKey> {
-    config
-        .listeners
-        .iter()
-        .map(|l| (l.tag.clone(), l.kind, l.listen))
-        .collect()
+    config.listeners.iter().map(|l| (l.kind, l.listen)).collect()
 }
 struct Control {
     updates: Arc<ListenerMailbox>,
@@ -644,7 +645,7 @@ impl RuntimeControl {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .map(|((_, _, address), bytes)| (*address, *bytes))
+            .map(|((_, address), bytes)| (*address, *bytes))
             .collect();
         buffers.sort();
         buffers
@@ -768,22 +769,26 @@ impl RuntimeControl {
         let next = prepared.snapshot.as_ref().expect("prepared graph");
         let next_bindings = bindings(&next.config);
         let worker_count = self.worker_count();
-        let reuse_port = worker_count > 1;
+        let primary_mode = if worker_count > 1 {
+            crate::bind::BindMode::PrimaryShared
+        } else {
+            crate::bind::BindMode::Exclusive
+        };
         let mut add = Vec::new();
         let mut worker_adds: Vec<Vec<(BindingKey, crate::assembly::BoundDnsSocket)>> =
             (1..worker_count).map(|_| Vec::new()).collect();
         for listener in &next.config.listeners {
-            let key = (listener.tag.clone(), listener.kind, listener.listen);
+            let key = (listener.kind, listener.listen);
             if previous.contains(&key) {
                 continue;
             }
             let server = match listener.kind {
                 ListenerKind::Udp => crate::assembly::DnsServer::Udp(
-                    crate::udp::UdpServer::bind_snapshot_with_reuseport(
+                    crate::udp::UdpServer::bind_snapshot_with_mode(
                         self.clone(),
                         self.0.observer.clone(),
                         listener,
-                        reuse_port,
+                        primary_mode,
                     )
                     .await
                     .map_err(|error| match error {
@@ -799,11 +804,11 @@ impl RuntimeControl {
                     })?,
                 ),
                 ListenerKind::Tcp => crate::assembly::DnsServer::Tcp(
-                    crate::tcp::TcpServer::bind_snapshot_with_reuseport(
+                    crate::tcp::TcpServer::bind_snapshot_with_mode(
                         self.clone(),
                         self.0.observer.clone(),
                         listener,
-                        reuse_port,
+                        primary_mode,
                     )
                     .await
                     .map_err(|error| match error {
@@ -849,16 +854,16 @@ impl RuntimeControl {
                         }
                         error => AssemblyError::Runtime(error.to_string()),
                     })?;
-                    slot.push((key.clone(), bound));
+                    slot.push((key, bound));
                 }
             }
             add.push((key, server));
         }
-        prepared.retiring_bindings = Some(previous.difference(&next_bindings).cloned().collect());
+        prepared.retiring_bindings = Some(previous.difference(&next_bindings).copied().collect());
         prepared.listener_update = Some(ListenerUpdate {
             add,
             worker_adds,
-            remove: previous.difference(&next_bindings).cloned().collect(),
+            remove: previous.difference(&next_bindings).copied().collect(),
         });
         prepared.listeners_ready = true;
         Ok(prepared)
@@ -1393,7 +1398,6 @@ impl RuntimeControl {
     #[inline]
     pub(crate) fn with_admitted<R>(
         &self,
-        tag: &str,
         kind: ListenerKind,
         address: std::net::SocketAddr,
         f: impl FnOnce(&Arc<RuntimeSnapshot>, atomdns_sequence_core::SequenceId, bool) -> R,
@@ -1406,7 +1410,7 @@ impl RuntimeControl {
                 .config
                 .listeners
                 .iter()
-                .find(|l| l.tag == tag && l.kind == kind && l.listen == address)?;
+                .find(|l| l.kind == kind && l.listen == address)?;
             let entry_sequence = snapshot
                 .config
                 .program
@@ -1418,19 +1422,32 @@ impl RuntimeControl {
         })
     }
 
+    /// Reads the live TCP idle timeout for an accepted connection on `address`,
+    /// so same-endpoint hot-reloads take effect without rebinding sockets.
+    #[inline]
+    pub(crate) fn tcp_idle_timeout(
+        &self,
+        address: std::net::SocketAddr,
+    ) -> Option<std::time::Duration> {
+        self.0.current.with(|snapshot| {
+            snapshot
+                .config
+                .listeners
+                .iter()
+                .find(|l| l.kind == ListenerKind::Tcp && l.listen == address)
+                .and_then(|l| l.idle_timeout)
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn capture(
         &self,
-        tag: &str,
         kind: ListenerKind,
         address: std::net::SocketAddr,
     ) -> Option<AdmittedSnapshot> {
-        self.with_admitted(
-            tag,
-            kind,
-            address,
-            |snapshot, entry_sequence, enable_audit| snapshot.admit(entry_sequence, enable_audit),
-        )
+        self.with_admitted(kind, address, |snapshot, entry_sequence, enable_audit| {
+            snapshot.admit(entry_sequence, enable_audit)
+        })
     }
 
     /// Admits a query the host asks of itself: it runs the sequence `name` of
@@ -1545,26 +1562,14 @@ mod admission_tests {
             let control = host.control();
             let initial = control.view();
             let listener = &initial.config.listeners[0];
-            assert!(
-                control
-                    .capture(&listener.tag, listener.kind, listener.listen)
-                    .is_some()
-            );
+            assert!(control.capture(listener.kind, listener.listen).is_some());
             control.pause_admission().unwrap();
             assert!(!control.admission_open());
-            assert!(
-                control
-                    .capture(&listener.tag, listener.kind, listener.listen)
-                    .is_none()
-            );
+            assert!(control.capture(listener.kind, listener.listen).is_none());
             assert!(std::sync::Arc::ptr_eq(&initial, &control.view()));
             control.resume_admission();
             assert!(control.admission_open());
-            assert!(
-                control
-                    .capture(&listener.tag, listener.kind, listener.listen)
-                    .is_some()
-            );
+            assert!(control.capture(listener.kind, listener.listen).is_some());
             control.enter_recovery_required();
             assert!(!control.admission_open());
             control.resume_admission();
@@ -1935,12 +1940,12 @@ mod admission_tests {
             }
             let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1",old_port)).await.unwrap();
             let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let in_flight: Vec<_> = old_bindings.iter().map(|l| control.capture(&l.tag,l.kind,l.listen).unwrap()).collect();
+            let in_flight: Vec<_> = old_bindings.iter().map(|l| control.capture(l.kind,l.listen).unwrap()).collect();
             write_pair(free_pair());
             let prepared = control.prepare_host(crate::load_and_compile(&path).unwrap()).await.unwrap();
             control.install(prepared).unwrap();
             for binding in &old_bindings {
-                assert!(control.capture(&binding.tag,binding.kind,binding.listen).is_none(),"old socket must not capture a new-generation datagram/frame before asynchronous cancellation");
+                assert!(control.capture(binding.kind,binding.listen).is_none(),"old socket must not capture a new-generation datagram/frame before asynchronous cancellation");
             }
             let query = [1,2,1,0,0,1,0,0,0,0,0,0,1,b'x',0,0,1,0,1];
             udp.send_to(&query,("127.0.0.1",old_port)).await.unwrap();
@@ -1955,7 +1960,7 @@ mod admission_tests {
             drop(in_flight);
             // The held receiver owns staged sockets; no candidate accept loop ran.
             drop(updates);
-            for binding in old_bindings { control.listener_finished(&(binding.tag,binding.kind,binding.listen)); }
+            for binding in old_bindings { control.listener_finished(&(binding.kind,binding.listen)); }
             control.close().await.unwrap();
         });
         std::fs::remove_dir_all(root).unwrap();
@@ -2008,6 +2013,214 @@ mod admission_tests {
             }
         });
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn same_endpoint_tag_rename_reuses_sockets_atomically_and_failed_reload_preserves_live_listeners()
+    {
+        let udp_port = free_pair();
+        let tcp_port = free_pair();
+        let occupied_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let occupied_port = occupied_udp.local_addr().unwrap().port();
+        let build_yaml = |udp_tag: &str, tcp_tag: &str, ip: &str, extra: &str| {
+            format!(
+                "log: {{level: error}}\nplugins:\n  - tag: fwd\n    type: forward\n    args: {{upstreams: [{{addr: 'udp://127.0.0.1:15999'}}]}}\n  - tag: local_hosts\n    type: hosts\n    args: {{entries: ['rename.example {ip}']}}\n  - tag: entry\n    type: sequence\n    args: [{{exec: $local_hosts}}, {{exec: accept}}]\n  - tag: {udp_tag}\n    type: udp_server\n    args: {{entry: entry, listen: '127.0.0.1:{udp_port}', enable_audit: false}}\n  - tag: {tcp_tag}\n    type: tcp_server\n    args: {{entry: entry, listen: '127.0.0.1:{tcp_port}', idle_timeout: 5, enable_audit: false}}\n{extra}"
+            )
+        };
+        let workers = if cfg!(target_os = "linux") { 4 } else { 1 };
+        let initial = crate::compile_yaml(&build_yaml("udp_v1", "tcp_v1", "192.0.2.10", "")).unwrap();
+        let host = crate::HostAssembly::with_options(
+            initial,
+            crate::HostOptions::default().with_workers(workers),
+        )
+        .unwrap();
+        let query = |id: u16| -> Vec<u8> {
+            let mut q = Vec::from(id.to_be_bytes());
+            q.extend_from_slice(&[
+                1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 6, b'r', b'e', b'n', b'a', b'm', b'e', 7, b'e',
+                b'x', b'a', b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1,
+            ]);
+            q
+        };
+        host.block_on(async {
+            let control = host.control();
+            let bound = host.bind_host().await.unwrap();
+            let shutdown = atomdns_upstream_core::TransportCancellation::new();
+            let serving = tokio::task::spawn_local(bound.serve(shutdown.clone()));
+            tokio::task::yield_now().await;
+
+            let assert_udp_ip = |expected: [u8; 4], base_id: u16| async move {
+                let target: std::net::SocketAddr = format!("127.0.0.1:{udp_port}").parse().unwrap();
+                for i in 0..24_u16 {
+                    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    sock.send_to(&query(base_id + i), target).await.unwrap();
+                    let mut buf = [0_u8; 512];
+                    let (n, _) =
+                        tokio::time::timeout(std::time::Duration::from_secs(2), sock.recv_from(&mut buf))
+                            .await
+                            .expect("udp reply timeout")
+                            .unwrap();
+                    assert_eq!(&buf[n - 4..n], &expected, "unexpected UDP A record");
+                }
+            };
+            let assert_tcp_ip = |expected: [u8; 4], base_id: u16| async move {
+                let target: std::net::SocketAddr = format!("127.0.0.1:{tcp_port}").parse().unwrap();
+                for i in 0..4_u16 {
+                    let mut stream = tokio::net::TcpStream::connect(target).await.unwrap();
+                    let q = query(base_id + i);
+                    stream
+                        .write_all(&u16::try_from(q.len()).unwrap().to_be_bytes())
+                        .await
+                        .unwrap();
+                    stream.write_all(&q).await.unwrap();
+                    let mut len_buf = [0_u8; 2];
+                    tokio::time::timeout(std::time::Duration::from_secs(2), stream.read_exact(&mut len_buf))
+                        .await
+                        .expect("tcp len timeout")
+                        .unwrap();
+                    let mut body = vec![0_u8; usize::from(u16::from_be_bytes(len_buf))];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(
+                        &body[body.len() - 4..],
+                        &expected,
+                        "unexpected TCP A record"
+                    );
+                }
+            };
+
+            assert_udp_ip([192, 0, 2, 10], 0x1000).await;
+            assert_tcp_ip([192, 0, 2, 10], 0x1100).await;
+
+            // Rename both listener tags on the exact same endpoints and switch answers:
+            // must reuse live sockets atomically with zero candidate rebind.
+            let renamed =
+                crate::compile_yaml(&build_yaml("udp_v2", "tcp_v2", "192.0.2.20", "")).unwrap();
+            let prepared = control.prepare_host(renamed).await.unwrap();
+            assert!(
+                prepared.listeners_ready && prepared.listener_update.is_none(),
+                "same-endpoint tag rename must reuse existing socket group without prebinding"
+            );
+            assert_eq!(control.install(prepared).unwrap(), 1);
+            control.retire().await.unwrap();
+
+            assert_udp_ip([192, 0, 2, 20], 0x2000).await;
+            assert_tcp_ip([192, 0, 2, 20], 0x2100).await;
+
+            // A failed reload attempting to add a conflicting port must return ListenerConflict
+            // and leave the live listeners untouched and answering.
+            let conflicting_extra = format!(
+                "  - tag: conflict_udp\n    type: udp_server\n    args: {{entry: entry, listen: '127.0.0.1:{occupied_port}', enable_audit: false}}\n"
+            );
+            let conflicting = crate::compile_yaml(&build_yaml(
+                "udp_v3",
+                "tcp_v3",
+                "192.0.2.30",
+                &conflicting_extra,
+            ))
+            .unwrap();
+            let err = control.prepare_host(conflicting).await.err().expect("conflict");
+            assert!(
+                matches!(err, crate::AssemblyError::ListenerConflict(_)),
+                "expected ListenerConflict, got {err:?}"
+            );
+            assert_eq!(control.generation(), 1);
+            assert_udp_ip([192, 0, 2, 20], 0x3000).await;
+            assert_tcp_ip([192, 0, 2, 20], 0x3100).await;
+
+            // Moving a listener to a fresh port drains all workers cleanly and serves the new port.
+            let next_udp_port = free_pair();
+            let moved_yaml = format!(
+                "log: {{level: error}}\nplugins:\n  - tag: fwd\n    type: forward\n    args: {{upstreams: [{{addr: 'udp://127.0.0.1:15999'}}]}}\n  - tag: local_hosts\n    type: hosts\n    args: {{entries: ['rename.example 192.0.2.40']}}\n  - tag: entry\n    type: sequence\n    args: [{{exec: $local_hosts}}, {{exec: accept}}]\n  - tag: udp_moved\n    type: udp_server\n    args: {{entry: entry, listen: '127.0.0.1:{next_udp_port}', enable_audit: false}}\n  - tag: tcp_v2\n    type: tcp_server\n    args: {{entry: entry, listen: '127.0.0.1:{tcp_port}', idle_timeout: 5, enable_audit: false}}\n"
+            );
+            let prepared_move = control
+                .prepare_host(crate::compile_yaml(&moved_yaml).unwrap())
+                .await
+                .unwrap();
+            assert!(prepared_move.listener_update.is_some());
+            assert_eq!(control.install(prepared_move).unwrap(), 2);
+            control.retire().await.unwrap();
+
+            // Old UDP port is released across all workers and can be rebound immediately.
+            let rebound_old = std::net::UdpSocket::bind(("127.0.0.1", udp_port))
+                .expect("retired UDP port must be released across all workers");
+            drop(rebound_old);
+
+            // New UDP port answers immediately across workers.
+            let moved_target: std::net::SocketAddr =
+                format!("127.0.0.1:{next_udp_port}").parse().unwrap();
+            for i in 0..16_u16 {
+                let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                sock.send_to(&query(0x4000 + i), moved_target).await.unwrap();
+                let mut buf = [0_u8; 512];
+                let (n, _) =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), sock.recv_from(&mut buf))
+                        .await
+                        .expect("moved udp reply timeout")
+                        .unwrap();
+                assert_eq!(&buf[n - 4..n], &[192, 0, 2, 40]);
+            }
+
+            shutdown.cancel();
+            serving.await.unwrap().unwrap();
+        });
+        drop(occupied_udp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wildcard_to_ipv4_same_port_hot_reload_is_rejected_without_touching_live_listener() {
+        let port = free_pair();
+        let make_yaml = |listen: &str, ip: &str| {
+            format!(
+                "log: {{level: error}}\nplugins:\n  - tag: fwd\n    type: forward\n    args: {{upstreams: [{{addr: 'udp://127.0.0.1:15999'}}]}}\n  - tag: local_hosts\n    type: hosts\n    args: {{entries: ['wild.example {ip}']}}\n  - tag: entry\n    type: sequence\n    args: [{{exec: $local_hosts}}, {{exec: accept}}]\n  - tag: udp_in\n    type: udp_server\n    args: {{entry: entry, listen: '{listen}', enable_audit: false}}\n  - tag: tcp_in\n    type: tcp_server\n    args: {{entry: entry, listen: '{listen}', idle_timeout: 5, enable_audit: false}}\n"
+            )
+        };
+        let host = crate::HostAssembly::with_options(
+            crate::compile_yaml(&make_yaml(&format!(":{port}"), "192.0.2.55")).unwrap(),
+            crate::HostOptions::default().with_workers(4),
+        )
+        .unwrap();
+        host.block_on(async {
+            let control = host.control();
+            let bound = host.bind_host().await.unwrap();
+            let shutdown = atomdns_upstream_core::TransportCancellation::new();
+            let serving = tokio::task::spawn_local(bound.serve(shutdown.clone()));
+            tokio::task::yield_now().await;
+
+            // Switching [::]:port -> 0.0.0.0:port changes SocketAddr on an active port and must
+            // fail cleanly before altering any live listener.
+            let err = control
+                .prepare_host(
+                    crate::compile_yaml(&make_yaml(&format!("0.0.0.0:{port}"), "192.0.2.66"))
+                        .unwrap(),
+                )
+                .await
+                .err()
+                .expect("wildcard overlap must be rejected");
+            assert!(
+                matches!(err, crate::AssemblyError::ListenerConflict(_)),
+                "expected ListenerConflict, got {err:?}"
+            );
+
+            // Live [::]:port listener still serves IPv4 queries cleanly.
+            let mut q = vec![0x77, 0x11];
+            q.extend_from_slice(&[
+                1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 4, b'w', b'i', b'l', b'd', 7, b'e', b'x', b'a',
+                b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1,
+            ]);
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            sock.send_to(&q, ("127.0.0.1", port)).await.unwrap();
+            let mut buf = [0_u8; 512];
+            let (n, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), sock.recv_from(&mut buf))
+                    .await
+                    .expect("live wildcard still answers")
+                    .unwrap();
+            assert_eq!(&buf[n - 4..n], &[192, 0, 2, 55]);
+
+            shutdown.cancel();
+            serving.await.unwrap().unwrap();
+        });
     }
 }
 
