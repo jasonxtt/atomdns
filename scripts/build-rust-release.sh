@@ -2,8 +2,11 @@
 # Builds the release artifacts for a tag on a Linux x86_64 host: atomdns-linux-<variant>.tar.gz
 # (one file, `atomdns`; the variant is amd64 by default), atomdns-webui.tar.gz (the WebUI package:
 # the files of <config root>/ui/main/ at the top level plus the optional glass UI under
-# bundled-ui/lg/ for <config root>/ui/lg/) and atomdns-update-manifest.json. Nothing is
-# published; attach the files to a GitHub release named like the tag by hand or from CI.
+# bundled-ui/lg/ for <config root>/ui/lg/), atomdns-update-manifest.json and the two configuration
+# packages: config_rust_up.zip (the committed config/incremental/config_rust_up.zip, which the manifest
+# points at as an asset of this release) and config_rust.zip (the fresh-install package, built from
+# config/full/config_rust/ and this WebUI). Nothing is published; attach every file to a GitHub release
+# named like the tag by hand or from CI.
 #   scripts/build-rust-release.sh vX.Y.Z [out-dir]
 # VARIANTS="amd64 amd64-v3 amd64-musl arm64 armv7 arm64-gnu armv7-gnu" builds more program packages (default: amd64).
 # amd64-v3 is the glibc build with -C target-cpu=x86-64-v3; amd64-musl (Alpine), arm64 and armv7 are static musl
@@ -15,7 +18,8 @@
 # on musl/Alpine systems; the ARM packages are for manual installs and the Docker image.
 # PREBUILT=<path to an already built atomdns> replaces the amd64 build (it must report the same tag).
 # PREBUILT_WEBUI=<atomdns-webui.tar.gz> skips the WebUI build (its ui_version must be the tag).
-# RUST_CONFIG_PACKAGE=<config_rust_up.zip> is passed on to generate-rust-update-manifest.sh.
+# RUST_CONFIG_PACKAGE=<config_rust_up.zip> replaces the committed incremental package (it must still
+# match scripts/rust-release-metadata.json).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -109,4 +113,11 @@ for manifest in ui-manifest.json bundled-ui/lg/ui-manifest.json; do
 done
 
 "${ROOT_DIR}/scripts/generate-rust-update-manifest.sh" "${TAG}" "${OUT}"
+
+# Configuration packages. The incremental one is published only when the manifest points at it.
+rm -f "${OUT}/config_rust_up.zip" "${OUT}/config_rust.zip"
+if jq -e '.config.url' "${OUT}/atomdns-update-manifest.json" >/dev/null; then
+  cp "${RUST_CONFIG_PACKAGE:-${ROOT_DIR}/config/incremental/config_rust_up.zip}" "${OUT}/config_rust_up.zip"
+fi
+"${ROOT_DIR}/config/full/build_config_rust_zip.sh" "${WEBUI}" "${OUT}/config_rust.zip"
 echo "built ${VARIANTS:-amd64} and ${WEBUI}"

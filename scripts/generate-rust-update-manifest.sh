@@ -2,12 +2,13 @@
 # Writes atomdns-update-manifest.json for a release: the sha256 of every
 # atomdns-*.tar.gz in the artifact directory (the program and the WebUI, both required), the configuration schema/package ID the
 # program requires (read from the Rust source and checked against the release metadata),
-# and the configuration package URL + sha256 once the package is published. The asset
-# names must equal the constants of the updater (RELEASE_ASSET, WEBUI_ASSET, MANIFEST_ASSET).
+# and the configuration package URL + sha256. The asset names must equal the constants of the
+# updater (RELEASE_ASSET, WEBUI_ASSET, MANIFEST_ASSET).
 #   scripts/generate-rust-update-manifest.sh vX.Y.Z <artifact-dir> [output]
 # RUST_RELEASE_METADATA=<file> uses another metadata file (tests).
-# RUST_CONFIG_PACKAGE=<config_rust_up.zip> checks that local file against the metadata instead of
-# downloading config.url (the package is a release asset, so the URL does not exist before the release).
+# The configuration package is config/incremental/config_rust_up.zip (RUST_CONFIG_PACKAGE=<file>
+# checks another file). It must match config.sha256 of the metadata and is published as an asset of
+# the same release, so the manifest points at .../releases/download/<tag>/config_rust_up.zip.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -16,6 +17,8 @@ SOURCE="${ROOT_DIR}/rust/native-host/src/update/mod.rs"
 VERSION="${1:?version tag is required (vX.Y.Z)}"
 ARTIFACT_DIR="${2:?artifact directory is required}"
 RELEASE_ASSET="atomdns-linux-amd64.tar.gz"
+CONFIG_ASSET="config_rust_up.zip"
+RELEASE_DOWNLOAD="https://github.com/jasonxtt/atomdns/releases/download"
 WEBUI_ASSET="atomdns-webui.tar.gz"
 MANIFEST_ASSET="atomdns-update-manifest.json"
 OUTPUT="${3:-${ARTIFACT_DIR}/${MANIFEST_ASSET}}"
@@ -68,15 +71,14 @@ if [ -z "${code_schema}" ] || [ -z "${code_package_id}" ] \
   exit 1
 fi
 
-config_url="$(jq -r '.config.url // empty' "${METADATA}")"
 config_sha="$(jq -r '.config.sha256 // empty' "${METADATA}")"
-if [ -n "${config_url}" ]; then
-  if [ -n "${RUST_CONFIG_PACKAGE:-}" ]; then
-    config_tmp="${RUST_CONFIG_PACKAGE}"
-  else
-    config_tmp="$(mktemp)"
-    trap 'rm -f "${config_tmp}"' EXIT
-    curl -fsSL --retry 3 "${config_url}" -o "${config_tmp}"
+config_url=""
+if [ -n "${config_sha}" ]; then
+  config_tmp="${RUST_CONFIG_PACKAGE:-${ROOT_DIR}/config/incremental/${CONFIG_ASSET}}"
+  config_url="${RELEASE_DOWNLOAD}/${VERSION}/${CONFIG_ASSET}"
+  if [ ! -f "${config_tmp}" ]; then
+    echo "configuration package ${config_tmp} is missing" >&2
+    exit 1
   fi
   if [ "$(hash_file "${config_tmp}")" != "${config_sha}" ]; then
     echo "config package hash does not match release metadata" >&2
@@ -92,8 +94,11 @@ fi
 
 jq \
   --arg version "${VERSION}" \
+  --arg config_url "${config_url}" \
+  --arg config_sha "${config_sha}" \
   --argjson artifacts "${artifacts}" \
-  'if ((.config.url // "") == "") then del(.config) else . end | . + {version: $version, artifacts: $artifacts}' \
+  'if $config_url == "" then del(.config) else .config = {url: $config_url, sha256: $config_sha} end
+   | . + {version: $version, artifacts: $artifacts}' \
   "${METADATA}" >"${OUTPUT}"
 
 echo "generated ${OUTPUT}"

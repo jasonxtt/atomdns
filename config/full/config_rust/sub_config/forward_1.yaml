@@ -1,0 +1,483 @@
+# ==============================================================================
+# 结果序列：一次查询的最后一步
+# ==============================================================================
+# process_listed.yaml / process_v4.yaml / process_v6.yaml 决定「这个域名该直连还是代理」之后，调用这里的序列去执行：
+# 查哪个上游、要不要先看缓存、要不要把结果记入学习名单、最后 exit 结束整个查询。
+# 每个序列开头的 flow_setter 把「走了哪个序列、哪个上游」写进审计记录。
+#
+# 命名规则：sequence_<去向>[_addlist|_sv4][_exit][_requery]
+#   去向   local       国内 DNS，返回真实 IP
+#          localfake   国内 FakeIP（外部 FakeIP 服务，cn_fakeip 开启时用）
+#          google      国外 DNS，返回真实 IP（google_node 带 ECS，在 forward_nocn_ecs.yaml）
+#          fakeip      代理：按「DNS 分流模式」给 FakeIP（proxy_fakeip）或国外真实 IP（proxy_realip）
+#   addlist  同时把域名记入学习名单（直连类记「记忆直连」，代理类记「记忆代理」）。只有列表外探测（process_v4.yaml）用它：
+#            静态名单（白名单、直连域名、中国域名、灰名单、代理域名、非中国域名）的判断永远优先于学习结果，记了也用不上，所以不记
+#   sv4      刷新时用：国内没有 IPv4、国外有非国内 IPv4 时记为「特殊域名」并改走代理
+#   exit     最后执行 exit 结束整个查询
+#   requery  刷新分流缓存时用的版本：国内没有结果会再问国外，并记忆无 V4 / 无 V6 / 特殊域名
+# 带缓存（cache_cn / cache_google / cache_cnmihomo）的序列命中缓存时会提前把结果交回调用者，调用者需要自己再 exit。
+#
+# 本文件的顺序：上游组（nocnfake、cnfake）→ 国内 → 国内 FakeIP → 国外 → 代理（FakeIP / 真实 IP）→ 国内入口。
+plugins:
+#向 sing-box / mihomo 请求代理域名的 FakeIP
+  - tag: nocnfake
+    type: aliapi
+    args:
+      show_when: flag dns_mode=fakeip           #只影响 WebUI：仅 FakeIP 分流时在上游设置与概览显示此组
+      concurrent: 1
+      proxy: $main_proxy                        #本组条目可用 use_proxy: true 选择走代理（默认都不走）；定义: sub_config/settings.yaml
+      upstreams:
+        - tag: sing-box
+          addr: "udp://127.0.0.1:6666"
+
+#向 mihomo 请求国内域名的 FakeIP
+  - tag: cnfake
+    type: aliapi
+    args:
+      show_when: flag cn_fakeip                 #只影响 WebUI：仅「国内域名 FakeIP」开启时显示此组
+      concurrent: 1
+      proxy: $main_proxy                        #本组条目可用 use_proxy: true 选择走代理（默认都不走）；定义: sub_config/settings.yaml
+      upstreams:
+        - tag: cnfake
+          addr: "udp://127.0.0.1:1053"
+
+#国内 DNS 要真实 IP 并结束（静态直连名单、cnfakeipfilter、兼容模式的记忆直连）
+  - tag: sequence_local_exit
+    type: sequence
+    args:
+      - exec: flow_setter sequence=sequence_local_exit upstream=domestic
+      - matches: flag lazy_cache                    #定义: sub_config/flags.yaml
+        exec: $cache_cn                             #定义: sub_config/cache.yaml
+      - exec: $domestic                             #定义: sub_config/forward_local.yaml
+      - exec: cname_remover
+      - exec: $learn_nov6_empty                     #AAAA 无全球单播 IPv6 且 rcode 为 0/3：记忆无V6（A 查询时什么都不做）；定义: sub_config/route_learner.yaml
+      - exec: exit
+
+#国内 DNS 查询（带 cache_cn）并在 cache_cn 边界内检测污染 IP：
+#A 应答全部命中 poisoned_ip 时立即学习 sv4 + 记忆代理（含后台 lazy 刷新路径），
+#并标记 fast_mark 22 + drop_resp，避免把污染结果写入 cache_cn
+  - tag: sequence_local_poison_check
+    type: sequence
+    args:
+      - exec: flow_setter sequence=sequence_local_poison_check upstream=domestic
+      - matches: flag lazy_cache                    #定义: sub_config/flags.yaml
+        exec: $cache_cn                             #定义: sub_config/cache.yaml
+      - exec: $domestic                             #定义: sub_config/forward_local.yaml
+      - exec: cname_remover
+      - matches:
+        - qtype 1
+        - "resp_ip_all $poisoned_ip"                #定义: sub_config/poisoned_ip.yaml
+        exec:
+          - $learn_poisoned                         #特殊域名 + 记忆代理；定义: sub_config/route_learner.yaml
+          - fast_mark 22
+          - drop_resp
+
+#中国域名（geosite_cn）在开启「污染识别」时的普通查询：命中污染 IP 时学进 sv4 + 记忆代理并改走代理
+  - tag: sequence_local_geosite_cn_exit
+    type: sequence
+    args:
+      - exec: $sequence_local_poison_check          #定义: 本文件
+      - matches: fast_mark 22
+        exec: $sequence_poison_proxy_exit           #定义: 本文件（已在 sequence_local_poison_check 完成学习）
+      - matches:
+        - qtype 1
+        - "resp_ip_all $poisoned_ip"                #兜底：命中开启开关前遗留在 cache_cn 中的污染缓存
+        exec:
+          - drop_resp
+          - $learn_poisoned                         #定义: sub_config/route_learner.yaml
+          - $sequence_poison_proxy_exit             #定义: 本文件
+      - exec: $learn_nov6_empty                     #AAAA 无全球单播 IPv6 且 rcode 为 0/3：记忆无V6；定义: sub_config/route_learner.yaml
+      - exec: exit
+
+#刷新时中国域名（geosite_cn，开启污染识别）：
+#  1. 国内 A 应答全部命中污染 IP → 续期 sv4 + 记忆代理并改走代理；
+#  2. 国内无 IPv4 → 同 sequence_local_sv4_exit_requery 再问国外，确认无 V4 或特殊域名；
+#  3. 国内返回正常 IPv4 → 不再续期污染学习（旧记录按 TTL 自然过期），返回国内 IP。
+  - tag: sequence_local_geosite_cn_requery
+    type: sequence
+    args:
+      - exec: $sequence_local_poison_check          #定义: 本文件
+      - matches: fast_mark 22
+        exec: $sequence_poison_proxy_exit           #定义: 本文件（已在 sequence_local_poison_check 续期学习）
+      - matches:
+        - qtype 1
+        - "resp_ip_all $poisoned_ip"                #定义: sub_config/poisoned_ip.yaml
+        exec:
+          - drop_resp
+          - $learn_poisoned                         #定义: sub_config/route_learner.yaml
+          - $sequence_poison_proxy_exit             #定义: 本文件
+      - exec: $learn_nov6_empty                     #AAAA 无全球单播 IPv6 且 rcode 为 0/3：记忆无V6；定义: sub_config/route_learner.yaml
+      - matches:
+        - qtype 1                                   #A请求
+        - "!resp_ip 0.0.0.0/0"
+        exec: fast_mark 19
+      - matches: fast_mark 19
+        exec:
+          - flow_setter sequence=sequence_local_geosite_cn_requery upstream=foreign
+          - $foreign                                #定义: sub_config/forward_nocn.yaml
+      - exec: $learn_nov4_empty                     #A 无 IPv4 且 rcode 为 0/3：记忆无V4；定义: sub_config/route_learner.yaml
+      - matches:
+        - fast_mark 19                              #A请求
+        - "resp_ip 0.0.0.0/0"                       #有IP
+        - "!resp_ip $geoip_cn"                      #但是没有cn ip；定义: sub_config/rule_set.yaml
+        - flag dns_mode=fakeip                      #FakeIP 分流：改问 sing-box 要 FakeIP；定义: sub_config/flags.yaml
+        exec:
+          - $learn_sv4_listed                       #特殊域名；定义: sub_config/route_learner.yaml
+          - drop_resp
+          - flow_setter sequence=sequence_local_geosite_cn_requery upstream=nocnfake
+          - $nocnfake                               #定义: 本文件
+          - exit
+      - matches:
+        - fast_mark 19                              #A请求
+        - "resp_ip 0.0.0.0/0"                       #有IP
+        - "!resp_ip $geoip_cn"                      #但是没有cn ip；定义: sub_config/rule_set.yaml
+        - flag dns_mode=realip                      #RealIP 分流：保留国外真实 IP，不问 sing-box
+        exec:
+          - $learn_sv4_listed                       #特殊域名；定义: sub_config/route_learner.yaml
+          - exit
+      - exec: exit
+
+#刷新时中国域名（geosite_cn，开启污染识别且 cn_fakeip 开启）：同上，直连时改要国内 FakeIP
+  - tag: sequence_localfake_geosite_cn_requery
+    type: sequence
+    args:
+      - exec: $domestic                             #定义: sub_config/forward_local.yaml
+      - exec: cname_remover
+      - matches:
+        - qtype 1
+        - "resp_ip_all $poisoned_ip"                #定义: sub_config/poisoned_ip.yaml
+        exec:
+          - drop_resp
+          - $learn_poisoned                         #定义: sub_config/route_learner.yaml
+          - $sequence_poison_proxy_exit             #定义: 本文件
+      - exec: $learn_nov6_empty                     #AAAA 无全球单播 IPv6 且 rcode 为 0/3：记忆无V6；定义: sub_config/route_learner.yaml
+      - matches:
+        - qtype 1                                   #A请求
+        - "!resp_ip 0.0.0.0/0"
+        exec: fast_mark 19
+      - matches: fast_mark 19
+        exec:
+          - flow_setter sequence=sequence_localfake_geosite_cn_requery upstream=foreign
+          - $foreign                                #定义: sub_config/forward_nocn.yaml
+      - exec: $learn_nov4_empty                     #A 无 IPv4 且 rcode 为 0/3：记忆无V4；定义: sub_config/route_learner.yaml
+      - matches:
+        - fast_mark 19                              #A请求
+        - "resp_ip 0.0.0.0/0"                       #有IP
+        - "!resp_ip $geoip_cn"                      #但是没有cn ip；定义: sub_config/rule_set.yaml
+        - flag dns_mode=fakeip                      #FakeIP 分流：改问 sing-box 要 FakeIP；定义: sub_config/flags.yaml
+        exec:
+          - $learn_sv4_listed                       #特殊域名；定义: sub_config/route_learner.yaml
+          - drop_resp
+          - flow_setter sequence=sequence_localfake_geosite_cn_requery upstream=nocnfake
+          - $nocnfake                               #定义: 本文件
+          - exit
+      - matches:
+        - fast_mark 19                              #A请求
+        - "resp_ip 0.0.0.0/0"                       #有IP
+        - "!resp_ip $geoip_cn"                      #但是没有cn ip；定义: sub_config/rule_set.yaml
+        - flag dns_mode=realip                      #RealIP 分流：保留国外真实 IP，不问 sing-box
+        exec:
+          - $learn_sv4_listed                       #特殊域名；定义: sub_config/route_learner.yaml
+          - exit
+      - exec: drop_resp
+      - exec: flow_setter sequence=sequence_localfake_geosite_cn_requery upstream=cnfake
+      - matches: flag lazy_cache                    #定义: sub_config/flags.yaml
+        exec: $cache_cnmihomo                       #定义: sub_config/cache.yaml
+      - exec: $cnfake                               #定义: 本文件
+      - exec: ttl 5
+      - exec: exit
+
+  - tag: sequence_local_exit_requery
+    type: sequence
+    args:
+      - exec: flow_setter sequence=sequence_local_exit_requery upstream=domestic
+      - matches: flag lazy_cache                    #定义: sub_config/flags.yaml
+        exec: $cache_cn                             #定义: sub_config/cache.yaml
+      - exec: $domestic                             #定义: sub_config/forward_local.yaml
+      - exec: cname_remover
+      - matches:
+        - qtype 1                                   #A请求
+        - "!resp_ip 0.0.0.0/0"
+        exec:
+          - flow_setter sequence=sequence_local_exit_requery upstream=foreign
+          - $foreign                                #定义: sub_config/forward_nocn.yaml
+      - exec: $learn_nov4_empty                     #A 无 IPv4 且 rcode 为 0/3：记忆无V4；定义: sub_config/route_learner.yaml
+      - exec: $learn_nov6_empty                     #AAAA 无全球单播 IPv6 且 rcode 为 0/3：记忆无V6；定义: sub_config/route_learner.yaml
+      - exec: exit
+
+#刷新时静态直连名单的域名：国内没有 IPv4 时再问国外，国外有非国内 IPv4 就记为特殊域名并改走代理
+  - tag: sequence_local_sv4_exit_requery
+    type: sequence
+    args:
+      - exec: flow_setter sequence=sequence_local_sv4_exit_requery upstream=domestic
+      - matches: flag lazy_cache                    #定义: sub_config/flags.yaml
+        exec: $cache_cn                             #定义: sub_config/cache.yaml
+      - exec: $domestic                             #定义: sub_config/forward_local.yaml
+      - exec: cname_remover
+      - exec: $learn_nov6_empty                     #AAAA 无全球单播 IPv6 且 rcode 为 0/3：记忆无V6；定义: sub_config/route_learner.yaml
+      - matches:
+        - qtype 1                                   #A请求
+        - "!resp_ip 0.0.0.0/0"
+        exec: fast_mark 19
+      - matches: fast_mark 19
+        exec:
+          - flow_setter sequence=sequence_local_sv4_exit_requery upstream=foreign
+          - $foreign                                #定义: sub_config/forward_nocn.yaml
+      - exec: $learn_nov4_empty                     #A 无 IPv4 且 rcode 为 0/3：记忆无V4；定义: sub_config/route_learner.yaml
+      - matches:
+        - fast_mark 19                              #A请求
+        - "resp_ip 0.0.0.0/0"                       #有IP
+        - "!resp_ip $geoip_cn"                      #但是没有cn ip；定义: sub_config/rule_set.yaml
+        - flag dns_mode=fakeip                      #FakeIP 分流：改问 sing-box 要 FakeIP；定义: sub_config/flags.yaml
+        exec:
+          - $learn_sv4_listed                       #特殊域名；定义: sub_config/route_learner.yaml
+          - drop_resp
+          - flow_setter sequence=sequence_local_sv4_exit_requery upstream=nocnfake
+          - $nocnfake                               #定义: 本文件
+          - exit
+      - matches:
+        - fast_mark 19                              #A请求
+        - "resp_ip 0.0.0.0/0"                       #有IP
+        - "!resp_ip $geoip_cn"                      #但是没有cn ip；定义: sub_config/rule_set.yaml
+        - flag dns_mode=realip                      #RealIP 分流：保留国外真实 IP，不问 sing-box（否则 FakeIP 会进共用缓存）
+        exec:
+          - $learn_sv4_listed                       #特殊域名；定义: sub_config/route_learner.yaml
+          - exit
+      - exec: exit
+
+#国内 DNS 要真实 IP，不结束（列表外探测、指定客户端直连、其他查询类型）
+  - tag: sequence_local
+    type: sequence
+    args:
+      - exec: flow_setter sequence=sequence_local upstream=domestic
+      - matches: flag lazy_cache                    #定义: sub_config/flags.yaml
+        exec: $cache_cn                             #定义: sub_config/cache.yaml
+      - exec: $domestic                             #定义: sub_config/forward_local.yaml
+      - exec: cname_remover
+
+
+#列表外探测到国内 IP：记忆直连，返回刚才拿到的真实 IP 并结束
+  - tag: sequence_addrealiplist_exit
+    type: sequence
+    args:
+      - exec: $learn_direct_probed                  #探测应答含直连 IP/国内 IP：记忆直连；定义: sub_config/route_learner.yaml
+      - exec: exit
+
+#刷新时静态直连名单的域名（cn_fakeip 开启）：同 sequence_local_sv4_exit_requery，直连时改要国内 FakeIP
+  - tag: sequence_localfake_sv4_exit_requery
+    type: sequence
+    args:
+      - exec: $domestic                             #定义: sub_config/forward_local.yaml
+      - exec: cname_remover
+      - exec: $learn_nov6_empty                     #AAAA 无全球单播 IPv6 且 rcode 为 0/3：记忆无V6；定义: sub_config/route_learner.yaml
+      - matches:
+        - qtype 1                                   #A请求
+        - "!resp_ip 0.0.0.0/0"
+        exec: fast_mark 19
+      - matches: fast_mark 19
+        exec:
+          - flow_setter sequence=sequence_localfake_sv4_exit_requery upstream=foreign
+          - $foreign                                #定义: sub_config/forward_nocn.yaml
+      - exec: $learn_nov4_empty                     #A 无 IPv4 且 rcode 为 0/3：记忆无V4；定义: sub_config/route_learner.yaml
+      - matches:
+        - fast_mark 19                              #A请求
+        - "resp_ip 0.0.0.0/0"                       #有IP
+        - "!resp_ip $geoip_cn"                      #但是没有cn ip；定义: sub_config/rule_set.yaml
+        - flag dns_mode=fakeip                      #FakeIP 分流：改问 sing-box 要 FakeIP；定义: sub_config/flags.yaml
+        exec:
+          - $learn_sv4_listed                       #特殊域名；定义: sub_config/route_learner.yaml
+          - drop_resp
+          - flow_setter sequence=sequence_localfake_sv4_exit_requery upstream=nocnfake
+          - $nocnfake                               #定义: 本文件
+          - exit
+      - matches:
+        - fast_mark 19                              #A请求
+        - "resp_ip 0.0.0.0/0"                       #有IP
+        - "!resp_ip $geoip_cn"                      #但是没有cn ip；定义: sub_config/rule_set.yaml
+        - flag dns_mode=realip                      #RealIP 分流：保留国外真实 IP，不问 sing-box（否则 FakeIP 会进共用缓存）
+        exec:
+          - $learn_sv4_listed                       #特殊域名；定义: sub_config/route_learner.yaml
+          - exit
+      - exec: drop_resp
+      - exec: flow_setter sequence=sequence_localfake_sv4_exit_requery upstream=cnfake
+      - matches: flag lazy_cache                    #定义: sub_config/flags.yaml
+        exec: $cache_cnmihomo                       #定义: sub_config/cache.yaml
+      - exec: $cnfake                               #定义: 本文件
+      - exec: ttl 5
+      - exec: exit
+
+#向 mihomo 请求国内 FakeIP 并结束
+  - tag: sequence_localfake_exit
+    type: sequence
+    args:
+      - exec: flow_setter sequence=sequence_localfake_exit upstream=cnfake
+      - matches: flag lazy_cache                    #定义: sub_config/flags.yaml
+        exec: $cache_cnmihomo                       #定义: sub_config/cache.yaml
+      - exec: $cnfake                               #定义: 本文件
+      - exec: ttl 5
+      - exec: exit
+
+  - tag: sequence_localfake_exit_requery
+    type: sequence
+    args:
+      - exec: $domestic                             #定义: sub_config/forward_local.yaml
+      - exec: cname_remover
+      - matches:
+        - qtype 1                                   #A请求
+        - "!resp_ip 0.0.0.0/0"
+        exec:
+          - flow_setter sequence=sequence_localfake_exit_requery upstream=foreign
+          - $foreign                                #定义: sub_config/forward_nocn.yaml
+      - exec: $learn_nov4_empty                     #A 无 IPv4 且 rcode 为 0/3：记忆无V4；定义: sub_config/route_learner.yaml
+      - exec: $learn_nov6_empty                     #AAAA 无全球单播 IPv6 且 rcode 为 0/3：记忆无V6；定义: sub_config/route_learner.yaml
+      - exec: drop_resp
+      - exec: flow_setter sequence=sequence_localfake_exit_requery upstream=cnfake
+      - matches: flag lazy_cache                    #定义: sub_config/flags.yaml
+        exec: $cache_cnmihomo                       #定义: sub_config/cache.yaml
+      - exec: $cnfake                               #定义: 本文件
+      - exec: ttl 5
+      - exec: exit
+
+#刷新分流缓存时，安全模式下「记忆直连」的域名：只向国外 DNS 要真实应答（先带 ECS，没有 IPv4 再问一次不带 ECS 的），
+#确认无 V4 / 无 V6 后记忆；cn_fakeip 开启时再改要国内 FakeIP。全程不问国内 DNS。
+  - tag: sequence_foreign_exit_requery
+    type: sequence
+    args:
+      - exec: $sequence_google_node                 #定义: sub_config/forward_nocn_ecs.yaml
+      - matches:
+        - qtype 1                                   #A请求
+        - "!resp_ip 0.0.0.0/0"
+        exec: $sequence_google                      #定义: 本文件
+      - exec: $learn_nov4_empty                     #A 无 IPv4 且 rcode 为 0/3：记忆无V4；定义: sub_config/route_learner.yaml
+      - exec: $learn_nov6_empty                     #AAAA 无全球单播 IPv6 且 rcode 为 0/3：记忆无V6；定义: sub_config/route_learner.yaml
+      - matches: flag cn_fakeip
+        exec:
+          - drop_resp
+          - flow_setter sequence=sequence_foreign_exit_requery upstream=cnfake
+      - matches: [flag cn_fakeip, flag lazy_cache]
+        exec: $cache_cnmihomo                       #定义: sub_config/cache.yaml
+      - matches: flag cn_fakeip
+        exec:
+          - $cnfake                                 #定义: 本文件
+          - ttl 5
+      - exec: exit
+
+#国外 DNS 要真实 IP，不结束
+  - tag: sequence_google
+    type: sequence
+    args:
+      - exec: flow_setter sequence=sequence_google upstream=foreign
+      - matches: flag lazy_cache                    #定义: sub_config/flags.yaml
+        exec: $cache_google                         #定义: sub_config/cache.yaml
+      - exec: $foreign                              #定义: sub_config/forward_nocn.yaml
+      - exec: cname_remover
+
+#国外 DNS 要真实 IP 并结束（realiplist）
+  - tag: sequence_google_exit
+    type: sequence
+    args:
+      - exec: flow_setter sequence=sequence_google_exit upstream=foreign
+      - matches: flag lazy_cache                    #定义: sub_config/flags.yaml
+        exec: $cache_google                         #定义: sub_config/cache.yaml
+      - exec: $foreign                              #定义: sub_config/forward_nocn.yaml
+      - exec: cname_remover
+      - exec: exit
+
+#FakeIP 分流：代理域名返回 FakeIP，并加入记忆代理清单
+  - tag: sequence_proxy_fakeip_addlist_exit
+    type: sequence
+    args:
+      - exec: flow_setter sequence=sequence_proxy_fakeip_addlist_exit upstream=nocnfake
+      - exec: $nocnfake                             #定义: 本文件
+      - exec: $learn_proxy                          #记忆代理；定义: sub_config/route_learner.yaml
+      - exec: exit
+
+#FakeIP 分流：代理域名返回 FakeIP
+  - tag: sequence_proxy_fakeip_exit
+    type: sequence
+    args:
+      - exec: flow_setter sequence=sequence_proxy_fakeip_exit upstream=nocnfake
+      - exec: $nocnfake                             #定义: 本文件
+      - exec: exit
+
+#RealIP 分流：代理域名返回国外真实 IP，并加入记忆代理清单
+  - tag: sequence_proxy_realip_addlist_exit
+    type: sequence
+    args:
+      - exec: flow_setter sequence=sequence_proxy_realip_addlist_exit upstream=foreign
+      - exec: $foreign                              #定义: sub_config/forward_nocn.yaml
+      - exec: cname_remover
+      - exec: $learn_proxy                          #记忆代理；定义: sub_config/route_learner.yaml
+      - exec: exit
+
+#RealIP 分流：代理域名返回国外真实 IP
+  - tag: sequence_proxy_realip_exit
+    type: sequence
+    args:
+      - exec: flow_setter sequence=sequence_proxy_realip_exit upstream=foreign
+      - exec: $foreign                              #定义: sub_config/forward_nocn.yaml
+      - exec: cname_remover
+      - exec: exit
+
+#列表外探测到非国内 IP 的代理入口：根据 DNS 分流模式返回 FakeIP 或 RealIP，记忆代理后结束
+  - tag: sequence_fakeip_addlist_exit
+    type: sequence
+    args:
+      - matches: flag dns_mode=fakeip
+        exec: $sequence_proxy_fakeip_addlist_exit   #定义: 本文件
+      - matches: flag dns_mode=realip
+        exec: $sequence_proxy_realip_addlist_exit   #定义: 本文件
+      - exec: exit
+
+#代理入口（静态代理名单、记忆代理）：根据 DNS 分流模式返回 FakeIP 或 RealIP 后结束
+  - tag: sequence_fakeip_exit
+    type: sequence
+    args:
+      - matches: flag dns_mode=fakeip
+        exec: $sequence_proxy_fakeip_exit           #定义: 本文件
+      - matches: flag dns_mode=realip
+        exec: $sequence_proxy_realip_exit           #定义: 本文件
+      - exec: exit
+
+#污染识别改走代理（首次命中或刷新时使用，审计 effective_tag 记为「污染转代理」）
+  - tag: sequence_poison_fakeip_exit
+    type: sequence
+    args:
+      - exec: flow_setter sequence=sequence_poison_fakeip_exit upstream=nocnfake
+      - exec: tag_setter 污染转代理
+      - exec: $nocnfake                             #定义: 本文件
+      - exec: exit
+
+  - tag: sequence_poison_realip_exit
+    type: sequence
+    args:
+      - exec: flow_setter sequence=sequence_poison_realip_exit upstream=foreign
+      - exec: tag_setter 污染转代理
+      - exec: $foreign                              #定义: sub_config/forward_nocn.yaml
+      - exec: cname_remover
+      - exec: exit
+
+  - tag: sequence_poison_proxy_exit
+    type: sequence
+    args:
+      - matches: flag dns_mode=fakeip
+        exec: $sequence_poison_fakeip_exit          #定义: 本文件
+      - matches: flag dns_mode=realip
+        exec: $sequence_poison_realip_exit          #定义: 本文件
+      - exec: exit
+
+#国内上游入口：rewrite 的 dns: $sequence_local_in 在进程内调用它，不占用端口
+  - tag: sequence_local_in
+    type: sequence
+    args:
+      - exec: $sequence_local                       #定义: 本文件
+      - exec: flow_setter sequence=sequence_local_in upstream=domestic
+
+#DDNS 优先国外：先问国外要真实 IP，失败或 1 秒内没有应答再问国内，不带缓存
+  - tag: prefer_foreign_nocache
+    type: fallback
+    args:
+      primary: foreign                          #主上游组；定义: sub_config/forward_nocn.yaml
+      secondary: domestic                       #备用上游组；定义: sub_config/forward_local.yaml
+      threshold: 1000                           #主上游多少毫秒没有应答就启用备用（程序默认 500）
+      always_standby: false                     #true 时备用与主上游同时发出

@@ -2,7 +2,8 @@ name: Build atomdns release artifacts
 
 # Manual only, and build-only: it never tags or publishes. Run it from the Actions tab or
 # `gh workflow run release-build.yml --ref main -f tag=vX.Y.Z`, download the `release-<tag>`
-# artifact, check it, then create the GitHub Release by hand (docs/rust/release.md).
+# artifact, check it, then create the GitHub Release by hand (docs/rust/release.md). The artifact holds
+# every Release asset, including config_rust_up.zip and config_rust.zip (built from config/).
 on:
   workflow_dispatch:
     inputs:
@@ -41,9 +42,19 @@ jobs:
           VARIANTS="amd64 amd64-v3 amd64-musl arm64 armv7 arm64-gnu armv7-gnu" scripts/build-rust-release.sh "${TAG}" release/rust
       - name: Check the artifacts
         working-directory: release/rust
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
           ls -l
-          jq '.version, (.artifacts | keys)' atomdns-update-manifest.json
+          jq '.version, (.artifacts | keys), .config' atomdns-update-manifest.json
+          # the manifest's configuration package is the config_rust_up.zip asset of this release
+          if jq -e '.config' atomdns-update-manifest.json >/dev/null; then
+            [ "$(jq -r '.config.url' atomdns-update-manifest.json)" = "https://github.com/jasonxtt/atomdns/releases/download/${TAG}/config_rust_up.zip" ]
+            [ "$(sha256sum config_rust_up.zip | cut -d' ' -f1)" = "$(jq -r '.config.sha256' atomdns-update-manifest.json)" ]
+          fi
+          # the fresh-install package carries this release's WebUI
+          [ "$(unzip -p config_rust.zip ui/main/ui-manifest.json | jq -r '.ui_version')" = "${TAG}" ]
+          [ "$(unzip -p config_rust.zip ui/lg/ui-manifest.json | jq -r '.ui_version')" = "${TAG}" ]
           for variant in amd64 amd64-v3 amd64-musl arm64 armv7 arm64-gnu armv7-gnu; do
             mkdir "verify-${variant}"
             tar -xzf "atomdns-linux-${variant}.tar.gz" -C "verify-${variant}"

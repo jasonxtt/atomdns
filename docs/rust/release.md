@@ -30,68 +30,62 @@
 
 1. 确认 `main` 上 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
    `cargo test --workspace --no-fail-fast` 全绿，`rust/native-host/Cargo.toml` 的版本等于要发的版本。
-2. 在 Linux x86_64 机器上构建（需要 Node 与能联网的 `npm ci`；不要同时跑前端与 Rust 构建）：
+2. 构建：用 GitHub Actions 的 `release-build.yml`（`gh workflow run release-build.yml --ref main -f tag=vX.Y.Z`，构建全部七种程序包），
+   或在 Linux x86_64 机器上直接运行（需要 Node 与能联网的 `npm ci`；不要同时跑前端与 Rust 构建）：
 
    ```bash
    scripts/build-rust-release.sh v0.2.0 release/rust
    ```
 
-   产物：`release/rust/atomdns-linux-amd64.tar.gz`、`release/rust/atomdns-webui.tar.gz`、`release/rust/atomdns-update-manifest.json`。
+   产物：程序包 `atomdns-linux-*.tar.gz`、界面包 `atomdns-webui.tar.gz`、清单 `atomdns-update-manifest.json`，
+   以及两个配置包：增量包 `config_rust_up.zip`（即仓库里提交的 `config/incremental/config_rust_up.zip`）和全新安装包 `config_rust.zip`
+   （由 `config/full/config_rust/` 加本次构建的界面包生成，`ui/main` 与 `ui/lg` 的版本等于 tag）。
    脚本会拒绝非 `vX.Y.Z` 的 tag，要求构建出的程序自报版本、界面包顶层及内嵌 `bundled-ui/lg/` 的 `ui_version` 都等于 tag，并核对 `scripts/rust-release-metadata.json`
-   与 `update/mod.rs` 里的配置包标识和三个资产名（清单的 `artifacts` 必须同时有程序包与界面包）。脚本只构建，不发布。
+   与 `update/mod.rs` 里的配置包标识和三个资产名（清单的 `artifacts` 必须同时有程序包与界面包），以及增量包的 sha256 与包内 manifest。脚本只构建，不发布。
 3. 核对：
 
    ```bash
    cd release/rust
-   sha256sum atomdns-linux-amd64.tar.gz atomdns-webui.tar.gz
-   jq '.version, .artifacts' atomdns-update-manifest.json
-   tar -tzf atomdns-webui.tar.gz | head
+   sha256sum atomdns-linux-amd64.tar.gz atomdns-webui.tar.gz config_rust_up.zip
+   jq '.version, .artifacts, .config' atomdns-update-manifest.json
+   unzip -p config_rust.zip ui/main/ui-manifest.json | jq -r .ui_version
    mkdir -p /tmp/atomdns-verify && tar -xzf atomdns-linux-amd64.tar.gz -C /tmp/atomdns-verify
    /tmp/atomdns-verify/atomdns version
    ```
 
-   sha256 必须与清单一致，`version` 必须等于 tag。
-4. 在 GitHub 建 Release（tag 与 Release 同名，不是 draft、不是 prerelease），把上面三个文件作为资产上传，例如：
+   sha256 必须与清单一致，`version` 必须等于 tag，清单的 `config.url` 必须是
+   `https://github.com/jasonxtt/atomdns/releases/download/<tag>/config_rust_up.zip`。
+4. 在 GitHub 建 Release（tag 与 Release 同名，不是 draft、不是 prerelease），把产物目录里的**全部文件**作为资产上传，例如：
 
    ```bash
-   gh release create v0.2.0 release/rust/atomdns-linux-amd64.tar.gz release/rust/atomdns-webui.tar.gz release/rust/atomdns-update-manifest.json \
-     --repo jasonxtt/atomdns --title v0.2.0 --notes "说明"
+   gh release create v0.2.0 release/rust/* --repo jasonxtt/atomdns --target <构建所用提交> --title v0.2.0 --notes "说明"
    ```
 
+   清单指向本 Release 的 `config_rust_up.zip`，所以每个 Release 都必须带上它，缺了它在线更新的配置升级会失败。
    这是对外发布动作，需要先得到负责人确认。
 5. 仅程序改动的发布到第 4 步为止。若本次发布需要新的配置包（结构性改动，`required_config_schema` 与 `config_package_id` 同时提高），
-   配置包 `config_rust_up.zip` 放在 file 仓库并由清单的 `config.url` 指向（v0.5.0 前是同一 Release 的资产），按下面的顺序发版（配置包标识 `channel "rust"`、`rust-config-schema-N`、`config_rust_up.zip` 不随改名变化）。
+   先按下面的顺序更新配置包再构建（配置包标识 `channel "rust"`、`rust-config-schema-N`、`config_rust_up.zip` 不随改名变化）。
 
 ## Docker 镜像（Release 建好之后）
 
 镜像由 Release 文件拼装，见 [docker.md](docker.md) 的“构建与发布”。**发布正式 Release 后 `docker-image.yml` 会自动构建并推送 `jasonxtt/atomdns:vX.Y.Z` 与 `latest`**（需要仓库机密 `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN`）；
-要先本地检查可运行 `scripts/build-docker-image.sh vX.Y.Z`（不推送）。因此 Release 里必须一次带齐 `config_rust.zip`，建 Release 前先走完“带配置包的发版顺序”第 7 步。镜像要求 Release 带 `config_rust.zip`（其中 `ui/main` 版本等于 tag）和三个静态程序包（`amd64-musl`、`arm64`、`armv7`）。
+要先本地检查可运行 `scripts/build-docker-image.sh vX.Y.Z`（不推送）。镜像要求 Release 带 `config_rust.zip`（其中 `ui/main` 版本等于 tag）、清单指向的 `config_rust_up.zip` 和三个静态程序包（`amd64-musl`、`arm64`、`armv7`），所以建 Release 时一次带齐第 2 步的全部产物。
 发布 Release 本身就是对外发布，已需要负责人确认；镜像随之推送不另设确认。
 
 ## 带配置包的发版顺序
 
-配置包与界面包放在 file 仓库的 `atomdns/` 目录（v0.5.0 起；布局见该目录的 README）：`config/full/config_rust/` 是配置源，`config/full/config_rust.zip` 是全新安装包，
-`config/incremental/config_rust_up.zip` 是在线更新用的增量包，`ui/atomdns-webui.tar.gz` 是最新版的界面包。
+配置源与配置包在本仓库的 `config/` 目录（v0.7.2 起；布局见 [config/README.md](../../config/README.md)）：`config/full/config_rust/` 是配置源，
+`config/incremental/config_rust_up.zip` 是在线更新用的增量包（提交进仓库），全新安装包 `config_rust.zip` 在构建时生成、不提交。
 
-1. **出包**：在 file 仓库的 `atomdns/config/incremental/` 运行 `build_config_rust_up.sh`（`SCHEMA`/`PACKAGE_ID` 必须等于 `update/mod.rs` 的 `REQUIRED_CONFIG_SCHEMA`/`REQUIRED_CONFIG_PACKAGE_ID`），
-   得到 `config_rust_up.zip`，核对包内 `manifest.json` 的 `config_schema`、`package_id`，以及托管文件列表（含新增文件、不含 `sub_config/special_groups.yaml`）。
-2. **提交并推送 file 仓库**，记下提交 ID。清单按 sha256 固定这份包，所以地址必须带**提交 ID**（不要用 `main`），已被某个版本引用的包文件不能再改。
-3. **填元数据**：`sha256sum config_rust_up.zip`，把 `scripts/rust-release-metadata.json` 的 `config.url`
-   （`https://raw.githubusercontent.com/jasonxtt/file/<提交 ID>/atomdns/config/incremental/config_rust_up.zip`）与 `config.sha256` 填上，`required_config_schema`/`config_package_id` 同步提高。
-4. **提交**：版本号（`rust/native-host/Cargo.toml`、`rust/Cargo.lock`）与元数据一起提交。
-5. **构建程序与清单**：推送后 `config.url` 已能下载，脚本会自己下载并核对；也可以用本地文件：
+1. **改配置源**：在 `config/full/config_rust/` 里修改托管文件（`config_custom.yaml`、`sub_config/*.yaml`）。
+2. **出包**：提高 `config/incremental/build_config_rust_up.sh` 的 `SCHEMA`/`PACKAGE_ID`（必须等于 `update/mod.rs` 的 `REQUIRED_CONFIG_SCHEMA`/`REQUIRED_CONFIG_PACKAGE_ID`）并运行，
+   得到新的 `config_rust_up.zip`，核对包内 `manifest.json` 的 `config_schema`、`package_id`，以及托管文件列表（含新增文件、不含 `sub_config/special_groups.yaml`）。
+3. **填元数据**：把 `sha256sum config/incremental/config_rust_up.zip` 填进 `scripts/rust-release-metadata.json` 的 `config.sha256`，`required_config_schema`/`config_package_id` 同步提高。
+4. **提交**：配置源、增量包、元数据与版本号（`rust/native-host/Cargo.toml`、`rust/Cargo.lock`）一起提交。
+5. 回到上面的第 2 步构建并发布。更新器只在 `applied_config_schema < required_config_schema` 时下载配置包。
 
-   ```bash
-   RUST_CONFIG_PACKAGE=/path/to/config_rust_up.zip scripts/build-rust-release.sh vX.Y.Z release/rust
-   ```
-
-   脚本核对该文件的 sha256 与包内 manifest 是否等于元数据，通过后清单带 `config{url,sha256}`。
-6. **建 Release**：程序包、界面包、清单，加全新安装包 `config_rust.zip`（见下一步）。增量包不再是 Release 资产。
-7. **全新安装包与界面**：用同一份 `atomdns-webui.tar.gz` 在 file 仓库运行 `atomdns/config/full/build_config_rust_zip.sh <atomdns-webui.tar.gz>` 重新生成 `config_rust.zip`（自动拆出 `ui/main/` 与 `ui/lg/`），
-   并把 `atomdns-webui.tar.gz` 放进 `atomdns/ui/`，提交 file 仓库。Release 建好后，用 `curl -fsSL <config.url> | sha256sum` 再核对一次与元数据一致。
-   更新器只在 `applied_config_schema < required_config_schema` 时下载配置包。
-
-v0.5.0 起 `config.url` 指向 file 仓库（此前指向 Release 资产）；已发布的 v0.4.x 与 v0.5.0 的清单仍指向各自 Release 里的包，不受影响。
+配置包的存放位置变过几次，已发布的清单不受影响：v0.4.2 及更早是同一 Release 的资产；v0.5.0–v0.7.1 的清单指向 file 仓库按提交固定的地址
+（该仓库已改为私有，这些地址不再能下载，所以从 schema 8 以下升级要装 v0.7.2 或更新的版本）；v0.7.2 起又回到同一 Release 的资产，源码在本仓库 `config/`。
 
 ## v0.7.2 升级须知（弱网重传、缓存未命中合流、Flush 退还内存）
 
@@ -101,7 +95,8 @@ v0.5.0 起 `config.url` 指向 file 仓库（此前指向 Release 资产）；�
 - **Flush 退还内存**：清空缓存时换成新表并让分配器把空闲内存还给系统；`top_domains` 改为紧凑存储，不再把已释放的内存页钉住。测试环境里填充 18 万个域名后，Flush 加清空审计的常驻内存由约 97 MB 降到约 45 MB。
 - 上游 UDP 套接字池改为 O(1) 查找，双上游竞速不再额外开任务；源端口轮换保持 v0.7.1 的设置（每上游 4 个套接字，每个最多 64 次查询或 2 秒）。
 - 未包含多核 `SO_REUSEPORT`、TCP 流水线和异步审计（见 PR #22，未合并）。
-- 资产同 v0.7.1。
+- **配置包改为随 Release 发布**：配置源移入本仓库 `config/`，清单的 `config.url` 改指本 Release 的 `config_rust_up.zip` 资产（v0.5.0–v0.7.1 指向的 file 仓库已改为私有）。从配置 schema 8 以下在线升级的机器因此能再次拿到配置包；包内容与 v0.7.1 相同。
+- **资产**：同 v0.7.1，另加增量配置包 `config_rust_up.zip`。
 
 ## v0.7.1 升级须知（配置 schema 8：中国域名污染识别与可选毛玻璃界面 `/lg/`）
 
