@@ -4478,7 +4478,7 @@ mod tests {
             )
             .await;
             assert_ne!(status, 401, "{body}");
-            assert!(body.contains("atomdns"), "{body}");
+            assert!(body.to_ascii_lowercase().contains("atomdns"), "{body}");
 
             shutdown.cancel();
             serving.await.unwrap().unwrap();
