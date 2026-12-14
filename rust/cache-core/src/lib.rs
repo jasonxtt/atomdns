@@ -878,7 +878,14 @@ mod tests {
         let attachment = super::NativeAttachment::new("owned");
         let weak = attachment.downgrade();
         cache
-            .store_timed_with_attachment(b"k1", &packet, b"cn", [100, 160, 200], None, Some(attachment))
+            .store_timed_with_attachment(
+                b"k1",
+                &packet,
+                b"cn",
+                [100, 160, 200],
+                None,
+                Some(attachment),
+            )
             .unwrap();
         let before_ptr = std::sync::Arc::as_ptr(&cache.entries_arc());
         assert_eq!(cache.len(), 1);

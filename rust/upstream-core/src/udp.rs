@@ -52,17 +52,18 @@ use crate::{
 const RECV_BUFFER_BYTES: usize = 65_535;
 
 /// Sockets that take new exchanges at the same time, per upstream.
-pub(crate) const ACTIVE_SOCKETS: usize = 8;
+pub(crate) const ACTIVE_SOCKETS: usize = 4;
 
 /// Exchanges one socket carries before it stops taking new ones. Every ID is
-/// issued at most once per socket (tracked by a 65,536-bit O(1) bitmap), so
-/// 8,192 exchanges keeps ID utilization at 12.5% while eliminating socket churn
-/// under high cache-miss throughput.
-pub(crate) const EXCHANGES_PER_SOCKET: usize = 8_192;
+/// issued at most once per socket (tracked by a 65,536-bit O(1) bitmap). The
+/// budget stays small on purpose: frequent moves to fresh ephemeral ports are
+/// part of the off-path spoofing defence, so socket churn under heavy miss load
+/// is accepted rather than traded for fewer, longer-lived ports.
+pub(crate) const EXCHANGES_PER_SOCKET: usize = 64;
 
 /// The longest time one socket takes new exchanges, so an idle upstream also
-/// rotates to fresh ephemeral ports.
-pub(crate) const SOCKET_LIFETIME: Duration = Duration::from_secs(30);
+/// moves to fresh ephemeral ports.
+pub(crate) const SOCKET_LIFETIME: Duration = Duration::from_secs(2);
 
 /// Maximum ready datagrams drained per receive-task wakeup before yielding back
 /// to cancellation/expiry checks.
@@ -347,7 +348,7 @@ impl Pool {
             #[cfg(test)]
             opened,
             #[cfg(test)]
-            retransmit_override: _,
+                retransmit_override: _,
         } = inner;
         // Receive tasks that ended (retired and drained, owner closed, or a
         // runtime that shut down) leave the pool.
@@ -1807,6 +1808,9 @@ mod tests {
             let (server, address) = bind_ipv4();
             let server = Arc::new(server);
             let upstream = single_socket_upstream(address);
+            // Slab reuse and late-ID tracking are exercised beyond the
+            // production rotation budget, which stays small on purpose.
+            upstream.udp_pool.configure_budget(1024);
             let mut first_id = None;
             let mut socket_peer = None;
             for index in 0..256u16 {
@@ -1818,10 +1822,17 @@ mod tests {
                     first_id = Some(id);
                     socket_peer = Some(peer);
                 } else {
-                    assert_eq!(socket_peer, Some(peer), "all 256 exchanges reuse one socket");
+                    assert_eq!(
+                        socket_peer,
+                        Some(peer),
+                        "all 256 exchanges reuse one socket"
+                    );
                 }
                 server
-                    .send_to(&response_wire(id, u8::try_from(index & 0xff).expect("byte")), peer)
+                    .send_to(
+                        &response_wire(id, u8::try_from(index & 0xff).expect("byte")),
+                        peer,
+                    )
                     .expect("send reply");
                 timeout(TEST_TIMEOUT, task)
                     .await

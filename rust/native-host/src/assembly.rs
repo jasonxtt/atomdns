@@ -1128,7 +1128,13 @@ async fn run_forward_leg(
                 tracker.finish(peer, transport, UpstreamAttemptOutcome::Failed);
                 return (entry_index, peer, Err(UpstreamError::MalformedResponse));
             };
-            capture_attempt(req.trace_id, &owner.target, entry_index, req.question, Ok(&wire));
+            capture_attempt(
+                req.trace_id,
+                &owner.target,
+                entry_index,
+                req.question,
+                Ok(&wire),
+            );
             tracker.finish(peer, transport, UpstreamAttemptOutcome::Response);
             Ok((
                 ExchangeResponse::new(
@@ -1157,7 +1163,10 @@ async fn run_forward_leg(
 }
 
 impl ForwardCatalog {
-    fn slot(&self, executable: atomdns_sequence_core::ExecutableId) -> Option<&ForwardInvocationSlot> {
+    fn slot(
+        &self,
+        executable: atomdns_sequence_core::ExecutableId,
+    ) -> Option<&ForwardInvocationSlot> {
         self.slots.get(executable.index()).and_then(Option::as_ref)
     }
 
@@ -1401,10 +1410,7 @@ impl ExchangeExecutor for ForwardCatalog {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ExchangeResponse, ExchangeError>> + 'a>,
     > {
-        let Some(owner) = self
-            .slot(executable)
-            .and_then(|slot| slot.owners.first())
-        else {
+        let Some(owner) = self.slot(executable).and_then(|slot| slot.owners.first()) else {
             return Box::pin(async move { Err(ExchangeError::UnknownExecutable(executable)) });
         };
         Box::pin(async move {
@@ -1528,8 +1534,12 @@ impl ExchangeExecutor for ForwardCatalog {
                     }
                 };
 
-                let mut winner: Option<(usize, Option<std::net::SocketAddr>, ExchangeResponse, u8)> =
-                    None;
+                let mut winner: Option<(
+                    usize,
+                    Option<std::net::SocketAddr>,
+                    ExchangeResponse,
+                    u8,
+                )> = None;
                 let mut last_error = None;
                 for (entry_index, peer, res) in [first, second] {
                     match res {

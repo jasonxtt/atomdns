@@ -941,7 +941,9 @@ struct InflightTable {
 impl InflightTable {
     fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| std::sync::Mutex::new(std::collections::HashMap::new())),
+            shards: std::array::from_fn(
+                |_| std::sync::Mutex::new(std::collections::HashMap::new()),
+            ),
             next_id: std::sync::atomic::AtomicU64::new(1),
         }
     }
@@ -985,7 +987,10 @@ impl InflightTable {
         let mut shard = self.shards[idx]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if shard.get(key).is_some_and(|entry| entry.flight_id == flight_id) {
+        if shard
+            .get(key)
+            .is_some_and(|entry| entry.flight_id == flight_id)
+        {
             shard.remove(key).and_then(|entry| entry.tx)
         } else {
             None
@@ -2334,11 +2339,7 @@ mod persistence_tests {
                 }
             }
             assert_eq!(cache.inflight_len(), 1);
-            assert!(
-                leader
-                    .publish_with_domain(&response, "cn-direct")
-                    .unwrap()
-            );
+            assert!(leader.publish_with_domain(&response, "cn-direct").unwrap());
             assert_eq!(cache.inflight_len(), 0);
 
             for mut waiter in waiters {

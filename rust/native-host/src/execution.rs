@@ -2718,17 +2718,18 @@ impl<'a> RootRun<'a> {
                                 }
                                 CacheLookupOrFlight::Leader(store_token) => {
                                     facts.cache_status = CacheStatus::Miss;
-                                    let watch =
-                                        match machine.watch_enclosing_scope(dispatch.executable()) {
-                                            Ok(watch) => watch,
-                                            Err(_) => {
-                                                set_servfail(machine);
-                                                facts.set_response_source(ResponseSource::Local);
-                                                return Err(result_from_state(
-                                                    machine, &header, question, facts,
-                                                ));
-                                            }
-                                        };
+                                    let watch = match machine
+                                        .watch_enclosing_scope(dispatch.executable())
+                                    {
+                                        Ok(watch) => watch,
+                                        Err(_) => {
+                                            set_servfail(machine);
+                                            facts.set_response_source(ResponseSource::Local);
+                                            return Err(result_from_state(
+                                                machine, &header, question, facts,
+                                            ));
+                                        }
+                                    };
                                     self.pending_stores
                                         .push(PendingFrame { watch, store_token });
                                     return match machine.resume(
@@ -2750,7 +2751,9 @@ impl<'a> RootRun<'a> {
                                 }
                                 CacheLookupOrFlight::Bypass => {
                                     facts.cache_status = CacheStatus::Miss;
-                                    if machine.watch_enclosing_scope(dispatch.executable()).is_err()
+                                    if machine
+                                        .watch_enclosing_scope(dispatch.executable())
+                                        .is_err()
                                     {
                                         set_servfail(machine);
                                         facts.set_response_source(ResponseSource::Local);

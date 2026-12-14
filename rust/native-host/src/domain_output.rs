@@ -439,7 +439,10 @@ impl DomainOutput {
             };
             let mut state = self.state.borrow_mut();
             let date_idx = state.today_index();
-            match state.stats.record_key(key, date_idx, self.settings.max_keys) {
+            match state
+                .stats
+                .record_key(key, date_idx, self.settings.max_keys)
+            {
                 RecordOutcome::Updated | RecordOutcome::Inserted => {
                     state.since_write += 1;
                     self.settings.max_entries > 0 && state.since_write >= self.settings.max_entries
@@ -769,7 +772,11 @@ impl DomainOutput {
                     continue;
                 }
                 total += 1;
-                rows.push((slot.count, Arc::clone(state.stats.date(slot)), key.to_owned()));
+                rows.push((
+                    slot.count,
+                    Arc::clone(state.stats.date(slot)),
+                    key.to_owned(),
+                ));
             }
         }
         let order = |a: &(u64, Arc<str>, String), b: &(u64, Arc<str>, String)| {
