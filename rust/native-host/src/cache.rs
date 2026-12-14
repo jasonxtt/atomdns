@@ -881,15 +881,15 @@ fn inflight_shard_index(key: &[u8]) -> usize {
     hash & (INFLIGHT_SHARDS - 1)
 }
 
-pub(crate) struct FlightHit {
-    pub(crate) wire: Vec<u8>,
-    pub(crate) domain_set: String,
-    pub(crate) origin: Option<atomdns_sequence_core::ResponseOrigin>,
-}
-
-#[derive(Clone)]
+/// What a singleflight leader tells its followers.
+///
+/// `Cached` only says the leader's answer was written to the cache. It carries
+/// no response: a woken follower reads the entry through the ordinary cache
+/// lookup, so expiry checks and TTL decrement stay exactly those of a hit, and
+/// an entry that is already gone is handled as a fresh miss.
+#[derive(Clone, Copy)]
 pub(crate) enum FlightOutcome {
-    Cached(Arc<FlightHit>),
+    Cached,
     Uncacheable,
     Abandoned,
 }
@@ -900,14 +900,14 @@ pub(crate) struct FlightWaiter {
 
 impl FlightWaiter {
     pub(crate) async fn wait(&mut self) -> FlightOutcome {
-        if let Some(outcome) = self.rx.borrow().clone() {
+        if let Some(outcome) = *self.rx.borrow() {
             return outcome;
         }
         loop {
             if self.rx.changed().await.is_err() {
                 return FlightOutcome::Abandoned;
             }
-            if let Some(outcome) = self.rx.borrow_and_update().clone() {
+            if let Some(outcome) = *self.rx.borrow_and_update() {
                 return outcome;
             }
         }
@@ -1036,23 +1036,6 @@ struct FlightLeaderGuard {
 }
 
 impl FlightLeaderGuard {
-    fn finish_cached(
-        mut self,
-        wire: Vec<u8>,
-        domain_set: &str,
-        origin: Option<atomdns_sequence_core::ResponseOrigin>,
-    ) {
-        self.finished = true;
-        if let Some(tx) = self.table.remove_entry(&self.key, self.flight_id) {
-            let hit = Arc::new(FlightHit {
-                wire,
-                domain_set: domain_set.to_owned(),
-                origin,
-            });
-            let _ = tx.send(Some(FlightOutcome::Cached(hit)));
-        }
-    }
-
     fn finish_with(mut self, outcome: FlightOutcome) {
         self.finished = true;
         if let Some(tx) = self.table.remove_entry(&self.key, self.flight_id) {
@@ -1542,6 +1525,13 @@ impl PendingStore {
         self.adapter.owner_id()
     }
 
+    /// Whether this token leads an active singleflight that other requests
+    /// may be waiting on. A request holding one must not wait on another
+    /// flight, so waits can never form a cycle across caches.
+    pub(crate) fn holds_flight(&self) -> bool {
+        self.flight.is_some()
+    }
+
     fn finish_uncacheable(&mut self) {
         if let Some(flight) = self.flight.take() {
             flight.finish_with(FlightOutcome::Uncacheable);
@@ -1666,11 +1656,11 @@ impl PendingStore {
                 add(stored_at, cache_ttl)?,
             ],
             Some([wall, add(wall, retention)?, add(wall, cache_ttl)?]),
-            origin.clone().map(shared_origin_attachment),
+            origin.map(shared_origin_attachment),
         )?;
         self.adapter.owner.revision.set(next_revision);
         if let Some(flight) = self.flight.take() {
-            flight.finish_cached(clean, domain_set, origin);
+            flight.finish_with(FlightOutcome::Cached);
         }
         Ok(true)
     }
@@ -2343,14 +2333,81 @@ mod persistence_tests {
             assert_eq!(cache.inflight_len(), 0);
 
             for mut waiter in waiters {
-                match waiter.wait().await {
-                    FlightOutcome::Cached(hit) => {
-                        assert_eq!(hit.wire, response);
-                        assert_eq!(hit.domain_set, "cn-direct");
-                    }
-                    _ => panic!("follower must receive published cached hit"),
-                }
+                assert!(
+                    matches!(waiter.wait().await, FlightOutcome::Cached),
+                    "follower must be told the answer was cached"
+                );
             }
+            // Woken followers read the published entry through the ordinary
+            // lookup path.
+            match cache
+                .lookup_or_begin_flight(&query, false, false, true)
+                .unwrap()
+            {
+                CacheLookupOrFlight::Hit(hit) => assert_eq!(hit.domain_set, "cn-direct"),
+                _ => panic!("published entry must be a hit"),
+            }
+        });
+    }
+
+    #[test]
+    fn singleflight_follower_rereads_entry_so_ttl_and_expiry_match_a_hit() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let clock = CacheTestClock::new(1000);
+            let cache = NativeCacheAdapter::for_test(clock.clone()).unwrap();
+            let (query, response) = query_response();
+            let ttl_at = response.len() - 10;
+            let leader = match cache
+                .lookup_or_begin_flight(&query, true, false, true)
+                .unwrap()
+            {
+                CacheLookupOrFlight::Leader(token) => token,
+                _ => panic!("leader expected"),
+            };
+            let mut early = match cache
+                .lookup_or_begin_flight(&query, true, false, true)
+                .unwrap()
+            {
+                CacheLookupOrFlight::Follower(waiter) => waiter,
+                _ => panic!("follower expected"),
+            };
+            let mut late = match cache
+                .lookup_or_begin_flight(&query, true, false, true)
+                .unwrap()
+            {
+                CacheLookupOrFlight::Follower(waiter) => waiter,
+                _ => panic!("follower expected"),
+            };
+            assert!(leader.publish(&response).unwrap());
+
+            // A follower scheduled 30 s after the publication reads a hit with
+            // its TTL decremented like any other hit (published TTL is 60).
+            assert!(matches!(early.wait().await, FlightOutcome::Cached));
+            clock.advance(30);
+            match cache
+                .lookup_or_begin_flight(&query, false, false, true)
+                .unwrap()
+            {
+                CacheLookupOrFlight::Hit(hit) => {
+                    assert_eq!(&hit.response[ttl_at..ttl_at + 4], &30u32.to_be_bytes());
+                }
+                _ => panic!("live entry must be a hit"),
+            }
+
+            // A follower scheduled after the entry expired must not answer
+            // from the stale publication: it sees an ordinary miss.
+            assert!(matches!(late.wait().await, FlightOutcome::Cached));
+            clock.advance(31);
+            assert!(matches!(
+                cache
+                    .lookup_or_begin_flight(&query, false, false, true)
+                    .unwrap(),
+                CacheLookupOrFlight::Leader(_)
+            ));
         });
     }
 

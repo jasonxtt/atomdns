@@ -237,6 +237,7 @@ impl RefreshEnvironment {
                 polls: Rc::default(),
                 capture_trace_id: None,
                 held_cache_owners: Vec::new(),
+                holds_flight: false,
             };
             let result = drive_branch(machine, context, None).await;
             if result.completed_successfully()
@@ -317,6 +318,9 @@ struct BranchContext<'a, E: ExchangeExecutor + ?Sized> {
     polls: Rc<BranchPollQueue<'a>>,
     capture_trace_id: Option<Rc<str>>,
     held_cache_owners: Vec<usize>,
+    /// Some enclosing frame of this request leads an active singleflight, so
+    /// this branch must not wait on any flight (see [`may_wait_for_flight`]).
+    holds_flight: bool,
 }
 
 impl<E: ExchangeExecutor + ?Sized> Clone for BranchContext<'_, E> {
@@ -337,6 +341,7 @@ impl<E: ExchangeExecutor + ?Sized> Clone for BranchContext<'_, E> {
             polls: self.polls.clone(),
             capture_trace_id: self.capture_trace_id.clone(),
             held_cache_owners: self.held_cache_owners.clone(),
+            holds_flight: self.holds_flight,
         }
     }
 }
@@ -346,11 +351,12 @@ impl<E: ExchangeExecutor + ?Sized> BranchContext<'_, E> {
         self.held_cache_owners.contains(&owner_id)
     }
 
-    fn with_extra_cache_owner(&self, owner_id: usize) -> Self {
+    fn with_extra_cache_owner(&self, owner_id: usize, holds_flight: bool) -> Self {
         let mut next = self.clone();
         if !next.held_cache_owners.contains(&owner_id) {
             next.held_cache_owners.push(owner_id);
         }
+        next.holds_flight |= holds_flight;
         next
     }
 
@@ -361,6 +367,7 @@ impl<E: ExchangeExecutor + ?Sized> BranchContext<'_, E> {
             if !next.held_cache_owners.contains(&owner_id) {
                 next.held_cache_owners.push(owner_id);
             }
+            next.holds_flight |= frame.store_token.holds_flight();
         }
         next
     }
@@ -2172,10 +2179,7 @@ impl<'a> RootRun<'a> {
                         let Some(store) = env.cache.get(cache_id) else {
                             return SyncStop::Done(self.internal_servfail());
                         };
-                        let allow_singleflight = !self
-                            .pending_stores
-                            .iter()
-                            .any(|frame| frame.store_token.same_owner(store));
+                        let allow_singleflight = may_wait_for_flight(&self.pending_stores, store);
                         match store
                             .lookup_or_begin_flight(
                                 env.raw,
@@ -2381,6 +2385,10 @@ impl<'a> RootRun<'a> {
                         .iter()
                         .map(|frame| frame.store_token.owner_id())
                         .collect(),
+                    holds_flight: self
+                        .pending_stores
+                        .iter()
+                        .any(|frame| frame.store_token.holds_flight()),
                 };
                 let successor = match machine.fork_successor(CancellationToken::new()) {
                     Ok(successor) => successor,
@@ -2447,6 +2455,10 @@ impl<'a> RootRun<'a> {
                         .iter()
                         .map(|frame| frame.store_token.owner_id())
                         .collect(),
+                    holds_flight: self
+                        .pending_stores
+                        .iter()
+                        .any(|frame| frame.store_token.holds_flight()),
                 };
                 let successor = match machine.fork_successor(CancellationToken::new()) {
                     Ok(successor) => successor,
@@ -2535,6 +2547,10 @@ impl<'a> RootRun<'a> {
                         .iter()
                         .map(|frame| frame.store_token.owner_id())
                         .collect(),
+                    holds_flight: self
+                        .pending_stores
+                        .iter()
+                        .any(|frame| frame.store_token.holds_flight()),
                 };
                 let successor = match machine.fork_successor(CancellationToken::new()) {
                     Ok(successor) => successor,
@@ -2606,10 +2622,7 @@ impl<'a> RootRun<'a> {
                     return Err(result_from_state(machine, &header, question, facts));
                 };
                 let allow_lazy = options.refresh_environment.is_some();
-                let allow_singleflight = !self
-                    .pending_stores
-                    .iter()
-                    .any(|frame| frame.store_token.same_owner(store));
+                let allow_singleflight = may_wait_for_flight(&self.pending_stores, store);
                 let mut current_waiter = waiter;
                 let mut waits = 1usize;
                 loop {
@@ -2624,42 +2637,11 @@ impl<'a> RootRun<'a> {
                         outcome = current_waiter.wait() => outcome,
                     };
                     match outcome {
-                        FlightOutcome::Cached(shared) => {
-                            let mut response = shared.wire.clone();
-                            if atomdns_dns_core::patch_response_id_ra_in_place(
-                                &mut response,
-                                header.id,
-                            )
-                            .is_err()
-                            {
-                                set_servfail(machine);
-                                facts.set_response_source(ResponseSource::Local);
-                                return Err(result_from_state(machine, &header, question, facts));
-                            }
-                            store.record_coalesced_hit(false);
-                            facts.cache_status = CacheStatus::Hit;
-                            facts.set_response_source(ResponseSource::Cache);
-                            facts.failure_provenance = None;
-                            machine
-                                .state_mut()
-                                .restore_cached_domain_set(shared.domain_set.clone());
-                            machine
-                                .state_mut()
-                                .set_raw_response_with_origin(response, shared.origin.clone());
-                            facts.note_cache_response(machine.state());
-                            return match machine
-                                .resume(dispatch.executable(), Ok(ExecutorOutcome::Accept))
-                            {
-                                Ok(step) => Ok(step),
-                                Err(_) => {
-                                    facts.set_failure_provenance(FailureProvenance::LocalFailure(
-                                        LocalFailureKind::InternalExecution,
-                                    ));
-                                    Err(result_from_state(machine, &header, question, facts))
-                                }
-                            };
-                        }
-                        FlightOutcome::Abandoned => {
+                        // A published answer is read back through the ordinary
+                        // lookup, exactly like an abandoned flight: a live entry
+                        // is a hit with its own expiry and TTL decrement, and a
+                        // missing or expired one is handled as a fresh miss.
+                        FlightOutcome::Cached | FlightOutcome::Abandoned => {
                             let retry_singleflight =
                                 allow_singleflight && waits < MAX_CACHE_FLIGHT_WAITS;
                             match store
@@ -3142,6 +3124,20 @@ fn publish_frame(
 /// exhausted budget or a terminal executor error never gets here: the drive
 /// returns `Err` and the owner's frame vector is dropped unpublished when the
 /// request returns.
+/// Whether a request may wait as a singleflight follower on `store`.
+///
+/// It may not when it already leads a flight of its own (on any cache): two
+/// requests that pass two caches in opposite orders could otherwise each hold
+/// one flight and wait on the other's until the request deadline. Followers
+/// never hold a flight, so the wait graph stays acyclic; a request that may
+/// not wait still resolves the miss itself, without coalescing. Waiting on a
+/// cache this request already holds a token for is refused as before.
+fn may_wait_for_flight(pending_stores: &[PendingFrame], store: &NativeCacheAdapter) -> bool {
+    !pending_stores
+        .iter()
+        .any(|frame| frame.store_token.holds_flight() || frame.store_token.same_owner(store))
+}
+
 fn abandon_frame(pending_stores: &mut Vec<PendingFrame>, watch: WatchToken) {
     if let Some(index) = pending_stores.iter().position(|frame| frame.watch == watch) {
         pending_stores.remove(index);
@@ -3194,29 +3190,9 @@ async fn resolve_branch_cache_flight<E: ExchangeExecutor + ?Sized>(
             outcome = waiter.wait() => outcome,
         };
         match outcome {
-            FlightOutcome::Cached(shared) => {
-                let mut response = shared.wire.clone();
-                if atomdns_dns_core::patch_response_id_ra_in_place(
-                    &mut response,
-                    context.view.header.id,
-                )
-                .is_err()
-                {
-                    return Err(ExecutionError::Executor(ExecutorError::new(
-                        "cached wire patch failed",
-                    )));
-                }
-                if foreground {
-                    store.record_coalesced_hit(false);
-                }
-                return Ok(BranchCacheResolved::Hit {
-                    response,
-                    domain_set: shared.domain_set.clone(),
-                    origin: shared.origin.clone(),
-                    lazy_refresh: false,
-                });
-            }
-            FlightOutcome::Abandoned => {
+            // See the main path: a published answer is re-read through the
+            // ordinary lookup so expiry and TTL decrement match a hit.
+            FlightOutcome::Cached | FlightOutcome::Abandoned => {
                 let retry_singleflight = allow_singleflight && waits < MAX_CACHE_FLIGHT_WAITS;
                 match store
                     .lookup_or_begin_flight(context.raw(), false, allow_lazy, retry_singleflight)
@@ -3784,10 +3760,9 @@ async fn drive_branch_inner<'a, E: ExchangeExecutor + ?Sized>(
                             )),
                         );
                     };
-                    let allow_singleflight = !context.holds_cache_owner(store.owner_id())
-                        && !pending_stores
-                            .iter()
-                            .any(|frame| frame.store_token.same_owner(store));
+                    let allow_singleflight = !context.holds_flight
+                        && !context.holds_cache_owner(store.owner_id())
+                        && may_wait_for_flight(&pending_stores, store);
                     match resolve_branch_cache_flight(store, &context, allow_singleflight).await {
                         Ok(BranchCacheResolved::Hit {
                             response,
@@ -4202,7 +4177,8 @@ fn run_target<'a, E: ExchangeExecutor + ?Sized>(
                             )),
                         );
                     };
-                    let allow_singleflight = !context.holds_cache_owner(store.owner_id());
+                    let allow_singleflight =
+                        !context.holds_flight && !context.holds_cache_owner(store.owner_id());
                     let pending_store = match resolve_branch_cache_flight(
                         store,
                         &context,
@@ -4242,8 +4218,8 @@ fn run_target<'a, E: ExchangeExecutor + ?Sized>(
                             return BranchOutcome::failure(successor.state().clone(), error);
                         }
                     };
-                    let child_context = if pending_store.is_some() {
-                        context.with_extra_cache_owner(store.owner_id())
+                    let child_context = if let Some(token) = &pending_store {
+                        context.with_extra_cache_owner(store.owner_id(), token.holds_flight())
                     } else {
                         context.clone()
                     };
@@ -10440,6 +10416,7 @@ plugins:
             polls: Rc::default(),
             capture_trace_id: None,
             held_cache_owners: Vec::new(),
+            holds_flight: false,
         };
         let outcome = fallback_failure(&context, ExecutionState::new(header, question));
 
@@ -10521,6 +10498,7 @@ plugins:
                 polls: Rc::default(),
                 capture_trace_id: None,
                 held_cache_owners: Vec::new(),
+                holds_flight: false,
             };
             let result = futures_like_block_on(super::run_query_policy(
                 successor,
@@ -11050,6 +11028,140 @@ plugins:
             assert_eq!(misses, 1);
             assert_eq!(hits, 31);
             assert_eq!(cache.inflight_len(), 0);
+        });
+    }
+
+    #[test]
+    fn opposite_cache_orders_never_wait_on_each_others_flights() {
+        // Two rule paths pass the same two caches in opposite orders. The
+        // sleep lets each request lead its first cache's flight before it
+        // reaches the second one, which the other request is leading. A
+        // request holding a flight must resolve the second miss itself
+        // instead of waiting, or both would sit until the request deadline.
+        let yaml = r#"
+log: {level: error}
+plugins:
+  - tag: cache_a
+    type: cache
+    args: {size: 128}
+  - tag: cache_b
+    type: cache
+    args: {size: 128}
+  - tag: upstream
+    type: forward
+    args: {upstreams: [{addr: "udp://127.0.0.1:19000"}]}
+  - tag: seq_ab
+    type: sequence
+    args:
+      - exec: $cache_a
+      - exec: sleep 20
+      - exec: $cache_b
+      - exec: $upstream
+  - tag: seq_ba
+    type: sequence
+    args:
+      - exec: $cache_b
+      - exec: sleep 20
+      - exec: $cache_a
+      - exec: $upstream
+  - tag: main
+    type: sequence
+    args:
+      - matches: client_ip 192.0.2.0/24
+        exec: goto $seq_ba
+      - exec: goto $seq_ab
+  - tag: listener
+    type: udp_server
+    args: {entry: main, listen: "127.0.0.1:19100", enable_audit: false}
+"#;
+        let config = Rc::new(compile_yaml(yaml).unwrap());
+        assert_eq!(config.caches.len(), 2);
+        let first = NativeCacheAdapter::for_test(CacheTestClock::new(1000)).unwrap();
+        let second = NativeCacheAdapter::for_test(CacheTestClock::new(1000)).unwrap();
+        let catalog = Rc::new(crate::cache::CacheCatalog::from_adapters(vec![
+            first.clone(),
+            second.clone(),
+        ]));
+        let options = Rc::new(HostOptions::default());
+        let exchange = Rc::new(BarrierExchange {
+            started: Rc::new(Cell::new(0)),
+            completed: Rc::new(Cell::new(0)),
+            gate: Rc::new(tokio::sync::Notify::new()),
+            entered: Rc::new(tokio::sync::Notify::new()),
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let mut tasks = Vec::new();
+            for (id, client) in [
+                (0x3001u16, atomdns_sequence_core::ClientContext::default()),
+                (
+                    0x3002u16,
+                    atomdns_sequence_core::ClientContext::from_peer(
+                        std::net::IpAddr::from([192, 0, 2, 1]),
+                        atomdns_sequence_core::ClientTransport::Udp,
+                    ),
+                ),
+            ] {
+                let raw = query_name(id, "cross.example");
+                let config = config.clone();
+                let catalog = catalog.clone();
+                let options = options.clone();
+                let exchange = exchange.clone();
+                tasks.push((
+                    id,
+                    tokio::task::spawn_local(async move {
+                        let (header, question) = parse_query(&raw).unwrap();
+                        execute_request_with_observation(
+                            ExecutionRequest {
+                                client,
+                                config: &config,
+                                cache: &catalog,
+                                options: &options,
+                                raw: &raw,
+                                header,
+                                question,
+                            },
+                            exchange.as_ref(),
+                            TransportCancellation::new(),
+                            &mut ExecutionCheckpoint::new(true),
+                        )
+                        .await
+                    }),
+                ));
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while exchange.started.get() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("both requests reach upstream instead of waiting on each other");
+            assert_eq!(
+                first.inflight_len(),
+                1,
+                "each request still leads its first cache"
+            );
+            assert_eq!(second.inflight_len(), 1);
+            exchange.gate.notify_waiters();
+
+            for (expected_id, task) in tasks {
+                let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                    .await
+                    .expect("request finishes well before its deadline")
+                    .unwrap();
+                assert_eq!(result.failure_provenance, None);
+                assert_eq!(
+                    u16::from_be_bytes([result.response_wire[0], result.response_wire[1]]),
+                    expected_id
+                );
+            }
+            assert_eq!(exchange.started.get(), 2);
+            assert_eq!(first.inflight_len(), 0);
+            assert_eq!(second.inflight_len(), 0);
         });
     }
 
