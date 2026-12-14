@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use atomdns_cache_core::{CacheConfig, CacheError, NativeCache};
@@ -15,7 +15,7 @@ use atomdns_dns_core::{
 };
 
 use crate::config::CacheId;
-use crate::sharded::ShardedCounter;
+use crate::sharded::{SHARD_COUNT, ShardedCounter, current_shard_index};
 
 const CACHE_CAPACITY: u64 = 64;
 const CACHE_LAZY_TTL_SECS: u32 = 0;
@@ -300,6 +300,7 @@ impl NativeCacheAdapter {
 
     /// Arms one request-local publication token after an eligible query miss.
     pub fn begin_store(&self, query: &[u8]) -> Result<Option<PendingStore>, CacheAdapterError> {
+        let generation = self.owner.generation.load(Ordering::Acquire);
         let Some((key, _, question)) = query_key_question(query, self.enable_ecs)? else {
             return Ok(None);
         };
@@ -307,7 +308,7 @@ impl NativeCacheAdapter {
             adapter: self.clone(),
             key,
             question,
-            generation: self.owner.generation.load(Ordering::Acquire),
+            generation,
             flight: None,
         }))
     }
@@ -334,6 +335,9 @@ impl NativeCacheAdapter {
         let Some((key, header, question)) = query_key_question(query, self.enable_ecs)? else {
             return Ok(CacheLookupOrFlight::Bypass);
         };
+        // Capture generation before observing the lookup miss so any Flush or
+        // Import committing after this lookup invalidates the pending store.
+        let generation = self.owner.generation.load(Ordering::Acquire);
         let now = self.clock.now_seconds()?;
         if let Some(lookup) = self.cache.lookup(&key, now)? {
             if lookup.state == atomdns_cache_core::LookupState::Fresh || allow_lazy {
@@ -379,7 +383,7 @@ impl NativeCacheAdapter {
             adapter: self.clone(),
             key,
             question,
-            generation: self.owner.generation.load(Ordering::Acquire),
+            generation,
             flight,
         }))
     }
@@ -464,6 +468,8 @@ impl NativeCacheAdapter {
 
     pub fn stop_admission(&self) {
         self.owner.stopped.store(true, Ordering::Release);
+        let _fence = self.owner.lock_management_commit();
+        drop(_fence);
         self.owner.inflight.abandon_all();
     }
 
@@ -516,6 +522,15 @@ impl NativeCacheAdapter {
             .gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(gate);
+    }
+    #[doc(hidden)]
+    pub fn inject_publish_gate(&self, gate: crate::managed::PersistGate) {
+        *self
+            .owner
+            .publish_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(gate);
+        self.owner.has_publish_gate.store(true, Ordering::Release);
     }
     #[must_use]
     pub fn is_dirty(&self) -> bool {
@@ -655,9 +670,13 @@ impl NativeCacheAdapter {
                 let _guard = CommitGuard {
                     owner: self.owner.clone(),
                 };
-                self.cache.merge_prepared(entries);
-                self.owner.generation.fetch_add(1, Ordering::AcqRel);
-                self.owner.revision.fetch_add(1, Ordering::AcqRel);
+                {
+                    let _commit_write = self.owner.lock_management_commit();
+                    self.cache.merge_prepared(entries);
+                    self.owner.generation.fetch_add(1, Ordering::AcqRel);
+                    self.owner.revision.fetch_add(1, Ordering::AcqRel);
+                }
+                self.owner.inflight.abandon_all();
             }
             ManagementOperation::Flush => {
                 self.check_version_headroom()?;
@@ -670,13 +689,16 @@ impl NativeCacheAdapter {
                     self.persist(path.clone(), bytes).await?;
                 }
                 // All recoverable operations precede rename. No await/error follows this commit.
-                self.cache.flush();
-                self.owner.inflight.abandon_all();
-                self.owner.generation.fetch_add(1, Ordering::AcqRel);
-                let revision = self.owner.revision.fetch_add(1, Ordering::AcqRel) + 1;
-                if self.dump_file.is_some() {
-                    self.owner.clean_revision.store(revision, Ordering::Release);
+                {
+                    let _commit_write = self.owner.lock_management_commit();
+                    self.cache.flush();
+                    self.owner.generation.fetch_add(1, Ordering::AcqRel);
+                    let revision = self.owner.revision.fetch_add(1, Ordering::AcqRel) + 1;
+                    if self.dump_file.is_some() {
+                        self.owner.clean_revision.store(revision, Ordering::Release);
+                    }
                 }
+                self.owner.inflight.abandon_all();
                 crate::memory::release_free_memory();
             }
             ManagementOperation::Save => {
@@ -741,6 +763,7 @@ impl NativeCacheAdapter {
         .await;
         let result = match read {
             Ok(Ok(bytes)) => self.prepare_import(&bytes).map(|entries| {
+                let _commit_write = self.owner.lock_management_commit();
                 self.cache.merge_prepared(entries);
             }),
             Ok(Err(error)) => Err(CacheAdapterError::Io(error.to_string())),
@@ -1116,6 +1139,9 @@ impl Drop for FlightLeaderGuard {
     }
 }
 
+#[repr(align(64))]
+struct PaddedCommitSlot(RwLock<()>);
+
 struct CacheOwner {
     // Hot read-only flags & versions stay away from the sharded counters below.
     generation: AtomicU64,
@@ -1125,6 +1151,11 @@ struct CacheOwner {
     loaded: AtomicBool,
     stopped: AtomicBool,
     failed: AtomicBool,
+    has_publish_gate: AtomicBool,
+    // 16-shard cache-line-padded commit fence shared between cache publications
+    // (per-thread shard read lock) and management commits (Flush/Import take
+    // all 16 write locks in fixed ascending order). Never touched on cache hits.
+    commit_fence: Box<[PaddedCommitSlot; SHARD_COUNT]>,
     // Hot per-query counters use cache-line-padded sharded counters so
     // multi-core cache hits never bounce a shared atomic cache line.
     queries: ShardedCounter,
@@ -1132,6 +1163,7 @@ struct CacheOwner {
     lazy_hits: ShardedCounter,
     fault: Mutex<crate::managed::PersistFault>,
     gate: Mutex<Option<crate::managed::PersistGate>>,
+    publish_gate: Mutex<Option<crate::managed::PersistGate>>,
     management_gate: Arc<tokio::sync::Mutex<()>>,
     management: Mutex<tokio::task::JoinSet<()>>,
     periodic: Mutex<tokio::task::JoinSet<()>>,
@@ -1141,6 +1173,44 @@ struct CacheOwner {
     inflight: Arc<InflightTable>,
     tasks: Mutex<tokio::task::JoinSet<()>>,
     interrupted_refresh_joins: Mutex<Vec<tokio::task::JoinSet<()>>>,
+}
+
+impl CacheOwner {
+    fn lock_publish_shard(&self) -> RwLockReadGuard<'_, ()> {
+        self.commit_fence[current_shard_index()]
+            .0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_management_commit(&self) -> [RwLockWriteGuard<'_, ()>; SHARD_COUNT] {
+        std::array::from_fn(|index| {
+            self.commit_fence[index]
+                .0
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+        })
+    }
+
+    fn wait_publish_gate_if_injected(&self) {
+        if !self.has_publish_gate.load(Ordering::Acquire) {
+            return;
+        }
+        let gate = {
+            let mut slot = self
+                .publish_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let gate = slot.take();
+            if slot.is_none() {
+                self.has_publish_gate.store(false, Ordering::Release);
+            }
+            gate
+        };
+        if let Some(gate) = gate {
+            gate.wait();
+        }
+    }
 }
 // Cancellation must return pending joins to their supervisor rather than
 // dropping JoinSet (which aborts the safe shared refreshes).
@@ -1182,11 +1252,14 @@ impl CacheOwner {
             loaded: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            has_publish_gate: AtomicBool::new(false),
+            commit_fence: Box::new(std::array::from_fn(|_| PaddedCommitSlot(RwLock::new(())))),
             queries: ShardedCounter::new(),
             hits: ShardedCounter::new(),
             lazy_hits: ShardedCounter::new(),
             fault: Mutex::new(crate::managed::PersistFault::None),
             gate: Mutex::new(None),
+            publish_gate: Mutex::new(None),
             management_gate: Arc::new(tokio::sync::Mutex::new(())),
             management: Mutex::new(tokio::task::JoinSet::new()),
             periodic: Mutex::new(tokio::task::JoinSet::new()),
@@ -1390,6 +1463,7 @@ impl CacheCatalog {
         }
         for owner in &owners {
             owner.blocked.store(true, Ordering::Release);
+            let _fence = owner.lock_management_commit();
         }
         PolicyTransactionGate {
             owners,
@@ -1726,19 +1800,47 @@ impl PendingStore {
             at.checked_add(i64::from(ttl))
                 .ok_or(CacheAdapterError::ExpiryOverflow)
         };
-        self.adapter.cache.store_timed_with_attachment(
-            &self.key,
-            &clean,
-            domain_set.as_bytes(),
-            [
-                stored_at,
-                add(stored_at, retention)?,
-                add(stored_at, cache_ttl)?,
-            ],
-            Some([wall, add(wall, retention)?, add(wall, cache_ttl)?]),
-            origin.clone().map(shared_origin_attachment),
-        )?;
-        self.adapter.owner.revision.fetch_add(1, Ordering::AcqRel);
+        let times = [
+            stored_at,
+            add(stored_at, retention)?,
+            add(stored_at, cache_ttl)?,
+        ];
+        let wall_times = [wall, add(wall, retention)?, add(wall, cache_ttl)?];
+        let attachment = origin.clone().map(shared_origin_attachment);
+
+        // Deterministic concurrency test seam (never triggers in production).
+        self.adapter.owner.wait_publish_gate_if_injected();
+
+        // Final eligibility check, cache write, and revision bump share one
+        // short sharded commit fence with Flush/Import so an older generation
+        // cannot land in a newly flushed or imported table. Singleflight
+        // notifications happen strictly outside the commit fence.
+        let committed = {
+            let _commit_read = self.adapter.owner.lock_publish_shard();
+            if self.adapter.owner.blocked.load(Ordering::Acquire)
+                || self.adapter.owner.failed.load(Ordering::Acquire)
+                || self.adapter.owner.stopped.load(Ordering::Acquire)
+                || self.generation != self.adapter.owner.generation.load(Ordering::Acquire)
+            {
+                Ok(false)
+            } else if self.adapter.owner.revision.load(Ordering::Acquire) == u64::MAX {
+                Err(CacheAdapterError::ExpiryOverflow)
+            } else {
+                self.adapter.cache.store_timed_with_attachment(
+                    &self.key,
+                    &clean,
+                    domain_set.as_bytes(),
+                    times,
+                    Some(wall_times),
+                    attachment,
+                )?;
+                self.adapter.owner.revision.fetch_add(1, Ordering::AcqRel);
+                Ok(true)
+            }
+        }?;
+        if !committed {
+            return Ok(false);
+        }
         if let Some(flight) = self.flight.take() {
             flight.finish_cached(clean, domain_set, origin);
         }
@@ -2541,6 +2643,143 @@ mod persistence_tests {
             // Old-generation leader can no longer publish after flush.
             assert!(!leader.publish(&response).unwrap());
             assert_eq!(cache.inflight_len(), 0);
+        });
+    }
+
+    #[test]
+    fn flush_commit_fence_rejects_paused_publish_and_abandons_follower() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let cache = NativeCacheAdapter::for_test(CacheTestClock::new(1000)).unwrap();
+            let (query, response) = query_response();
+
+            let leader = match cache
+                .lookup_or_begin_flight(&query, true, false, true)
+                .unwrap()
+            {
+                CacheLookupOrFlight::Leader(token) => token,
+                _ => panic!("leader expected"),
+            };
+            let mut follower = match cache
+                .lookup_or_begin_flight(&query, true, false, true)
+                .unwrap()
+            {
+                CacheLookupOrFlight::Follower(waiter) => waiter,
+                _ => panic!("follower expected"),
+            };
+
+            let gate = crate::managed::PersistGate::new();
+            cache.inject_publish_gate(gate.clone());
+            let writer_response = response.clone();
+            let writer = std::thread::spawn(move || leader.publish(&writer_response));
+
+            // Wait deterministically until the worker has passed the entry
+            // eligibility check, validation, and clock reads, right before the
+            // commit fence.
+            gate.wait_arrived();
+
+            // Commit Flush while the stale writer is parked before the fence.
+            cache.flush().await.unwrap();
+            assert_eq!(cache.inflight_len(), 0);
+            assert!(matches!(follower.wait().await, FlightOutcome::Abandoned));
+
+            // Release the stale writer: the commit fence must reject it without
+            // mutating the flushed cache table.
+            gate.release();
+            assert!(
+                !writer.join().expect("writer thread joined").unwrap(),
+                "stale writer must be rejected after flush commit"
+            );
+            assert!(
+                cache.lookup(&query).unwrap().is_none(),
+                "flushed table must remain empty"
+            );
+
+            // A fresh post-flush publication succeeds cleanly.
+            assert!(
+                cache
+                    .begin_store(&query)
+                    .unwrap()
+                    .unwrap()
+                    .publish(&response)
+                    .unwrap()
+            );
+            assert!(cache.lookup(&query).unwrap().is_some());
+        });
+    }
+
+    #[test]
+    fn import_commit_fence_prevents_stale_publish_overwriting_same_key_and_abandons_follower() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let cache = NativeCacheAdapter::for_test(CacheTestClock::new(1000)).unwrap();
+            let (query, stale_response) = query_response();
+
+            let source = NativeCacheAdapter::for_test(CacheTestClock::new(1000)).unwrap();
+            source
+                .begin_store(&query)
+                .unwrap()
+                .unwrap()
+                .publish_with_domain(&stale_response, "imported-authoritative")
+                .unwrap();
+            let dump = source.dump().unwrap();
+
+            let leader = match cache
+                .lookup_or_begin_flight(&query, true, false, true)
+                .unwrap()
+            {
+                CacheLookupOrFlight::Leader(token) => token,
+                _ => panic!("leader expected"),
+            };
+            let mut follower = match cache
+                .lookup_or_begin_flight(&query, true, false, true)
+                .unwrap()
+            {
+                CacheLookupOrFlight::Follower(waiter) => waiter,
+                _ => panic!("follower expected"),
+            };
+
+            let gate = crate::managed::PersistGate::new();
+            cache.inject_publish_gate(gate.clone());
+            let writer_response = stale_response.clone();
+            let writer = std::thread::spawn(move || {
+                leader.publish_with_domain(&writer_response, "stale-worker")
+            });
+
+            gate.wait_arrived();
+            cache.import_dump(dump).await.unwrap();
+            assert_eq!(cache.inflight_len(), 0);
+            assert!(matches!(follower.wait().await, FlightOutcome::Abandoned));
+
+            gate.release();
+            assert!(
+                !writer.join().expect("writer thread joined").unwrap(),
+                "stale writer must not overwrite freshly imported key"
+            );
+            assert_eq!(
+                cache.lookup_entry(&query).unwrap().unwrap().domain_set,
+                "imported-authoritative"
+            );
+
+            // A post-import publication for the same key succeeds.
+            assert!(
+                cache
+                    .begin_store(&query)
+                    .unwrap()
+                    .unwrap()
+                    .publish_with_domain(&stale_response, "post-import-fresh")
+                    .unwrap()
+            );
+            assert_eq!(
+                cache.lookup_entry(&query).unwrap().unwrap().domain_set,
+                "post-import-fresh"
+            );
         });
     }
 

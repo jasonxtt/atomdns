@@ -569,3 +569,79 @@ fn real_go_v2_fixture_import_and_native_export_preserve_product_key_and_dns_wire
         }
     });
 }
+
+#[test]
+fn concurrent_worker_publish_across_flush_and_import_respects_commit_boundary() {
+    tokio::task::LocalSet::new().block_on(&local_runtime(), async {
+        let path = temporary_dump();
+        let cache = NativeCacheAdapter::for_test(CacheTestClock::new(1000))
+            .unwrap()
+            .with_persistence(Some(path.clone()), 600);
+        let q = query(&[1, b'a', 0]);
+        let stale_wire = response(&q, 60, false);
+
+        // 1. Flush commit boundary: stale worker passes entry check + validation,
+        //    parks before the commit fence, Flush commits and clears dirty state,
+        //    then the stale worker resumes and must neither insert nor dirty revision.
+        let stale_before_flush = cache.begin_store(&q).unwrap().unwrap();
+        let flush_gate = atomdns_native_host::PersistGate::new();
+        cache.inject_publish_gate(flush_gate.clone());
+        let w1_wire = stale_wire.clone();
+        let w1 = std::thread::spawn(move || {
+            stale_before_flush.publish_with_domain(&w1_wire, "stale-pre-flush")
+        });
+        flush_gate.wait_arrived();
+        cache.flush().await.unwrap();
+        assert!(!cache.is_dirty(), "flush with dump_file resets dirty state");
+        flush_gate.release();
+        assert!(!w1.join().expect("w1 joined").unwrap());
+        assert!(cache.lookup(&q).unwrap().is_none());
+        assert!(
+            !cache.is_dirty(),
+            "rejected stale write must not bump revision past clean_revision"
+        );
+
+        // 2. Import commit boundary: stale worker targets the same key, parks
+        //    before the commit fence, Import commits a newer value, then the stale
+        //    worker resumes and must not clobber the imported entry.
+        let source = NativeCacheAdapter::for_test(CacheTestClock::new(1000)).unwrap();
+        source
+            .begin_store(&q)
+            .unwrap()
+            .unwrap()
+            .publish_with_domain(&stale_wire, "imported-value")
+            .unwrap();
+        let dump = source.dump().unwrap();
+
+        let stale_before_import = cache.begin_store(&q).unwrap().unwrap();
+        let import_gate = atomdns_native_host::PersistGate::new();
+        cache.inject_publish_gate(import_gate.clone());
+        let w2_wire = stale_wire.clone();
+        let w2 = std::thread::spawn(move || {
+            stale_before_import.publish_with_domain(&w2_wire, "stale-pre-import")
+        });
+        import_gate.wait_arrived();
+        cache.import_dump(dump).await.unwrap();
+        import_gate.release();
+        assert!(!w2.join().expect("w2 joined").unwrap());
+        assert_eq!(
+            cache.lookup_entry(&q).unwrap().unwrap().domain_set,
+            "imported-value"
+        );
+
+        // 3. Post-commit publication succeeds normally.
+        assert!(
+            cache
+                .begin_store(&q)
+                .unwrap()
+                .unwrap()
+                .publish_with_domain(&stale_wire, "post-commit-value")
+                .unwrap()
+        );
+        assert_eq!(
+            cache.lookup_entry(&q).unwrap().unwrap().domain_set,
+            "post-commit-value"
+        );
+        let _ = std::fs::remove_file(path);
+    });
+}

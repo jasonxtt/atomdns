@@ -64,6 +64,23 @@ impl PersistGate {
         self.arrived.load(Ordering::SeqCst) > 0
     }
 
+    /// Blocks until at least one waiter has entered the gate (bounded by
+    /// `self.bound`). Avoids sleep-based polling in deterministic concurrency
+    /// tests.
+    pub fn wait_arrived(&self) {
+        let (lock, condvar) = &*self.state;
+        let mut released = lock.lock().unwrap_or_else(|error| error.into_inner());
+        while self.arrived.load(Ordering::SeqCst) == 0 {
+            let (guard, timeout) = condvar
+                .wait_timeout(released, self.bound)
+                .unwrap_or_else(|error| error.into_inner());
+            released = guard;
+            if timeout.timed_out() {
+                return;
+            }
+        }
+    }
+
     /// Releases every waiter immediately.
     pub fn release(&self) {
         let (lock, condvar) = &*self.state;
@@ -73,9 +90,10 @@ impl PersistGate {
     }
 
     pub(crate) fn wait(&self) {
-        self.arrived.fetch_add(1, Ordering::SeqCst);
         let (lock, condvar) = &*self.state;
         let mut released = lock.lock().unwrap_or_else(|error| error.into_inner());
+        self.arrived.fetch_add(1, Ordering::SeqCst);
+        condvar.notify_all();
         while !*released {
             let (guard, timeout) = condvar
                 .wait_timeout(released, self.bound)
