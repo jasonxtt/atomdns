@@ -55,6 +55,17 @@ impl TcpServer {
         Self::bind_listener(assembly, &assembly.config().listener, listen, false).await
     }
 
+    #[cfg(test)]
+    async fn bind_with_idle_timeout(
+        assembly: &HostAssembly,
+        listen: SocketAddr,
+        idle_timeout: Duration,
+    ) -> Result<Self, TcpServerError> {
+        let mut server = Self::bind(assembly, listen).await?;
+        server.idle_timeout = idle_timeout;
+        Ok(server)
+    }
+
     pub(crate) async fn bind_listener(
         assembly: &HostAssembly,
         declared: &crate::config::ListenerConfig,
@@ -249,6 +260,106 @@ enum FrameParse {
     Complete(Range<usize>),
     NeedMore,
     ZeroLength,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActiveDeadline {
+    Frame(tokio::time::Instant),
+    Idle(tokio::time::Instant),
+    None,
+}
+
+/// Tracks connection idle timeout separately from whole-frame assembly
+/// deadline while preserving RFC 7766 TCP pipelining.
+///
+/// - When no request is in-flight, waiting for the next frame starts from
+///   `idle_deadline`; receiving partial bytes of an incomplete frame keeps that
+///   same deadline (matching baseline `timeout(idle_timeout, read_frame)`) and
+///   never refreshes it on subsequent partial chunks.
+/// - While earlier pipelined requests are in-flight, arriving partial bytes of
+///   a subsequent frame arm an independent `frame_deadline = now + timeout`
+///   that is likewise never refreshed by partial chunks and stays active even
+///   while `has_in_flight` is true.
+/// - `idle_deadline` refreshes only on complete-frame progress or completed
+///   async responses, never on partial non-frame bytes.
+struct TcpDeadlines {
+    timeout: Duration,
+    idle_deadline: tokio::time::Instant,
+    frame_deadline: Option<tokio::time::Instant>,
+}
+
+impl TcpDeadlines {
+    fn new(now: tokio::time::Instant, timeout: Duration) -> Self {
+        Self {
+            timeout,
+            idle_deadline: now + timeout,
+            frame_deadline: None,
+        }
+    }
+
+    fn on_frames_drained(
+        &mut self,
+        now: tokio::time::Instant,
+        frames_taken: usize,
+        has_incomplete_partial: bool,
+        pipeline_full: bool,
+    ) {
+        if frames_taken > 0 {
+            self.idle_deadline = now + self.timeout;
+            self.frame_deadline = if has_incomplete_partial && !pipeline_full {
+                Some(now + self.timeout)
+            } else {
+                None
+            };
+        } else if !has_incomplete_partial || pipeline_full {
+            self.frame_deadline = None;
+        }
+    }
+
+    fn on_bytes_read(
+        &mut self,
+        now: tokio::time::Instant,
+        frame_ready: bool,
+        has_partial: bool,
+        has_in_flight: bool,
+    ) {
+        if !frame_ready && has_partial && self.frame_deadline.is_none() {
+            let deadline = if has_in_flight {
+                now + self.timeout
+            } else {
+                self.idle_deadline.min(now + self.timeout)
+            };
+            self.frame_deadline = Some(deadline);
+        }
+    }
+
+    fn on_async_activity(
+        &mut self,
+        now: tokio::time::Instant,
+        has_incomplete_partial: bool,
+        can_read: bool,
+    ) {
+        self.idle_deadline = now + self.timeout;
+        if can_read && has_incomplete_partial && self.frame_deadline.is_none() {
+            self.frame_deadline = Some(now + self.timeout);
+        }
+    }
+
+    fn clear_frame(&mut self) {
+        self.frame_deadline = None;
+    }
+
+    fn active(&self, can_read: bool, has_in_flight: bool) -> ActiveDeadline {
+        if can_read {
+            if let Some(deadline) = self.frame_deadline {
+                return ActiveDeadline::Frame(deadline);
+            }
+            if !has_in_flight {
+                return ActiveDeadline::Idle(self.idle_deadline);
+            }
+        }
+        ActiveDeadline::None
+    }
 }
 
 #[inline]
@@ -566,7 +677,7 @@ async fn process_connection(task: ConnectionTask) {
     let mut eof = false;
     let mut close_after_drain = false;
     let mut malformed_zero = false;
-    let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+    let mut deadlines = TcpDeadlines::new(tokio::time::Instant::now(), idle_timeout);
 
     loop {
         if !close_after_drain
@@ -574,6 +685,7 @@ async fn process_connection(task: ConnectionTask) {
             && peek_frame_ready(&read_buf, read_pos)
         {
             let mut handled_sync = 0_usize;
+            let mut frames_taken = 0_usize;
             let admitted_batch = control.with_admitted(
                 &listener_tag,
                 ListenerKind::Tcp,
@@ -588,7 +700,10 @@ async fn process_connection(task: ConnectionTask) {
                             break;
                         }
                         let frame_range = match take_frame(&read_buf, &mut read_pos) {
-                            FrameParse::Complete(range) => range,
+                            FrameParse::Complete(range) => {
+                                frames_taken += 1;
+                                range
+                            }
                             FrameParse::NeedMore => break,
                             FrameParse::ZeroLength => {
                                 malformed_zero = true;
@@ -717,8 +832,15 @@ async fn process_connection(task: ConnectionTask) {
                 cancel_and_drain(&connection_shutdown, &mut in_flight).await;
                 return;
             }
-            if handled_sync > 0 {
-                idle_deadline = tokio::time::Instant::now() + idle_timeout;
+            let has_incomplete_partial =
+                read_pos < read_buf.len() && !peek_frame_ready(&read_buf, read_pos);
+            if frames_taken > 0 || !has_incomplete_partial {
+                deadlines.on_frames_drained(
+                    tokio::time::Instant::now(),
+                    frames_taken,
+                    has_incomplete_partial,
+                    in_flight.len() >= MAX_TCP_PIPELINE,
+                );
             }
             if handled_sync >= SYNC_WRITE_BURST && peek_frame_ready(&read_buf, read_pos) {
                 tokio::task::yield_now().await;
@@ -740,6 +862,11 @@ async fn process_connection(task: ConnectionTask) {
 
         let can_read = !eof && !close_after_drain && in_flight.len() < MAX_TCP_PIPELINE;
         let has_in_flight = !in_flight.is_empty();
+        let active_deadline = deadlines.active(can_read, has_in_flight);
+        let sleep_deadline = match active_deadline {
+            ActiveDeadline::Frame(at) | ActiveDeadline::Idle(at) => Some(at),
+            ActiveDeadline::None => None,
+        };
         tokio::select! {
             biased;
             () = connection_shutdown.cancelled() => {
@@ -773,15 +900,31 @@ async fn process_connection(task: ConnectionTask) {
                     cancel_and_drain(&connection_shutdown, &mut in_flight).await;
                     return;
                 }
-                idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                let has_incomplete_partial =
+                    read_pos < read_buf.len() && !peek_frame_ready(&read_buf, read_pos);
+                let can_read_after =
+                    !eof && !close_after_drain && in_flight.len() < MAX_TCP_PIPELINE;
+                deadlines.on_async_activity(
+                    tokio::time::Instant::now(),
+                    has_incomplete_partial,
+                    can_read_after,
+                );
             }
             read_result = read_more(&mut stream, &mut read_buf, &mut read_pos), if can_read => {
                 match read_result {
                     Ok(0) => {
                         eof = true;
+                        deadlines.clear_frame();
                     }
                     Ok(_) => {
-                        idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                        let ready = peek_frame_ready(&read_buf, read_pos);
+                        let has_partial = read_pos < read_buf.len();
+                        deadlines.on_bytes_read(
+                            tokio::time::Instant::now(),
+                            ready,
+                            has_partial,
+                            has_in_flight,
+                        );
                     }
                     Err(_) => {
                         if read_pos < read_buf.len() {
@@ -792,8 +935,23 @@ async fn process_connection(task: ConnectionTask) {
                     }
                 }
             }
-            () = tokio::time::sleep_until(idle_deadline), if !has_in_flight => {
-                return;
+            () = async {
+                if let Some(at) = sleep_deadline {
+                    tokio::time::sleep_until(at).await;
+                }
+            }, if sleep_deadline.is_some() => {
+                match active_deadline {
+                    ActiveDeadline::Idle(_) => return,
+                    ActiveDeadline::Frame(_) => {
+                        eof = true;
+                        close_after_drain = true;
+                        deadlines.clear_frame();
+                        if in_flight.is_empty() {
+                            return;
+                        }
+                    }
+                    ActiveDeadline::None => unreachable!(),
+                }
             }
         }
     }
@@ -1165,6 +1323,284 @@ plugins:
             shutdown.cancel();
             assert!(server_task.await.expect("server task").is_ok());
             upstream_task.await.expect("upstream task");
+        });
+    }
+
+    #[test]
+    fn tcp_deadlines_separate_idle_and_whole_frame_assembly_without_partial_refresh() {
+        use super::{ActiveDeadline, TcpDeadlines};
+
+        let t0 = tokio::time::Instant::now();
+        let timeout = std::time::Duration::from_secs(5);
+        let mut d = TcpDeadlines::new(t0, timeout);
+
+        // 1. Fresh idle connection waits on Idle(t0 + 5s).
+        assert_eq!(d.active(true, false), ActiveDeadline::Idle(t0 + timeout));
+
+        // 2. Partial bytes arriving while idle arm Frame deadline capped at the
+        //    existing idle_deadline (exact baseline timeout(idle_timeout, read_frame)).
+        let t1 = t0 + std::time::Duration::from_secs(2);
+        d.on_bytes_read(t1, false, true, false);
+        assert_eq!(d.active(true, false), ActiveDeadline::Frame(t0 + timeout));
+
+        // 3. Trickling additional partial bytes MUST NOT refresh frame_deadline.
+        let t2 = t0 + std::time::Duration::from_secs(4);
+        d.on_bytes_read(t2, false, true, false);
+        assert_eq!(d.active(true, false), ActiveDeadline::Frame(t0 + timeout));
+
+        // 4. Completing the frame clears frame_deadline and refreshes idle_deadline.
+        let t3 = t0 + std::time::Duration::from_secs(4) + std::time::Duration::from_millis(500);
+        d.on_bytes_read(t3, true, true, false);
+        d.on_frames_drained(t3, 1, false, false);
+        assert_eq!(d.active(true, false), ActiveDeadline::Idle(t3 + timeout));
+
+        // 5. While an earlier pipelined request is in-flight, arriving partial bytes
+        //    of a later frame arm Frame(t4 + timeout) and remain active despite
+        //    has_in_flight == true.
+        let t4 = t3 + std::time::Duration::from_secs(1);
+        d.on_bytes_read(t4, false, true, true);
+        assert_eq!(d.active(true, true), ActiveDeadline::Frame(t4 + timeout));
+
+        // Further partial chunks while in-flight still do not refresh Frame.
+        let t5 = t4 + std::time::Duration::from_secs(3);
+        d.on_bytes_read(t5, false, true, true);
+        assert_eq!(d.active(true, true), ActiveDeadline::Frame(t4 + timeout));
+
+        // 6. Batch drain with trailing incomplete bytes starts a fresh Frame
+        //    deadline for the trailing frame; pipeline-full pauses read deadline
+        //    until an in-flight slot frees up.
+        let t6 = t5 + std::time::Duration::from_secs(1);
+        d.on_frames_drained(t6, 2, true, true);
+        assert_eq!(d.active(false, true), ActiveDeadline::None);
+        let t7 = t6 + std::time::Duration::from_secs(2);
+        d.on_async_activity(t7, true, true);
+        assert_eq!(d.active(true, true), ActiveDeadline::Frame(t7 + timeout));
+
+        // 7. Clearing frame deadline while in-flight leaves no idle timer firing.
+        d.clear_frame();
+        assert_eq!(d.active(true, true), ActiveDeadline::None);
+    }
+
+    #[test]
+    fn tcp_slowloris_partial_frame_times_out_despite_trickle_bytes() {
+        use tokio::io::AsyncReadExt;
+        let yaml = r#"
+log:
+  level: error
+plugins:
+  - tag: dummy_fwd
+    type: forward
+    args:
+      upstreams:
+        - addr: "udp://127.0.0.1:15999"
+  - tag: hosts
+    type: hosts
+    args:
+      entries:
+        - "full:ok.example 192.0.2.55"
+  - tag: main
+    type: sequence
+    args:
+      - exec: $hosts
+  - tag: tcp_in
+    type: tcp_server
+    args: {entry: main, listen: "127.0.0.1:15455", idle_timeout: 1, enable_audit: false}
+"#;
+        let assembly = HostAssembly::from_yaml(yaml).expect("native host");
+        assembly.block_on(async {
+            let server = super::TcpServer::bind_with_idle_timeout(
+                &assembly,
+                "127.0.0.1:0".parse().expect("listen address"),
+                std::time::Duration::from_millis(120),
+            )
+            .await
+            .expect("TCP listener");
+            let server_addr = server.local_addr().expect("bound listener");
+            let shutdown = TransportCancellation::new();
+            let server_task = tokio::task::spawn_local(server.serve(shutdown.clone()));
+
+            let mut client = TcpStream::connect(server_addr).await.expect("connect");
+            let full = frame_response(&query(0x7101, "ok.example"), FrameMode::Stream).unwrap();
+            // Trickle 1 byte every 35 ms (shorter than 120 ms idle_timeout).
+            // The whole frame cannot finish within 120 ms, so the server MUST
+            // close the connection rather than refreshing the timer per chunk.
+            let mut closed = false;
+            for byte in full.iter().take(12) {
+                if client.write_all(&[*byte]).await.is_err() {
+                    closed = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                let mut probe = [0_u8; 1];
+                if let Ok(Ok(0)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(5),
+                    client.read(&mut probe),
+                )
+                .await
+                {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                let mut probe = [0_u8; 1];
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_millis(300),
+                    client.read(&mut probe),
+                )
+                .await
+                .expect("slowloris connection must close on whole-frame timeout")
+                .unwrap_or(0);
+                assert_eq!(n, 0);
+            }
+            assert_eq!(assembly.metrics_snapshot().malformed_total, 0);
+
+            shutdown.cancel();
+            assert!(server_task.await.expect("server task").is_ok());
+        });
+    }
+
+    #[test]
+    fn tcp_partial_frame_timeout_drains_existing_in_flight_pipelined_request() {
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").expect("bind upstream");
+        let upstream_addr = upstream.local_addr().expect("upstream addr");
+        upstream.set_nonblocking(true).expect("nonblocking");
+        let yaml = format!(
+            r#"
+log:
+  level: error
+plugins:
+  - tag: slow_fwd
+    type: forward
+    args:
+      upstreams:
+        - addr: "tcp://{upstream_addr}"
+  - tag: main
+    type: sequence
+    args:
+      - exec: $slow_fwd
+  - tag: tcp_in
+    type: tcp_server
+    args: {{entry: main, listen: "127.0.0.1:15456", idle_timeout: 5, enable_audit: false}}
+"#
+        );
+        let assembly = HostAssembly::from_yaml(&yaml).expect("native host");
+        assembly.block_on(async {
+            let upstream = TcpListener::from_std(upstream).expect("Tokio upstream listener");
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let upstream_task = tokio::task::spawn_local(async move {
+                let (mut stream, _) = upstream.accept().await.expect("accept upstream");
+                let slow_q = read_frame(&mut stream)
+                    .await
+                    .expect("read slow")
+                    .expect("slow frame");
+                let _ = release_rx.await;
+                let (header, question) = parse_query(&slow_q).expect("slow query");
+                let resp = synthesize_response(&header, &question, 0).expect("slow resp");
+                let framed = frame_response(&resp, FrameMode::Stream).expect("framed");
+                stream.write_all(&framed).await.expect("write slow");
+            });
+
+            let server = super::TcpServer::bind_with_idle_timeout(
+                &assembly,
+                "127.0.0.1:0".parse().expect("listen address"),
+                std::time::Duration::from_millis(120),
+            )
+            .await
+            .expect("TCP listener");
+            let server_addr = server.local_addr().expect("bound listener");
+            let shutdown = TransportCancellation::new();
+            let server_task = tokio::task::spawn_local(server.serve(shutdown.clone()));
+
+            let mut client = TcpStream::connect(server_addr).await.expect("connect");
+            let slow_f = frame_response(&query(0x7201, "slow.example"), FrameMode::Stream).unwrap();
+            let partial_f = frame_response(&query(0x7202, "part.example"), FrameMode::Stream).unwrap();
+            // Send complete frame 1 plus only the first 4 bytes of frame 2.
+            let mut combined = slow_f;
+            combined.extend_from_slice(&partial_f[..4]);
+            client.write_all(&combined).await.expect("write");
+
+            // Wait past the 120 ms whole-frame timeout for frame 2, then release
+            // frame 1's upstream: frame 1 MUST still succeed, followed by EOF
+            // from the timed-out trailing partial frame.
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+            release_tx.send(()).expect("release upstream");
+
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
+                .await
+                .expect("in-flight reply must still arrive")
+                .expect("read reply")
+                .expect("reply body");
+            assert_eq!(&reply[..2], &[0x72, 0x01]);
+
+            let after = tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
+                .await
+                .expect("connection must close after draining in-flight request")
+                .expect("eof read");
+            assert!(after.is_none());
+
+            shutdown.cancel();
+            assert!(server_task.await.expect("server task").is_ok());
+            upstream_task.await.expect("upstream task");
+        });
+    }
+
+    #[test]
+    fn tcp_segmented_frame_completes_within_deadline() {
+        let yaml = r#"
+log:
+  level: error
+plugins:
+  - tag: dummy_fwd
+    type: forward
+    args:
+      upstreams:
+        - addr: "udp://127.0.0.1:15999"
+  - tag: hosts
+    type: hosts
+    args:
+      entries:
+        - "full:seg.example 192.0.2.77"
+  - tag: main
+    type: sequence
+    args:
+      - exec: $hosts
+  - tag: tcp_in
+    type: tcp_server
+    args: {entry: main, listen: "127.0.0.1:15457", idle_timeout: 5, enable_audit: false}
+"#;
+        let assembly = HostAssembly::from_yaml(yaml).expect("native host");
+        assembly.block_on(async {
+            let server = super::TcpServer::bind_with_idle_timeout(
+                &assembly,
+                "127.0.0.1:0".parse().expect("listen address"),
+                std::time::Duration::from_millis(500),
+            )
+            .await
+            .expect("TCP listener");
+            let server_addr = server.local_addr().expect("bound listener");
+            let shutdown = TransportCancellation::new();
+            let server_task = tokio::task::spawn_local(server.serve(shutdown.clone()));
+
+            let mut client = TcpStream::connect(server_addr).await.expect("connect");
+            let full = frame_response(&query(0x7301, "seg.example"), FrameMode::Stream).unwrap();
+            let split1 = 1; // Split inside the 2-byte length prefix!
+            let split2 = full.len() / 2;
+            client.write_all(&full[..split1]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            client.write_all(&full[split1..split2]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            client.write_all(&full[split2..]).await.unwrap();
+
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
+                .await
+                .expect("segmented frame reply")
+                .expect("read reply")
+                .expect("reply body");
+            assert_eq!(&reply[..2], &[0x73, 0x01]);
+
+            shutdown.cancel();
+            assert!(server_task.await.expect("server task").is_ok());
         });
     }
 
