@@ -1,15 +1,20 @@
-//! `AtomDNS` Rust cache core: the safe [`NativeCache`] used by the native host.
-//! (The former C ABI and its handle registry were removed with the Go bridge in Phase 6a.)
+//! `AtomDNS` Rust cache core: the bounded [`NativeCache`] used by the native host.
+//!
+//! The host runs on one thread, so the store is a plain `RefCell` around a slab
+//! of slots, a `hashbrown` index of slot numbers and a CLOCK hand: no locks, no
+//! shards, no per-entry `Arc`. Each entry is one slot (at most 80 bytes) plus
+//! one heap block holding key, response and domain set together.
 
 #![allow(clippy::missing_errors_doc)]
 
-use quick_cache::sync::Cache as QuickCache;
-use std::cell::Cell;
-use std::sync::{Arc, PoisonError, RwLock, Weak};
+use std::cell::RefCell;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, Weak};
+
+use hashbrown::HashTable;
 
 mod wire;
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CacheConfig {
     pub capacity: u64,
@@ -17,7 +22,6 @@ pub struct CacheConfig {
     pub flags: u32,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LookupState {
     Miss = 0,
@@ -36,46 +40,20 @@ pub enum CacheError {
 
 impl std::fmt::Display for CacheError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let message = match self {
+        formatter.write_str(match self {
             Self::InvalidConfig => "invalid cache configuration",
             Self::InvalidKey => "invalid cache key",
             Self::InvalidResponse => "invalid cache response",
             Self::InvalidExpiry => "invalid cache expiry",
             Self::Internal => "cache operation failed",
-        };
-        formatter.write_str(message)
+        })
     }
 }
 
 impl std::error::Error for CacheError {}
 
-type CacheStore = QuickCache<Box<[u8]>, Arc<CacheEntry>>;
-
-struct CacheState {
-    config: CacheConfig,
-    capacity: usize,
-    /// A sharded CLOCK-PRO store (`quick_cache`): about 70-90 B of bookkeeping
-    /// per entry, against about 250 B for the former moka store
-    /// (docs/rust/validation-records/11-24-quick-cache.md). Expiry is ours:
-    /// lookups drop dead entries, the store only bounds the entry count.
-    ///
-    /// Wrapped in `RwLock<Arc<_>>` so `flush()` atomically swaps in a fresh
-    /// empty table and drops the old table outside the lock, actually freeing
-    /// `quick_cache`'s internal slot arrays and hash buckets back to the
-    /// allocator rather than retaining peak capacity via `.clear()`.
-    entries: RwLock<Arc<CacheStore>>,
-}
-
-/// An owned, safe cache instance for Rust-native callers.
-///
-/// This object owns one bounded store and accepts ordinary Rust slices.
-pub struct NativeCache {
-    state: CacheState,
-}
-
-/// An optional native-only immutable attachment. It shares the exact entry's
-/// replacement/eviction/flush lifetime. Native snapshots retain it; codecs choose
-/// supported typed metadata.
+/// An optional immutable value stored with an entry (the host keeps the
+/// answer's origin here). Callers share one attachment between many entries.
 #[derive(Clone)]
 pub struct NativeAttachment(Arc<dyn std::any::Any + Send + Sync>);
 impl NativeAttachment {
@@ -86,8 +64,8 @@ impl NativeAttachment {
     pub fn downcast_ref<T: std::any::Any>(&self) -> Option<&T> {
         self.0.downcast_ref()
     }
-    /// A non-owning handle, so a caller can share one attachment between many
-    /// entries without keeping it alive after the last entry is gone.
+    /// A non-owning handle, so a caller can intern attachments without
+    /// keeping them alive after the last entry is gone.
     #[must_use]
     pub fn downgrade(&self) -> WeakAttachment {
         WeakAttachment(Arc::downgrade(&self.0))
@@ -115,33 +93,13 @@ impl PartialEq for NativeAttachment {
 }
 impl Eq for NativeAttachment {}
 
-/// One stored answer. The response and the domain set share one allocation
-/// (`data` = response bytes, then domain-set bytes): a cache holds up to
-/// hundreds of thousands of these, so every allocation per entry counts
-/// (docs/rust/validation-records/11-24-memory-composition.md).
-#[derive(Debug)]
-struct CacheEntry {
-    attachment: Option<NativeAttachment>,
-    data: Box<[u8]>,
-    response_len: usize,
-    stored_at_unix: i64,
-    message_expires_at_unix: i64,
-    cache_expires_at_unix: i64,
-    wall_times: WallTimes,
-}
-
 /// The wall-clock copy of an entry's three times, kept for the dump file.
-///
-/// Every native store and every dump import sets the three wall times with
-/// the same offsets as the runtime times, so one wall time plus the runtime
-/// deltas reproduces all three. That keeps `CacheEntry` at 80 bytes
-/// (docs/rust/validation-records/11-24-cache-entry-wall-times.md). Any other
-/// combination is kept exactly in a boxed copy, so what an entry returns never
-/// depends on the representation.
+/// Stores and imports set them with the runtime times' offsets, so one wall
+/// time plus the runtime deltas reproduces all three; anything else is kept
+/// exactly in a boxed copy.
 #[derive(Debug)]
 enum WallTimes {
     None,
-    /// Wall stored-at; the other two follow the runtime deltas.
     Derived(i64),
     Exact(Box<[i64; 3]>),
 }
@@ -167,10 +125,8 @@ impl WallTimes {
     }
 }
 
-/// Wrapping arithmetic on purpose: [`WallTimes::new`] keeps the compact form
-/// only when this exact computation reproduces the given wall times, and
-/// [`WallTimes::get`] repeats the same computation, so overflow can never
-/// change a returned value.
+/// Wrapping on purpose: [`WallTimes::new`] keeps the compact form only when
+/// this exact computation reproduces the input, and `get` repeats it.
 fn derive_wall_times(stored: i64, times: [i64; 3]) -> [i64; 3] {
     [
         stored,
@@ -179,52 +135,75 @@ fn derive_wall_times(stored: i64, times: [i64; 3]) -> [i64; 3] {
     ]
 }
 
-impl CacheEntry {
+/// One stored answer: `data` is key, then response, then domain set.
+struct Slot {
+    data: Box<[u8]>,
+    attachment: Option<NativeAttachment>,
+    wall: WallTimes,
+    /// Stored at, message expiry, cache expiry (caller's monotonic seconds).
+    times: [i64; 3],
+    key_len: u16,
+    response_len: u16,
+    referenced: bool,
+}
+
+impl Slot {
     fn new(
-        attachment: Option<NativeAttachment>,
+        key: &[u8],
         response: &[u8],
         domain_set: &[u8],
         times: [i64; 3],
         wall_times: Option<[i64; 3]>,
-    ) -> Self {
-        let mut data = Vec::with_capacity(response.len() + domain_set.len());
+        attachment: Option<NativeAttachment>,
+    ) -> Result<Self, CacheError> {
+        let key_len = u16::try_from(key.len()).map_err(|_| CacheError::InvalidKey)?;
+        if key.is_empty() {
+            return Err(CacheError::InvalidKey);
+        }
+        let response_len =
+            u16::try_from(response.len()).map_err(|_| CacheError::InvalidResponse)?;
+        if response.is_empty() || wire::validate_response(response).is_err() {
+            return Err(CacheError::InvalidResponse);
+        }
+        if times[1] < times[0] || times[2] < times[0] {
+            return Err(CacheError::InvalidExpiry);
+        }
+        let mut data = Vec::with_capacity(key.len() + response.len() + domain_set.len());
+        data.extend_from_slice(key);
         data.extend_from_slice(response);
         data.extend_from_slice(domain_set);
-        Self {
-            attachment,
+        Ok(Self {
             data: data.into_boxed_slice(),
-            response_len: response.len(),
-            stored_at_unix: times[0],
-            message_expires_at_unix: times[1],
-            cache_expires_at_unix: times[2],
-            wall_times: WallTimes::new(wall_times, times),
-        }
+            attachment,
+            wall: WallTimes::new(wall_times, times),
+            times,
+            key_len,
+            response_len,
+            referenced: false,
+        })
     }
 
-    fn times(&self) -> [i64; 3] {
-        [
-            self.stored_at_unix,
-            self.message_expires_at_unix,
-            self.cache_expires_at_unix,
-        ]
+    fn key(&self) -> &[u8] {
+        &self.data[..usize::from(self.key_len)]
     }
 
     fn response(&self) -> &[u8] {
-        &self.data[..self.response_len]
+        let start = usize::from(self.key_len);
+        &self.data[start..start + usize::from(self.response_len)]
     }
 
     fn domain_set(&self) -> &[u8] {
-        &self.data[self.response_len..]
+        &self.data[usize::from(self.key_len) + usize::from(self.response_len)..]
     }
 
-    fn snapshot(&self, key: Box<[u8]>) -> NativeSnapshotEntry {
+    fn snapshot(&self) -> NativeSnapshotEntry {
         NativeSnapshotEntry {
             attachment: self.attachment.clone(),
-            key: key.into_vec(),
+            key: self.key().to_vec(),
             response: self.response().to_vec(),
             domain_set: self.domain_set().to_vec(),
-            times: self.times(),
-            wall_times: self.wall_times.get(self.times()),
+            times: self.times,
+            wall_times: self.wall.get(self.times),
         }
     }
 }
@@ -239,7 +218,7 @@ pub struct NativeLookup {
     pub domain_set: Vec<u8>,
 }
 
-/// An owned native snapshot; runtime timestamps use the caller's monotonic epoch.
+/// An owned snapshot entry; runtime times use the caller's monotonic epoch.
 #[derive(Clone, Debug)]
 pub struct NativeSnapshotEntry {
     pub attachment: Option<NativeAttachment>,
@@ -250,99 +229,39 @@ pub struct NativeSnapshotEntry {
     pub wall_times: Option<[i64; 3]>,
 }
 
-/// Fully validated, owned native insertion prepared before a management commit.
-pub struct PreparedNativeEntry {
-    key: Box<[u8]>,
-    entry: Arc<CacheEntry>,
-}
+/// A validated entry ready to be merged (dump import).
+pub struct PreparedNativeEntry(Slot);
 impl PreparedNativeEntry {
     pub fn new(item: NativeSnapshotEntry) -> Result<Self, CacheError> {
-        validate_store(
+        Slot::new(
             &item.key,
             &item.response,
-            item.times[0],
-            item.times[1],
-            item.times[2],
-        )?;
-        Ok(Self {
-            entry: Arc::new(CacheEntry::new(
-                item.attachment,
-                &item.response,
-                &item.domain_set,
-                item.times,
-                item.wall_times,
-            )),
-            key: item.key.into_boxed_slice(),
-        })
-    }
-}
-
-fn validate_store(
-    key: &[u8],
-    response: &[u8],
-    stored_at_unix: i64,
-    message_expires_at_unix: i64,
-    cache_expires_at_unix: i64,
-) -> Result<(), CacheError> {
-    if key.is_empty() {
-        return Err(CacheError::InvalidKey);
-    }
-    if response.is_empty() || wire::validate_response(response).is_err() {
-        return Err(CacheError::InvalidResponse);
-    }
-    if message_expires_at_unix < stored_at_unix || cache_expires_at_unix < stored_at_unix {
-        return Err(CacheError::InvalidExpiry);
-    }
-    Ok(())
-}
-
-fn lookup_data(
-    cache: &NativeCache,
-    key: &[u8],
-    now_unix: i64,
-) -> Result<Option<NativeLookup>, CacheError> {
-    let entry = {
-        let guard = cache
-            .state
-            .entries
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.get(key)
-    };
-    let Some(entry) = entry else {
-        return Ok(None);
-    };
-    if now_unix >= entry.cache_expires_at_unix {
-        cache.remove_entry(key, &entry);
-        return Ok(None);
-    }
-
-    let (lookup_state, response) = if now_unix < entry.message_expires_at_unix {
-        let elapsed = now_unix
-            .saturating_sub(entry.stored_at_unix)
-            .clamp(0, i64::from(u32::MAX));
-        let elapsed = u32::try_from(elapsed).unwrap_or(u32::MAX);
-        (
-            LookupState::Fresh,
-            wire::age_ttls(entry.response(), elapsed),
+            &item.domain_set,
+            item.times,
+            item.wall_times,
+            item.attachment,
         )
-    } else if cache.state.config.lazy_cache_ttl_secs > 0 {
-        (LookupState::Lazy, wire::set_ttls(entry.response(), 5))
-    } else {
-        return Ok(None);
-    };
-    let response = response.map_err(|_| {
-        cache.remove_entry(key, &entry);
-        CacheError::Internal
-    })?;
-    Ok(Some(NativeLookup {
-        attachment: entry.attachment.clone(),
-        state: lookup_state,
-        stored_at_unix: entry.stored_at_unix,
-        message_expires_at_unix: entry.message_expires_at_unix,
-        response,
-        domain_set: entry.domain_set().to_vec(),
-    }))
+        .map(Self)
+    }
+}
+
+#[derive(Default)]
+struct Store {
+    slots: Vec<Option<Slot>>,
+    free: Vec<u32>,
+    index: HashTable<u32>,
+    hand: usize,
+    live: usize,
+}
+
+/// A bounded single-threaded answer cache with CLOCK eviction. Expiry is the
+/// caller's: lookups drop dead entries, and the hand evicts dead entries
+/// before unreferenced live ones.
+pub struct NativeCache {
+    config: CacheConfig,
+    capacity: usize,
+    hasher: RandomState,
+    store: RefCell<Store>,
 }
 
 impl NativeCache {
@@ -350,39 +269,99 @@ impl NativeCache {
         if config.capacity == 0 {
             return Err(CacheError::InvalidConfig);
         }
-        let capacity = usize::try_from(config.capacity).unwrap_or(usize::MAX);
+        let capacity = usize::try_from(config.capacity)
+            .unwrap_or(usize::MAX)
+            .min(u32::MAX as usize);
         Ok(Self {
-            state: CacheState {
-                config,
-                capacity,
-                entries: RwLock::new(Arc::new(QuickCache::new(capacity))),
-            },
+            config,
+            capacity,
+            hasher: RandomState::new(),
+            store: RefCell::new(Store::default()),
         })
     }
 
-    fn entries_arc(&self) -> Arc<CacheStore> {
-        Arc::clone(
-            &self
-                .state
-                .entries
-                .read()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
+    fn find(&self, store: &Store, key: &[u8]) -> Option<usize> {
+        let slots = &store.slots;
+        store
+            .index
+            .find(self.hasher.hash_one(key), |&i| {
+                slots[i as usize]
+                    .as_ref()
+                    .is_some_and(|slot| slot.key() == key)
+            })
+            .map(|&i| i as usize)
     }
 
-    /// Drops `key` only while it still holds `entry`, so a concurrent store of
-    /// a fresh answer for the same key is never removed by a stale lookup.
-    fn remove_entry(&self, key: &[u8], entry: &Arc<CacheEntry>) {
-        let removed = {
-            let guard = self
-                .state
-                .entries
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.remove_if(key, |current| Arc::ptr_eq(current, entry))
+    fn remove(&self, store: &mut Store, at: usize) {
+        let Some(slot) = store.slots[at].take() else {
+            return;
         };
-        // The removed value drops here, outside both locks.
-        drop(removed);
+        let index = u32::try_from(at).unwrap_or(u32::MAX);
+        if let Ok(entry) = store
+            .index
+            .find_entry(self.hasher.hash_one(slot.key()), |&i| i == index)
+        {
+            entry.remove();
+        }
+        store.free.push(index);
+        store.live -= 1;
+    }
+
+    /// Advances the CLOCK hand to a victim: a dead entry, or a live one not
+    /// used since the hand last passed it.
+    fn evict(&self, store: &mut Store, now: i64) {
+        let len = store.slots.len();
+        for _ in 0..=(2 * len) {
+            if store.hand >= len {
+                store.hand = 0;
+            }
+            let at = store.hand;
+            store.hand += 1;
+            let Some(slot) = store.slots[at].as_mut() else {
+                continue;
+            };
+            if slot.referenced && slot.times[2] > now {
+                slot.referenced = false;
+                continue;
+            }
+            self.remove(store, at);
+            return;
+        }
+    }
+
+    fn insert(&self, mut slot: Slot) {
+        let now = slot.times[0];
+        let mut guard = self.store.borrow_mut();
+        let store = &mut *guard;
+        if let Some(at) = self.find(store, slot.key()) {
+            slot.referenced = true;
+            store.slots[at] = Some(slot);
+            return;
+        }
+        if store.live >= self.capacity {
+            self.evict(store, now);
+        }
+        let at = if let Some(at) = store.free.pop() {
+            at as usize
+        } else {
+            let len = store.slots.len();
+            if len == store.slots.capacity() {
+                // Double up to the capacity, never past it.
+                let room = self.capacity.saturating_sub(len);
+                store.slots.reserve_exact(len.max(16).min(room).max(1));
+            }
+            store.slots.push(None);
+            len
+        };
+        let hash = self.hasher.hash_one(slot.key());
+        store.slots[at] = Some(slot);
+        let Store { slots, index, .. } = store;
+        index.insert_unique(hash, u32::try_from(at).unwrap_or(u32::MAX), |&i| {
+            slots[i as usize]
+                .as_ref()
+                .map_or(0, |slot| self.hasher.hash_one(slot.key()))
+        });
+        store.live += 1;
     }
 
     pub fn store(
@@ -428,37 +407,29 @@ impl NativeCache {
         wall_times: Option<[i64; 3]>,
         attachment: Option<NativeAttachment>,
     ) -> Result<(), CacheError> {
-        validate_store(key, response, times[0], times[1], times[2])?;
-        let entry = Arc::new(CacheEntry::new(
-            attachment, response, domain_set, times, wall_times,
-        ));
-        let key = Box::from(key);
-        let guard = self
-            .state
-            .entries
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.insert(key, entry);
+        self.insert(Slot::new(
+            key, response, domain_set, times, wall_times, attachment,
+        )?);
         Ok(())
     }
 
-    /// Commits prevalidated entries without a recoverable partial-merge error.
+    /// Commits prevalidated entries.
     pub fn merge_prepared(&self, entries: Vec<PreparedNativeEntry>) {
-        let store = self.entries_arc();
-        for item in entries {
-            store.insert(item.key, item.entry);
+        for PreparedNativeEntry(slot) in entries {
+            self.insert(slot);
         }
     }
 
-    /// Captures only entries whose complete retention window is still live.
+    /// Captures only entries whose retention window is still live.
     #[must_use]
     pub fn snapshot(&self, now: i64) -> Vec<NativeSnapshotEntry> {
-        let store = self.entries_arc();
-        store
+        self.store
+            .borrow()
+            .slots
             .iter()
-            .filter_map(|(key, entry)| {
-                (entry.cache_expires_at_unix > now).then(|| entry.snapshot(key))
-            })
+            .flatten()
+            .filter(|slot| slot.times[2] > now)
+            .map(Slot::snapshot)
             .collect()
     }
 
@@ -469,21 +440,20 @@ impl NativeCache {
         max_entries: usize,
         max_bytes: usize,
     ) -> Result<Vec<NativeSnapshotEntry>, CacheError> {
-        let store = self.entries_arc();
+        let store = self.store.borrow();
         let mut snapshot = Vec::new();
         let mut bytes = 0_usize;
-        for (key, entry) in store.iter() {
-            if entry.cache_expires_at_unix <= now {
-                continue;
-            }
-            bytes = bytes
-                .checked_add(key.len())
-                .and_then(|n| n.checked_add(entry.data.len()))
-                .ok_or(CacheError::InvalidConfig)?;
+        for slot in store
+            .slots
+            .iter()
+            .flatten()
+            .filter(|slot| slot.times[2] > now)
+        {
+            bytes = bytes.saturating_add(slot.data.len());
             if snapshot.len() >= max_entries || bytes > max_bytes {
                 return Err(CacheError::InvalidConfig);
             }
-            snapshot.push(entry.snapshot(key));
+            snapshot.push(slot.snapshot());
         }
         Ok(snapshot)
     }
@@ -492,17 +462,50 @@ impl NativeCache {
         if key.is_empty() {
             return Err(CacheError::InvalidKey);
         }
-        lookup_data(self, key, now_unix)
+        let mut guard = self.store.borrow_mut();
+        let store = &mut *guard;
+        let Some(at) = self.find(store, key) else {
+            return Ok(None);
+        };
+        let Some(slot) = store.slots[at].as_ref() else {
+            return Ok(None);
+        };
+        if now_unix >= slot.times[2] {
+            self.remove(store, at);
+            return Ok(None);
+        }
+        let (state, response) = if now_unix < slot.times[1] {
+            let elapsed = now_unix
+                .saturating_sub(slot.times[0])
+                .clamp(0, i64::from(u32::MAX));
+            let elapsed = u32::try_from(elapsed).unwrap_or(u32::MAX);
+            (LookupState::Fresh, wire::age_ttls(slot.response(), elapsed))
+        } else if self.config.lazy_cache_ttl_secs > 0 {
+            (LookupState::Lazy, wire::set_ttls(slot.response(), 5))
+        } else {
+            return Ok(None);
+        };
+        let Ok(response) = response else {
+            self.remove(store, at);
+            return Err(CacheError::Internal);
+        };
+        let Some(slot) = store.slots[at].as_mut() else {
+            return Ok(None);
+        };
+        slot.referenced = true;
+        Ok(Some(NativeLookup {
+            attachment: slot.attachment.clone(),
+            state,
+            stored_at_unix: slot.times[0],
+            message_expires_at_unix: slot.times[1],
+            response,
+            domain_set: slot.domain_set().to_vec(),
+        }))
     }
 
     #[must_use]
     pub fn len(&self) -> u64 {
-        let guard = self
-            .state
-            .entries
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        u64::try_from(guard.len()).unwrap_or(u64::MAX)
+        self.store.borrow().live as u64
     }
 
     #[must_use]
@@ -511,39 +514,37 @@ impl NativeCache {
     }
 
     /// Counts entries whose retention window is still live, dropping the
-    /// dead ones on the way: they can never be served again, and counting in
-    /// place avoids copying every key.
+    /// dead ones on the way.
     #[must_use]
     pub fn live_len(&self, now: i64) -> usize {
-        let store = self.entries_arc();
-        if store.is_empty() {
-            return 0;
+        let mut store = self.store.borrow_mut();
+        let dead: Vec<usize> = store
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.as_ref().is_some_and(|slot| slot.times[2] <= now))
+            .map(|(at, _)| at)
+            .collect();
+        for at in dead {
+            self.remove(&mut store, at);
         }
-        let live = Cell::new(0_usize);
-        store.retain(|_, entry| {
-            let alive = entry.cache_expires_at_unix > now;
-            if alive {
-                live.set(live.get() + 1);
-            }
-            alive
-        });
-        live.get()
+        store.live
     }
 
-    /// Atomically replaces the backing table with a fresh empty store and
-    /// drops the previous table outside the write lock so internal slot arrays
-    /// and hash buckets are genuinely returned to the allocator.
+    /// Drops every entry and returns the table's memory to the allocator.
     pub fn flush(&self) {
-        let replacement = Arc::new(QuickCache::new(self.state.capacity));
-        let previous = {
-            let mut guard = self
-                .state
-                .entries
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            std::mem::replace(&mut *guard, replacement)
-        };
-        drop(previous);
+        *self.store.borrow_mut() = Store::default();
+    }
+
+    #[cfg(test)]
+    fn wall_form(&self, key: &[u8]) -> Option<bool> {
+        let store = self.store.borrow();
+        let at = self.find(&store, key)?;
+        match store.slots[at].as_ref()?.wall {
+            WallTimes::None => None,
+            WallTimes::Derived(_) => Some(true),
+            WallTimes::Exact(_) => Some(false),
+        }
     }
 }
 
@@ -729,29 +730,36 @@ mod tests {
     }
 
     #[test]
-    fn stale_removal_keeps_a_newer_answer_for_the_same_key() {
-        let cache = NativeCache::new(CONFIG).expect("cache");
-        cache
-            .store(b"key", &response(60, [192, 0, 2, 1]), &[], 100, 160, 200)
-            .expect("first store");
-        let stale = cache.entries_arc().get(&b"key"[..]).expect("stored");
-        cache
-            .store(b"key", &response(60, [192, 0, 2, 2]), &[], 100, 160, 300)
-            .expect("replacement");
-        cache.remove_entry(b"key", &stale);
-        let hit = cache.lookup(b"key", 150).expect("lookup").expect("kept");
-        assert_eq!(hit.response[41..45], [192, 0, 2, 2]);
-
-        let current = cache.entries_arc().get(&b"key"[..]).expect("stored");
-        cache.remove_entry(b"key", &current);
-        assert!(cache.is_empty());
+    fn slots_stay_compact() {
+        assert!(std::mem::size_of::<Option<super::Slot>>() <= 80);
+        assert_eq!(std::mem::size_of::<super::WallTimes>(), 16);
     }
 
     #[test]
-    fn cache_entry_stays_compact() {
-        // 80 bytes plus the 16-byte `Arc` header fill one 96-byte allocator class.
-        assert!(std::mem::size_of::<super::CacheEntry>() <= 80);
-        assert_eq!(std::mem::size_of::<super::WallTimes>(), 16);
+    fn clock_eviction_keeps_referenced_and_drops_expired_first() {
+        let cache = NativeCache::new(CONFIG).expect("cache");
+        let packet = response(60, [192, 0, 2, 1]);
+        for key in [b"a", b"b", b"c", b"d"] {
+            cache.store(key, &packet, &[], 100, 160, 200).unwrap();
+        }
+        // "a" is used; "b" is rewritten (so referenced) but dead at the next store.
+        assert!(cache.lookup(b"a", 101).unwrap().is_some());
+        cache.store(b"b", &packet, &[], 50, 60, 101).unwrap();
+        cache.store(b"e", &packet, &[], 102, 160, 200).unwrap();
+        assert_eq!(cache.len(), 4);
+        assert!(
+            cache.lookup(b"c", 102).unwrap().is_some(),
+            "the dead entry went first"
+        );
+        assert!(cache.lookup(b"b", 100).unwrap().is_none());
+        assert!(cache.lookup(b"a", 102).unwrap().is_some());
+        cache.store(b"f", &packet, &[], 103, 160, 200).unwrap();
+        cache.store(b"g", &packet, &[], 104, 160, 200).unwrap();
+        assert!(
+            cache.lookup(b"a", 105).unwrap().is_some(),
+            "the used entry survives a scan"
+        );
+        assert_eq!(cache.len(), 4);
     }
 
     #[test]
@@ -788,12 +796,7 @@ mod tests {
             first
                 .store_timed(key.as_bytes(), &wire, b"rules", *times, *wall)
                 .unwrap();
-            let entry = first.entries_arc().get(key.as_bytes()).unwrap();
-            let form = match entry.wall_times {
-                super::WallTimes::None => None,
-                super::WallTimes::Derived(_) => Some(true),
-                super::WallTimes::Exact(_) => Some(false),
-            };
+            let form = first.wall_form(key.as_bytes());
             assert_eq!(form, *compact, "case {index}");
         }
         let check = |cache: &NativeCache, label: &str| {
@@ -887,11 +890,13 @@ mod tests {
                 Some(attachment),
             )
             .unwrap();
-        let before_ptr = std::sync::Arc::as_ptr(&cache.entries_arc());
         assert_eq!(cache.len(), 1);
         cache.flush();
-        let after_ptr = std::sync::Arc::as_ptr(&cache.entries_arc());
-        assert_ne!(before_ptr, after_ptr, "flush must replace backing table");
+        assert_eq!(
+            cache.store.borrow().slots.capacity(),
+            0,
+            "flush frees the table"
+        );
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.live_len(150), 0);
         assert!(weak.upgrade().is_none(), "old entries must drop on flush");
