@@ -38,7 +38,6 @@ mod rule_sources;
 mod runtime_snapshot;
 mod settings_api;
 #[doc(hidden)]
-pub mod settings_migrate;
 #[cfg(test)]
 mod shared_strings_tests;
 mod special_groups;

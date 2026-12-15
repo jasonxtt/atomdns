@@ -17,8 +17,8 @@
 - `webinfo/settings.json` 只保存**与本包 YAML 不同**的值；删除该文件即回到本包默认。修改在 WebUI 保存后**立即生效**，不需要重启。
 - **代理默认为空 = 不使用代理**（与 `config_all` 在 Go 下默认的“全局 socks5 为空”相同）。填写 `main_proxy` 后，所有规则源下载以及
   `foreign` / `foreignecs` 里 `use_proxy: true` 的上游才经它连接；其余上游不受影响。
-- 原生运行时**不读取** Go 版的 `webinfo/upstream_overrides.json`、`config_overrides.json`、`domain_generation_settings.json`。
-  从 Go 版迁移时用一次性工具 `atomdns-settings-migrate`（见文末）。
+- 原生运行时**不读取** Go 版的 `webinfo/upstream_overrides.json`、`config_overrides.json`、`domain_generation_settings.json`，
+  从 Go 版迁移的设置需在 WebUI 里重新设置一次（一次性迁移工具 `atomdns-settings-migrate` 在 v0.8.0 之后移除）。
 
 ## 与 config_all 的差异
 
@@ -141,17 +141,8 @@ atomdns 从 v0.4.0 起不再把 WebUI 编进程序：WebUI 是 `<配置根>/ui/m
 
 1. 解压 `config_rust.zip` 为配置目录，用原生 `atomdns start -d <目录> -c config_custom.yaml` 运行；先用 `atomdns check -d <目录> -c config_custom.yaml` 检查
    （应为 `gaps=0 cascades=0 globals=0`，所有 `EFFECTIVE` 行的来源为 `yaml`）。
-2. 从 Go 版迁移已有的覆盖设置（代理、ECS、上游列表、域名生成开关）：
-
-   ```bash
-   atomdns-settings-migrate --from <Go 配置目录> -d <config_rust 目录> -c config_custom.yaml --out <输出目录>
-   ```
-
-   工具只读 Go 目录里的三个覆盖文件，不修改任何输入，在 `<输出目录>` 写 `settings.json` 与 `migration-report.txt`。
-   退出码 0 表示全部映射；1 表示报告里列出了无法映射或需要人工确认的项（例如启用的签名 AliAPI、`so_mark`、条目自带的不同代理地址、`replacements`；
-   以及覆盖文件里没有某个组、或该组条目全部停用——这时 Go 实际运行的是它自己 YAML 里的上游列表，工具看不到，需要你核对原生默认列表是否与之一致），需人工处理；2 表示出错，此时不会留下残缺的输出。
-   确认报告后把 `settings.json` 复制到 `<config_rust 目录>/webinfo/settings.json`，再次 `check` 并启动。
-3. Go 版 `special_upstream_groups.json` 等其它状态文件不在迁移范围内。
+2. Go 版的覆盖设置（代理、ECS、上游列表、域名生成开关）不会自动迁移，请在 WebUI 中重新设置。
+3. Go 版 `special_upstream_groups.json` 等其它状态文件同样不迁移。
 
 ## 打包
 

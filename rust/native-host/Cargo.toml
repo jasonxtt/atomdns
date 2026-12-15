@@ -9,10 +9,6 @@ rust-version.workspace = true
 name = "atomdns"
 path = "src/main.rs"
 
-[[bin]]
-name = "atomdns-settings-migrate"
-path = "src/bin/settings_migrate.rs"
-
 [features]
 default = ["mimalloc"]
 # The program's global allocator (main.rs). Without it the program uses the C
