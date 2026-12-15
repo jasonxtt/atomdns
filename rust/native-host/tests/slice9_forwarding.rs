@@ -712,6 +712,8 @@ async fn serve_dot(listener: std::net::TcpListener, config: std::sync::Arc<rustl
     stream.write_all(&response).await.unwrap();
 }
 
+/// `DoT` pipelines (RFC 7766 §6.2.1): the second query arrives on the busy
+/// first connection and is answered after the first.
 async fn serve_dot_busy(
     listener: std::net::TcpListener,
     config: std::sync::Arc<rustls::ServerConfig>,
@@ -722,35 +724,25 @@ async fn serve_dot_busy(
 
     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
     let (stream, _) = listener.accept().await.unwrap();
-    let mut first = TlsAcceptor::from(config.clone())
-        .accept(stream)
-        .await
-        .unwrap();
-    let length = first.read_u16().await.unwrap() as usize;
-    let mut first_packet = vec![0; length];
-    first.read_exact(&mut first_packet).await.unwrap();
-    first_arrived.notify_one();
-
-    let (stream, _) = listener.accept().await.unwrap();
-    let mut second = TlsAcceptor::from(config).accept(stream).await.unwrap();
-    let length = second.read_u16().await.unwrap() as usize;
-    let mut second_packet = vec![0; length];
-    second.read_exact(&mut second_packet).await.unwrap();
-    let response = answer_ip(first_packet, [192, 0, 2, 57]);
-    first
-        .write_u16(u16::try_from(response.len()).unwrap())
-        .await
-        .unwrap();
-    first.write_all(&response).await.unwrap();
-    first.flush().await.unwrap();
-
-    let response = answer_ip(second_packet, [192, 0, 2, 56]);
-    second
-        .write_u16(u16::try_from(response.len()).unwrap())
-        .await
-        .unwrap();
-    second.write_all(&response).await.unwrap();
-    second.flush().await.unwrap();
+    let mut conn = TlsAcceptor::from(config).accept(stream).await.unwrap();
+    let mut packets = Vec::new();
+    for index in 0..2 {
+        let length = conn.read_u16().await.unwrap() as usize;
+        let mut packet = vec![0; length];
+        conn.read_exact(&mut packet).await.unwrap();
+        packets.push(packet);
+        if index == 0 {
+            first_arrived.notify_one();
+        }
+    }
+    for (packet, last) in packets.into_iter().zip([57, 56]) {
+        let response = answer_ip(packet, [192, 0, 2, last]);
+        conn.write_u16(u16::try_from(response.len()).unwrap())
+            .await
+            .unwrap();
+        conn.write_all(&response).await.unwrap();
+    }
+    conn.flush().await.unwrap();
 }
 
 fn doh_query(target: &str) -> Vec<u8> {

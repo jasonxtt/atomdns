@@ -1343,7 +1343,7 @@ mod tests {
     };
     use atomdns_dns_core::{parse_query, synthesize_response, validate_response};
     use atomdns_sequence_core::{ExecutionControl, ExecutionState, ExecutorOutcome, MachineStep};
-    use atomdns_upstream_core::{LifecycleState, TransportCancellation};
+    use atomdns_upstream_core::TransportCancellation;
     use tokio::net::UdpSocket;
     use tokio::sync::Notify;
     use tokio::task::JoinSet;
@@ -1439,13 +1439,9 @@ mod tests {
                 finish_server(&host.forwards_handle(), &mut tasks, &mut task_error, None).await;
             assert!(matches!(result, Err(super::UdpServerError::Task(_))));
             assert!(tasks.is_empty());
-            assert_eq!(
-                host.forward()
+            assert!(host.forward()
                     .expect("primary forward")
-                    .upstream()
-                    .lifecycle_state(),
-                LifecycleState::Closed
-            );
+                    .upstream().is_closed());
         });
     }
 
@@ -2097,14 +2093,10 @@ mod tests {
                 }
                 other => panic!("unexpected listener result {other:?}"),
             }
-            assert_eq!(
-                assembly
+            assert!(assembly
                     .forward()
                     .expect("forward")
-                    .upstream()
-                    .lifecycle_state(),
-                LifecycleState::Closed
-            );
+                    .upstream().is_closed());
         });
     }
 
@@ -2764,14 +2756,10 @@ mod tests {
             assert_eq!(received_ids, vec![1, 2]);
             assert_eq!(assembly.control().admitted_requests(), 0);
             assert_eq!(assembly.metrics_snapshot().send_succeeded_total, 2);
-            assert_eq!(
-                assembly
+            assert!(assembly
                     .forward()
                     .expect("forward")
-                    .upstream()
-                    .lifecycle_state(),
-                LifecycleState::Closed
-            );
+                    .upstream().is_closed());
         });
         reset_batch_test_hooks();
     }

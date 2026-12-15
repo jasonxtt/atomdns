@@ -139,24 +139,26 @@ dependencies = [
 
 [[package]]
 name = "atomdns-upstream-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "atomdns-dns-core",
  "base64",
+ "bytes",
  "getrandom 0.4.3",
  "h2",
  "h3",
  "h3-quinn",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-util",
  "quinn",
  "rcgen",
  "rustls",
+ "rustls-native-certs",
  "tokio",
  "tokio-rustls",
  "tokio-util",
- "url",
 ]
 
 [[package]]

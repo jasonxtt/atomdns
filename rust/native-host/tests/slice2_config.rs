@@ -28,10 +28,8 @@ fn assembly_owns_one_upstream_and_no_listener_socket() {
     assert_eq!(assembly.config().listener.listen.port(), 15353);
     assert_eq!(
         assembly
-            .forward()
-            .expect("primary forward")
             .endpoint()
-            .address()
+            .expect("primary forward")
             .port(),
         15453
     );
