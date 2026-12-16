@@ -2,11 +2,13 @@
 """Copies an AtomDNS config root for the fixed benchmark and points it at the fake upstream.
 
   prepare_atomdns.py <source config root> <output dir> --upstream <host:port> --dns-port <port>
+                     [--upstream2 <host:port>]
 
 Changes, and nothing else:
   * every `addr:` of an upstream in sub_config/forward_*.yaml becomes udp://<upstream>
     (domestic, foreign, foreignecs, sing-box/mihomo FakeIP groups alike), `dial_addr:` and
-    `use_proxy:` lines are dropped;
+    `use_proxy:` lines are dropped; with --upstream2 the entries of each file alternate
+    between the two (so a group of two entries has one of each);
   * the DNS listeners `listen: ":53"` in config_custom.yaml move to `:<dns-port>`.
 Rules, caches, audit capacity, learner and switches stay at the package defaults.
 """
@@ -25,6 +27,7 @@ def main() -> None:
     parser.add_argument("source", type=pathlib.Path)
     parser.add_argument("output", type=pathlib.Path)
     parser.add_argument("--upstream", required=True, help="fake upstream host:port")
+    parser.add_argument("--upstream2", help="second fake upstream host:port")
     parser.add_argument("--dns-port", required=True, type=int)
     args = parser.parse_args()
 
@@ -40,7 +43,8 @@ def main() -> None:
                 continue
             match = ADDR.match(line)
             if match:
-                line = f'{match.group(1)}addr: "udp://{args.upstream}"'
+                upstream = args.upstream2 if args.upstream2 and rewritten % 2 else args.upstream
+                line = f'{match.group(1)}addr: "udp://{upstream}"'
                 rewritten += 1
             lines.append(line)
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
