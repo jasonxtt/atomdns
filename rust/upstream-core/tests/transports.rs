@@ -277,6 +277,90 @@ fn queries_waiting_on_an_upstream_marked_down_fail_before_their_deadline() {
     stop.store(true, Ordering::SeqCst);
 }
 
+/// Marks `upstream` down with timed-out queries (4 over more than 1.5 s) and
+/// waits until it is due for a probe.
+async fn mark_down(upstream: &Upstream, name: &str) {
+    let cancel = TransportCancellation::new();
+    for index in 0..4 {
+        let error = upstream
+            .exchange(&query(index, name), deadline(200), &cancel)
+            .await
+            .unwrap_err();
+        assert!(error.is_timeout(), "{error}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    assert!(upstream.is_down());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(upstream.available(), "due for a probe");
+}
+
+#[test]
+fn a_cancelled_or_dropped_probe_leaves_the_upstream_due_for_another() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let answering = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&answering);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let flag = Arc::clone(&flag);
+            std::thread::spawn(move || {
+                while let Some(q) = read_frame(&mut stream) {
+                    if flag.load(Ordering::SeqCst) {
+                        write_frame(&mut stream, &answer(&q, 7, false));
+                    }
+                }
+            });
+        }
+    });
+    run(async {
+        let upstream = Upstream::new(config(Protocol::Tcp, address)).unwrap();
+        mark_down(&upstream, "silent.example").await;
+
+        // The probe loses a race: its caller cancels it.
+        let cancel = TransportCancellation::new();
+        let race = query(10, "race.example");
+        let probe = upstream.exchange(&race, deadline(2000), &cancel);
+        let canceller = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(probe, canceller);
+        assert!(
+            matches!(result, Err(UpstreamError::Cancelled(_))),
+            "{result:?}"
+        );
+        assert!(upstream.available(), "a cancelled probe is released");
+
+        // The probe's future is dropped mid-flight.
+        let cancel = TransportCancellation::new();
+        let dropped = query(11, "drop.example");
+        tokio::select! {
+            _ = upstream.exchange(&dropped, deadline(2000), &cancel) => panic!("no answer expected"),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        assert!(upstream.available(), "a dropped probe is released");
+
+        // A probe that times out backs off.
+        let error = upstream
+            .exchange(&query(12, "probe.example"), deadline(200), &cancel)
+            .await
+            .unwrap_err();
+        assert!(error.is_timeout());
+        assert!(!upstream.available(), "backing off after a failed probe");
+
+        // Once the upstream answers again, the next probe restores it.
+        answering.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(upstream.available());
+        upstream
+            .exchange(&query(13, "back.example"), deadline(2000), &cancel)
+            .await
+            .unwrap();
+        assert!(!upstream.is_down());
+    });
+}
+
 #[test]
 fn tcp_pipelines_queries_on_one_connection_and_matches_answers_by_id() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -423,4 +507,241 @@ fn doq_reuses_one_connection_and_sends_id_zero() {
         upstream.close().await;
         assert!(upstream.is_closed());
     });
+}
+
+// ------------------------------------------------------------------ bootstrap
+
+/// How the fake bootstrap server treats one family.
+#[derive(Clone, Copy)]
+enum Leg {
+    /// An address record (`127.0.0.1` or `::1`).
+    Address,
+    /// NOERROR without an answer.
+    NoData,
+    /// Never answers.
+    Silent,
+    /// Drops the first query, answers the resend.
+    LoseFirst,
+    /// Answers after this many milliseconds.
+    Late(u64),
+}
+
+/// The bootstrap reply to `query` (question copied, OPT dropped).
+fn bootstrap_reply(query: &[u8], qtype: u16, address: bool) -> Vec<u8> {
+    let mut end = 12;
+    while query[end] != 0 {
+        end += usize::from(query[end]) + 1;
+    }
+    end += 5;
+    let mut reply = query[..end].to_vec();
+    reply[2] = 0x81;
+    reply[3] = 0x80;
+    reply[10] = 0;
+    reply[11] = 0;
+    if address {
+        reply[7] = 1;
+        reply.extend_from_slice(&[0xc0, 0x0c]);
+        reply.extend_from_slice(&qtype.to_be_bytes());
+        reply.extend_from_slice(&[0, 1, 0, 0, 0x0e, 0x10]);
+        if qtype == 1 {
+            reply.extend_from_slice(&[0, 4, 127, 0, 0, 1]);
+        } else {
+            reply.extend_from_slice(&[0, 16]);
+            reply.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+        }
+    }
+    reply
+}
+
+fn qtype(query: &[u8]) -> u16 {
+    let mut end = 12;
+    while query[end] != 0 {
+        end += usize::from(query[end]) + 1;
+    }
+    u16::from_be_bytes([query[end + 1], query[end + 2]])
+}
+
+/// A bootstrap server; returns its address and the query types it received.
+fn bootstrap_server(a: Leg, aaaa: Leg) -> (SocketAddr, Arc<std::sync::Mutex<Vec<u16>>>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf) {
+            let query = buf[..n].to_vec();
+            let kind = qtype(&query);
+            let earlier = {
+                let mut log = log.lock().unwrap();
+                let earlier = log.iter().filter(|seen| **seen == kind).count();
+                log.push(kind);
+                earlier
+            };
+            let leg = if kind == 1 { a } else { aaaa };
+            let reply = match leg {
+                Leg::Address => Some((bootstrap_reply(&query, kind, true), 0)),
+                Leg::NoData => Some((bootstrap_reply(&query, kind, false), 0)),
+                Leg::Silent => None,
+                Leg::LoseFirst => (earlier > 0).then(|| (bootstrap_reply(&query, kind, true), 0)),
+                Leg::Late(ms) => (earlier == 0).then(|| (bootstrap_reply(&query, kind, true), ms)),
+            };
+            if let Some((reply, delay)) = reply {
+                let socket = socket.try_clone().unwrap();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(delay));
+                    let _ = socket.send_to(&reply, peer);
+                });
+            }
+        }
+    });
+    (address, seen)
+}
+
+fn bootstrapped(port: u16, server: SocketAddr, family: BootstrapFamily) -> Upstream {
+    Upstream::new(UpstreamConfig {
+        protocol: Protocol::Udp,
+        host: "dns.example".into(),
+        port,
+        path: String::new(),
+        dial: None,
+        bootstrap: Some(server),
+        bootstrap_family: family,
+        socks5: None,
+        insecure_skip_verify: false,
+        roots: None,
+    })
+    .unwrap()
+}
+
+/// Resolves through `upstream` (the exchange itself may fail) and returns the
+/// peer it chose and how long that took.
+async fn resolve(upstream: &Upstream, ms: u64) -> (Option<SocketAddr>, Duration) {
+    let started = Instant::now();
+    let cancel = TransportCancellation::new();
+    let _ = upstream
+        .exchange(&query(1, "probe.example"), deadline(ms), &cancel)
+        .await;
+    (upstream.peer(), started.elapsed())
+}
+
+#[test]
+fn dual_bootstrap_takes_a_lone_family_without_waiting_for_the_other() {
+    let (target, stop) = udp_server(|_, q| Some(answer(q, 1, false)));
+    run(async {
+        // A only: the AAAA no-data reply ends that leg at once.
+        let (server, _) = bootstrap_server(Leg::Address, Leg::NoData);
+        let upstream = bootstrapped(target.port(), server, BootstrapFamily::PreferIpv4);
+        let (peer, took) = resolve(&upstream, 2000).await;
+        assert_eq!(peer, Some(target));
+        assert!(took < Duration::from_millis(300), "{took:?}");
+
+        // AAAA only: the A no-data reply does not hold up the IPv6 address.
+        let (server, _) = bootstrap_server(Leg::NoData, Leg::Address);
+        let upstream = bootstrapped(target.port(), server, BootstrapFamily::PreferIpv4);
+        let (peer, took) = resolve(&upstream, 2000).await;
+        assert_eq!(
+            peer,
+            Some(SocketAddr::from((
+                std::net::Ipv6Addr::LOCALHOST,
+                target.port()
+            )))
+        );
+        assert!(took < Duration::from_millis(300), "{took:?}");
+
+        // Both: IPv4 is preferred.
+        let (server, _) = bootstrap_server(Leg::Address, Leg::Address);
+        let upstream = bootstrapped(target.port(), server, BootstrapFamily::PreferIpv4);
+        assert_eq!(resolve(&upstream, 2000).await.0, Some(target));
+    });
+    stop.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn dual_bootstrap_uses_ipv6_when_ipv4_is_silent_and_resends_a_lost_query() {
+    let (target, stop) = udp_server(|_, q| Some(answer(q, 1, false)));
+    run(async {
+        let (server, _) = bootstrap_server(Leg::Silent, Leg::Address);
+        let upstream = bootstrapped(target.port(), server, BootstrapFamily::PreferIpv4);
+        let (peer, took) = resolve(&upstream, 3000).await;
+        assert!(peer.is_some_and(|peer| peer.is_ipv6()), "{peer:?}");
+        assert!(took < Duration::from_millis(700), "{took:?}");
+
+        let (server, seen) = bootstrap_server(Leg::LoseFirst, Leg::NoData);
+        let upstream = bootstrapped(target.port(), server, BootstrapFamily::PreferIpv4);
+        let (peer, took) = resolve(&upstream, 3000).await;
+        assert_eq!(peer, Some(target));
+        assert!(took < Duration::from_millis(1200), "{took:?}");
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|kind| **kind == 1)
+                .count(),
+            2
+        );
+    });
+    stop.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn a_late_ipv4_answer_replaces_the_ipv6_address_it_was_not_waited_for() {
+    let (target, stop) = udp_server(|_, q| Some(answer(q, 1, false)));
+    run(async {
+        let (server, _) = bootstrap_server(Leg::Late(600), Leg::Address);
+        let upstream = bootstrapped(target.port(), server, BootstrapFamily::PreferIpv4);
+        let (peer, _) = resolve(&upstream, 3000).await;
+        assert!(peer.is_some_and(|peer| peer.is_ipv6()), "{peer:?}");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let (peer, took) = resolve(&upstream, 3000).await;
+        assert_eq!(peer, Some(target));
+        assert!(took < Duration::from_millis(100), "{took:?}");
+    });
+    stop.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn an_address_found_after_the_callers_deadline_is_kept_for_the_next_query() {
+    let (target, stop) = udp_server(|_, q| Some(answer(q, 1, false)));
+    run(async {
+        let (server, _) = bootstrap_server(Leg::Late(300), Leg::NoData);
+        let upstream = bootstrapped(target.port(), server, BootstrapFamily::PreferIpv4);
+        let cancel = TransportCancellation::new();
+        let error = upstream
+            .exchange(&query(1, "short.example"), deadline(100), &cancel)
+            .await
+            .unwrap_err();
+        assert!(error.is_timeout(), "{error}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let started = Instant::now();
+        upstream
+            .exchange(&query(2, "again.example"), deadline(500), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(upstream.peer(), Some(target));
+        assert!(started.elapsed() < Duration::from_millis(100));
+    });
+    stop.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn single_family_bootstrap_asks_only_for_its_family() {
+    let (target, stop) = udp_server(|_, q| Some(answer(q, 1, false)));
+    run(async {
+        let (server, seen) = bootstrap_server(Leg::Address, Leg::Address);
+        let upstream = bootstrapped(target.port(), server, BootstrapFamily::Ipv4);
+        assert_eq!(resolve(&upstream, 2000).await.0, Some(target));
+        assert_eq!(*seen.lock().unwrap(), vec![1]);
+
+        let (server, seen) = bootstrap_server(Leg::Address, Leg::NoData);
+        let upstream = bootstrapped(target.port(), server, BootstrapFamily::Ipv6);
+        let (peer, took) = resolve(&upstream, 2000).await;
+        assert_eq!(
+            peer, None,
+            "an IPv6-only upstream with no AAAA has no address"
+        );
+        assert!(took < Duration::from_millis(300), "{took:?}");
+        assert_eq!(*seen.lock().unwrap(), vec![28]);
+    });
+    stop.store(true, Ordering::SeqCst);
 }

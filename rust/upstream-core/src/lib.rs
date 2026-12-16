@@ -286,7 +286,39 @@ pub(crate) struct Health {
     first_unanswered: Cell<Option<Instant>>,
     down_until: Cell<Option<Instant>>,
     backoff: Cell<Duration>,
-    probing: Cell<bool>,
+    /// The recovery probe in flight (0: none). Only the exchange holding the
+    /// matching [`Probe`] settles it; any answer ends it.
+    probe: Cell<u64>,
+    probes: Cell<u64>,
+}
+
+/// Ownership of the one recovery probe of a down upstream. Dropped unsettled
+/// (cancelled, lost a race, closed, a non-transport error) it releases the
+/// probe without a penalty, so the upstream is due for another one at once.
+pub(crate) struct Probe {
+    health: Rc<Health>,
+    id: u64,
+}
+
+impl Probe {
+    /// The probe got no answer or could not be sent: back off longer.
+    fn failed(self) {
+        let health = &self.health;
+        if health.probe.get() == self.id {
+            health.probe.set(0);
+            let backoff = (health.backoff.get() * 2).clamp(BACKOFF_MIN, BACKOFF_MAX);
+            health.backoff.set(backoff);
+            health.down_until.set(Some(Instant::now() + backoff));
+        }
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        if self.health.probe.get() == self.id {
+            self.health.probe.set(0);
+        }
+    }
 }
 
 impl Health {
@@ -296,21 +328,16 @@ impl Health {
         self.first_unanswered.set(None);
         self.down_until.set(None);
         self.backoff.set(Duration::ZERO);
-        self.probing.set(false);
+        self.probe.set(0);
     }
 
     /// A query got no answer (timed out) or could not be sent (connect/io).
+    /// Once the upstream is down only its probe's outcome counts.
     pub(crate) fn failed(&self) {
-        let now = Instant::now();
-        if self.probing.replace(false) {
-            let backoff = (self.backoff.get() * 2).clamp(BACKOFF_MIN, BACKOFF_MAX);
-            self.backoff.set(backoff);
-            self.down_until.set(Some(now + backoff));
-            return;
-        }
         if self.down_until.get().is_some() {
             return;
         }
+        let now = Instant::now();
         let n = self.unanswered.get() + 1;
         self.unanswered.set(n);
         let first = *self.first_unanswered.get().get_or_insert(now);
@@ -324,19 +351,39 @@ impl Health {
     fn available(&self, now: Instant) -> bool {
         match self.down_until.get() {
             None => true,
-            Some(until) => now >= until && !self.probing.get(),
+            Some(until) => now >= until && self.probe.get() == 0,
         }
     }
 
-    /// Called when an exchange starts on an upstream that is down but due for a probe.
-    fn begin(&self, now: Instant) {
-        if self.down_until.get().is_some_and(|until| now >= until) {
-            self.probing.set(true);
+    /// Claims the probe when the upstream is down, due and not being probed.
+    fn begin(self: &Rc<Self>, now: Instant) -> Option<Probe> {
+        if self.down_until.get().is_none_or(|until| now < until) || self.probe.get() != 0 {
+            return None;
         }
+        let id = self.probes.get() + 1;
+        self.probes.set(id);
+        self.probe.set(id);
+        Some(Probe {
+            health: Rc::clone(self),
+            id,
+        })
     }
 
     fn is_down(&self) -> bool {
         self.down_until.get().is_some()
+    }
+
+    /// Settles a finished exchange: transport failures count against the
+    /// upstream (through the probe while it is down); anything else that is
+    /// not an answer leaves health alone.
+    fn settle(&self, probe: Option<Probe>, failed: bool) {
+        if !failed {
+            return;
+        }
+        match probe {
+            Some(probe) => probe.failed(),
+            None => self.failed(),
+        }
     }
 }
 
@@ -476,17 +523,15 @@ impl Upstream {
         if self.0.closed.get() {
             return Err(UpstreamError::Closed(SideEffectState::NotSent));
         }
-        self.0.health.begin(Instant::now());
-        let engine = self.engine(deadline, cancel).await;
-        let engine = match engine {
+        let probe = self.0.health.begin(Instant::now());
+        let engine = match self.engine(deadline, cancel).await {
             Ok(engine) => engine,
             Err(error) => {
-                if matches!(
+                let failed = matches!(
                     error,
                     UpstreamError::Connect | UpstreamError::DeadlineExceeded(_)
-                ) {
-                    self.0.health.failed();
-                }
+                );
+                self.0.health.settle(probe, failed);
                 return Err(error);
             }
         };
@@ -499,19 +544,20 @@ impl Upstream {
             Engine::Doh(client) => client.exchange(query, deadline, cancel).await,
             Engine::Quic(client) => client.exchange(query, deadline, cancel).await,
         };
-        // UDP reports health itself (it also sees answers to abandoned queries).
-        if !matches!(&*engine, Engine::Udp(..)) {
-            match &result {
-                Ok(_) => self.0.health.answered(),
-                Err(
-                    UpstreamError::Connect
-                    | UpstreamError::DeadlineExceeded(_)
-                    | UpstreamError::Io(_),
-                ) => {
-                    self.0.health.failed();
+        let failed = matches!(
+            result,
+            Err(UpstreamError::Connect | UpstreamError::DeadlineExceeded(_) | UpstreamError::Io(_))
+        );
+        match (&*engine, &result) {
+            (_, Ok(_)) => self.0.health.answered(),
+            // UDP counts its own unanswered queries (it also sees answers to
+            // abandoned ones); only its probe's outcome is settled here.
+            (Engine::Udp(..), Err(_)) => {
+                if failed && let Some(probe) = probe {
+                    probe.failed();
                 }
-                Err(_) => {}
             }
+            (_, Err(_)) => self.0.health.settle(probe, failed),
         }
         result
     }
@@ -629,5 +675,62 @@ impl Endpoint {
     #[must_use]
     pub const fn transport(self) -> Transport {
         self.transport
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    /// A health record that went down `ago` with the minimum back-off, now due.
+    fn due() -> Rc<Health> {
+        let health = Rc::new(Health::default());
+        health.backoff.set(BACKOFF_MIN);
+        health
+            .down_until
+            .set(Some(Instant::now() - Duration::from_millis(1)));
+        health
+    }
+
+    #[test]
+    fn an_unsettled_probe_is_released_without_a_penalty() {
+        let health = due();
+        let probe = health.begin(Instant::now()).expect("due for a probe");
+        assert!(!health.available(Instant::now()), "one probe at a time");
+        assert!(health.begin(Instant::now()).is_none());
+        drop(probe);
+        assert!(health.available(Instant::now()));
+        assert!(health.is_down());
+        assert_eq!(health.backoff.get(), BACKOFF_MIN);
+    }
+
+    #[test]
+    fn a_failed_probe_backs_off_longer_and_an_answer_restores() {
+        let health = due();
+        health.begin(Instant::now()).unwrap().failed();
+        assert_eq!(health.backoff.get(), BACKOFF_MIN * 2);
+        assert!(!health.available(Instant::now()));
+        health.answered();
+        assert!(!health.is_down());
+        assert!(health.available(Instant::now()));
+    }
+
+    #[test]
+    fn other_failures_and_stale_probes_do_not_settle_the_current_probe() {
+        let health = due();
+        let old = health.begin(Instant::now()).unwrap();
+        health.answered();
+        // Down again, and a new probe starts while the old guard still lives.
+        health.backoff.set(BACKOFF_MIN);
+        health
+            .down_until
+            .set(Some(Instant::now() - Duration::from_millis(1)));
+        let current = health.begin(Instant::now()).unwrap();
+        health.failed();
+        old.failed();
+        assert_eq!(health.probe.get(), current.id, "still probing");
+        assert_eq!(health.backoff.get(), BACKOFF_MIN);
+        current.failed();
+        assert_eq!(health.backoff.get(), BACKOFF_MIN * 2);
     }
 }
