@@ -1159,3 +1159,54 @@ fn doh_rejects_non_200_redirects_wrong_media_types_codings_and_oversized_bodies(
         "the redirect was not followed"
     );
 }
+
+#[test]
+fn doq_reconnects_after_the_server_closes_the_connection() {
+    let (roots, server) = tls_fixture(b"doq");
+    run(async {
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server).unwrap();
+        let endpoint = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let address = endpoint.local_addr().unwrap();
+        let connections = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = std::rc::Rc::clone(&connections);
+        tokio::task::spawn_local(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let connection = incoming.await.unwrap();
+                seen.set(seen.get() + 1);
+                tokio::task::spawn_local(async move {
+                    // One answer per connection, then the server closes it.
+                    if let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                        let message = recv.read_to_end(65_537).await.unwrap();
+                        let reply = answer(&message[2..], 5, false);
+                        let mut out = u16::try_from(reply.len()).unwrap().to_be_bytes().to_vec();
+                        out.extend_from_slice(&reply);
+                        send.write_all(&out).await.unwrap();
+                        send.finish().unwrap();
+                        let _ = send.stopped().await;
+                    }
+                    connection.close(0u32.into(), b"done");
+                });
+            }
+        });
+        let mut settings = config(Protocol::Quic, address);
+        settings.roots = Some(Arc::new(roots));
+        let upstream = Upstream::new(settings).unwrap();
+        let cancel = TransportCancellation::new();
+        for id in 1..=3 {
+            let response = upstream
+                .exchange(&query(id, "again.example"), deadline(3000), &cancel)
+                .await
+                .unwrap();
+            assert_eq!(response.request_id(), id);
+            assert_eq!(last_octet(response.wire()), 5);
+        }
+        // Back to back: a query may go out on a connection the server is
+        // closing; it is retried once on a new one.
+        assert_eq!(connections.get(), 3);
+        assert!(!upstream.is_down());
+    });
+}

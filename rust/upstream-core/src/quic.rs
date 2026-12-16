@@ -167,7 +167,9 @@ impl Client {
             let result = bounded(deadline, cancel, SideEffectState::MaybeSent, async {
                 match &*session {
                     Session::Doq(connection) => doq(connection, &wire).await,
-                    Session::H3(_, sender) => self.h3(sender.clone(), &wire).await,
+                    Session::H3(connection, sender) => {
+                        self.h3(connection, sender.clone(), &wire).await
+                    }
                 }
             })
             .await;
@@ -182,7 +184,12 @@ impl Client {
         Err(UpstreamError::Closed(SideEffectState::MaybeSent))
     }
 
-    async fn h3(&self, mut sender: H3Sender, wire: &[u8]) -> Result<Vec<u8>, UpstreamError> {
+    async fn h3(
+        &self,
+        connection: &quinn::Connection,
+        mut sender: H3Sender,
+        wire: &[u8],
+    ) -> Result<Vec<u8>, UpstreamError> {
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(wire);
         let separator = if self.path.contains('?') { '&' } else { '?' };
         let request = hyper::Request::get(format!(
@@ -193,23 +200,25 @@ impl Client {
         .body(())
         .map_err(|_| UpstreamError::InvalidRequest(crate::RequestError::Malformed))?;
         let closed = |_| UpstreamError::Closed(SideEffectState::MaybeSent);
+        // As for DoQ: a failure because the server closed the connection is
+        // `Closed`, so a reused connection is retried.
+        let failed = || {
+            if connection.close_reason().is_some() {
+                UpstreamError::Closed(SideEffectState::MaybeSent)
+            } else {
+                UpstreamError::Io(SideEffectState::Sent)
+            }
+        };
         let mut stream = sender.send_request(request).await.map_err(closed)?;
         stream.finish().await.map_err(closed)?;
-        let response = stream
-            .recv_response()
-            .await
-            .map_err(|_| UpstreamError::Io(SideEffectState::Sent))?;
+        let response = stream.recv_response().await.map_err(|_| failed())?;
         if response.status() != hyper::StatusCode::OK
             || !crate::doh::dns_message(response.headers())
         {
             return Err(UpstreamError::MalformedResponse);
         }
         let mut body = Vec::new();
-        while let Some(mut chunk) = stream
-            .recv_data()
-            .await
-            .map_err(|_| UpstreamError::Io(SideEffectState::Sent))?
-        {
+        while let Some(mut chunk) = stream.recv_data().await.map_err(|_| failed())? {
             if body.len() + chunk.remaining() > MAX_MESSAGE {
                 return Err(UpstreamError::MalformedResponse);
             }
@@ -230,15 +239,24 @@ async fn doq(connection: &quinn::Connection, wire: &[u8]) -> Result<Vec<u8>, Ups
     let mut message = Vec::with_capacity(wire.len() + 2);
     message.extend_from_slice(&u16::try_from(wire.len()).unwrap_or(u16::MAX).to_be_bytes());
     message.extend_from_slice(wire);
+    // A failure because the server closed the connection (it may close an
+    // idle one at any time) is `Closed`, so a reused connection is retried.
+    let failed = |state| {
+        if connection.close_reason().is_some() {
+            UpstreamError::Closed(SideEffectState::MaybeSent)
+        } else {
+            UpstreamError::Io(state)
+        }
+    };
     send.write_all(&message)
         .await
-        .map_err(|_| UpstreamError::Io(SideEffectState::MaybeSent))?;
+        .map_err(|_| failed(SideEffectState::MaybeSent))?;
     send.finish()
-        .map_err(|_| UpstreamError::Io(SideEffectState::MaybeSent))?;
+        .map_err(|_| failed(SideEffectState::MaybeSent))?;
     let answer = recv
         .read_to_end(MAX_MESSAGE)
         .await
-        .map_err(|_| UpstreamError::Io(SideEffectState::Sent))?;
+        .map_err(|_| failed(SideEffectState::Sent))?;
     if answer.len() < 2
         || usize::from(u16::from_be_bytes([answer[0], answer[1]])) != answer.len() - 2
     {
