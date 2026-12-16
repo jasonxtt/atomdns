@@ -1771,9 +1771,8 @@ mod admission_tests {
             for snapshot in [old, current] {
                 let executable = snapshot.config.forward_invocations[0].executable;
                 let owner = snapshot.forwards.forward(executable).unwrap();
-                assert_eq!(
-                    owner.upstream().lifecycle_state(),
-                    atomdns_upstream_core::LifecycleState::Closed,
+                assert!(
+                    owner.upstream().is_closed(),
                     "both generations must close transports despite cache cleanup failures"
                 );
             }

@@ -5174,17 +5174,7 @@ fn invocation_response_origin(
 }
 
 fn is_timeout(error: &UpstreamError) -> bool {
-    match error {
-        UpstreamError::DeadlineExceeded(_) => true,
-        UpstreamError::Diagnosed { cause, .. } => {
-            matches!(
-                cause,
-                atomdns_upstream_core::TerminalError::DeadlineExceeded(_)
-            )
-        }
-        UpstreamError::TcpFallback { cause, .. } => is_timeout(cause),
-        _ => false,
-    }
+    error.is_timeout()
 }
 
 fn record_invocation_ledger(

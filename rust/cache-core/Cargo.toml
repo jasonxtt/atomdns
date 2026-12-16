@@ -10,9 +10,9 @@ name = "atomdns_cache_core"
 crate-type = ["rlib"]
 
 [dependencies]
-# Bounded concurrent store (CLOCK-PRO, MIT). No default features: the bundled
-# foldhash hasher would add a crate, and std SipHash matches the former store.
-quick_cache = { version = "=0.7.0", default-features = false, features = ["parking_lot"] }
+# Only the raw table (no default hasher): the store hashes keys with std's
+# per-instance RandomState (client query names are attacker-chosen).
+hashbrown = { version = "=0.17.1", default-features = false }
 
 [lints]
 workspace = true

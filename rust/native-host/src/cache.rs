@@ -1,6 +1,5 @@
 use atomdns_matcher_core::IpPrefixList;
 use atomdns_upstream_core::TransportCancellation;
-use hickory_proto::op::Message;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -1591,34 +1590,14 @@ impl PendingStore {
                 return Ok(false);
             }
         }
-        // Decode/re-encode when removing OPT: names and known name-bearing RDATA
-        // are rebuilt with new compression offsets, never sliced from a packet.
+        // The OPT record is cut off the end of the message (no re-encoding);
+        // any other OPT placement or EDNS version keeps the answer uncached.
         let (clean, minimal_ttl, record_count) = if admission.has_opt {
-            let mut message = match Message::from_vec(response) {
-                Ok(msg) => msg,
-                Err(_) => {
-                    self.finish_uncacheable();
-                    return Ok(false);
-                }
-            };
-            if message
-                .extensions()
-                .as_ref()
-                .is_some_and(|edns| edns.version() != 0 || edns.rcode_high() != 0)
-            {
+            let Ok(Some(wire)) = atomdns_dns_core::strip_opt(response) else {
                 self.finish_uncacheable();
                 return Ok(false);
-            }
-            *message.extensions_mut() = None;
-            let wire = match message.to_vec() {
-                Ok(wire) => wire,
-                Err(_) => {
-                    self.finish_uncacheable();
-                    return Ok(false);
-                }
             };
-            let ttl = atomdns_dns_core::observe_response_ttl(&wire)?;
-            (wire, ttl.minimal_ttl, ttl.record_count)
+            (wire, admission.minimal_ttl, admission.record_count)
         } else {
             (
                 response.to_vec(),

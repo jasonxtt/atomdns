@@ -7,7 +7,7 @@ DNS/路由正确性仍由测试和 `tools/config-diff` 负责。
 
 | 角色 | 机器 | 内容 |
 | --- | --- | --- |
-| 负载机 | 4 vCPU Linux（`mosdns-rust`） | dnsperf（CPU 0,1）＋假上游 CoreDNS（CPU 2,3） |
+| 负载机 | 4 vCPU Linux（`vm92`） | dnsperf（CPU 0,1）＋假上游 CoreDNS（CPU 2,3） |
 | 被测机 | 2 vCPU / 2 GB VM | 被测 DNS 程序，独占整台 VM，不绑核 |
 | 工作站 | Mac | `bench.py` 经 ssh 驱动两边，结果存本地 |
 
@@ -68,3 +68,19 @@ VM 里默认用 `cpu-clock` 事件（虚拟机通常没有硬件计数器）。�
 
 原始输出含内网地址，留在本地结果目录，不提交。整理后的结果写进
 `docs/rust/validation-records/`，只用角色名，不写地址。
+
+## 家用场景（`dnsload` + `scenarios.sh`）
+
+`dnsload/` 是只依赖 std 的开环压测与假上游（可设延迟、TTL、丢包率、宕机时段），
+`scenarios.sh <程序> <场景> <标签>` 在一台 Linux 上运行一个场景：被测程序绑 CPU 0，
+假上游绑 CPU 3，压测绑 CPU 2，结果写到 `~/bench/results/<标签>-<场景>.txt`。
+
+| 场景 | 内容 |
+| --- | --- |
+| cold | 启动 5 秒后与再静置 10 秒的 VmRSS |
+| s2a | 3000 q/s 持续 120 秒写入 36 万个不重复域名，第 121 秒清空全部缓存，再静置 15 秒 |
+| s6 | 1 万 q/s 持续 300 秒：80% Zipf 热门域名 + 20% 新域名，A 70% / AAAA 20% / HTTPS 10%，上游 15 ms、TTL 60 |
+| loss | 上游 15 ms、5% 丢包，500 q/s 新域名 60 秒 |
+| down | 上游在第 20–50 秒完全无应答，500 q/s 新域名 80 秒；假上游日志按秒记录收到的包数 |
+
+`PREP_HOOK` 可在启动前改配置（`$ROOT` 是配置根目录），用于逐项关闭功能测内存构成。

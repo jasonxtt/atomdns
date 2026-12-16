@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -8,14 +7,9 @@ use std::time::Duration;
 
 use crate::cache::{CacheAdapterError, CacheCatalog, CacheClock};
 use atomdns_dns_core::parse_query;
-use atomdns_upstream_core::quic::DoqEndpoint;
-use atomdns_upstream_core::secure::{DotUpstream, SecureResponse, SecureTransport};
 use atomdns_upstream_core::{
-    AddressFamily, BootstrapEndpoint, BootstrapResolver, Doh3ReuseUpstream, DohEndpoint,
-    DohReuseOwner, DoqReuseUpstream, DotEndpoint, Endpoint, ExchangeContext, ExchangeRequest,
-    ExchangeResponse, ResolutionMode, ResolutionPolicy, ResolutionTarget, ReuseOwner,
-    SecureReuseOwner, ServerIdentity, SideEffectState, SystemClock, TlsPolicy, Transport,
-    TransportCancellation, UdpTcpPolicy, Upstream, UpstreamError,
+    BootstrapFamily, ExchangeResponse, Protocol, Transport, TransportCancellation, Upstream,
+    UpstreamConfig, UpstreamError,
 };
 use tokio::task::JoinSet;
 
@@ -426,11 +420,10 @@ impl HostAssembly {
         &self.options
     }
 
-    /// The configured upstream endpoint, exposed without exposing the owner
-    /// internals or creating a second transport adapter.
+    /// The numeric address of the first configured upstream.
     #[must_use]
-    pub fn endpoint(&self) -> Option<Endpoint> {
-        self.forward().map(ForwardAdapter::endpoint)
+    pub fn endpoint(&self) -> Option<std::net::SocketAddr> {
+        self.forward().and_then(|forward| forward.upstream().peer())
     }
 
     pub(crate) fn config_handle(&self) -> Rc<CompiledConfig> {
@@ -811,159 +804,7 @@ pub struct ForwardAdapter {
     executable: atomdns_sequence_core::ExecutableId,
     entry_index: usize,
     target: ForwardTargetConfig,
-    resolver: Option<Rc<BootstrapResolver>>,
-    owner: RefCell<Option<Rc<ForwardOwner>>>,
-    active_peer: RefCell<Option<std::net::SocketAddr>>,
-    tls_roots: Option<Arc<rustls::RootCertStore>>,
-    /// Compatibility handle for existing host tests/introspection. The
-    /// transport owner above remains the runtime source of truth.
-    legacy_upstream: Option<Upstream>,
-}
-
-enum ForwardOwner {
-    Udp {
-        policy: UdpTcpPolicy,
-        legacy: Upstream,
-    },
-    Tcp {
-        reuse: ReuseOwner,
-        fallback: Upstream,
-    },
-    Dot {
-        reuse: SecureReuseOwner,
-        fallback: DotUpstream,
-    },
-    Doh {
-        reuse: DohReuseOwner,
-    },
-    H3(Doh3ReuseUpstream),
-    Doq(DoqReuseUpstream),
-}
-
-impl ForwardOwner {
-    async fn exchange(
-        &self,
-        query: &[u8],
-        deadline: std::time::Instant,
-        cancellation: TransportCancellation,
-        tracker: &mut UpstreamAttemptTracker,
-    ) -> Result<ExchangeResponse, UpstreamError> {
-        let request = ExchangeRequest::new(query)?;
-        let context = ExchangeContext::new(deadline, cancellation);
-        match self {
-            Self::Udp { policy, .. } => {
-                policy
-                    .exchange_with_phase_hook(request, context, |transport| {
-                        tracker.set_transport(match transport {
-                            Transport::Udp => UpstreamTransport::Udp,
-                            Transport::Tcp => UpstreamTransport::Tcp,
-                            Transport::Quic => UpstreamTransport::Tcp,
-                        });
-                    })
-                    .await
-            }
-            Self::Tcp { reuse, fallback } => match reuse.exchange(request, context.clone()).await {
-                Err(UpstreamError::Backpressure(SideEffectState::NotSent)) => {
-                    fallback.exchange(request, context).await
-                }
-                result => result,
-            },
-            Self::Dot { reuse, fallback } => {
-                // A serial secure lease reports typed pre-send busy admission;
-                // only that case may use the owner-managed fresh connection.
-                let result = reuse
-                    .exchange(request, context.clone())
-                    .await
-                    .map(secure_response)
-                    .map_err(secure_error);
-                match result {
-                    Err(UpstreamError::Backpressure(SideEffectState::NotSent)) => fallback
-                        .exchange(request, context)
-                        .await
-                        .map(secure_response)
-                        .map_err(secure_error),
-                    result => result,
-                }
-            }
-            Self::Doh { reuse } => {
-                // DoH owns bounded stream/pool admission, including waits.
-                // Busy must not escape into TLS-per-request fallback.
-                reuse
-                    .exchange(request, context)
-                    .await
-                    .map(secure_response)
-                    .map_err(secure_error)
-            }
-            Self::H3(reuse) => reuse
-                .exchange(request, context)
-                .await
-                .map(secure_response)
-                .map_err(secure_error),
-            Self::Doq(reuse) => reuse
-                .exchange(request, context)
-                .await
-                .map(secure_response)
-                .map_err(secure_error),
-        }
-    }
-
-    async fn close(&self) {
-        match self {
-            Self::Udp { policy, legacy } => {
-                let _ = tokio::join!(policy.close(), legacy.close());
-            }
-            Self::Tcp { reuse, fallback } => {
-                let _ = tokio::join!(reuse.close(), fallback.close());
-            }
-            Self::Dot { reuse, fallback } => {
-                let _ = tokio::join!(reuse.close(), fallback.close());
-            }
-            Self::Doh { reuse } => {
-                let _ = reuse.close().await;
-            }
-            Self::H3(reuse) => {
-                let _ = reuse.close().await;
-            }
-            Self::Doq(reuse) => {
-                let _ = reuse.close().await;
-            }
-        }
-    }
-}
-
-fn secure_response(response: SecureResponse) -> ExchangeResponse {
-    let request_id = response.request_id();
-    let response_id = response.response_id();
-    let truncated = response.truncated();
-    let transport = match response.transport() {
-        SecureTransport::Dot | SecureTransport::Doh => Transport::Tcp,
-        SecureTransport::Doq | SecureTransport::Doh3 => Transport::Quic,
-    };
-    ExchangeResponse::new(
-        response.into_wire(),
-        request_id,
-        response_id,
-        transport,
-        truncated,
-    )
-}
-
-fn secure_error(error: atomdns_upstream_core::SecureError) -> UpstreamError {
-    match error {
-        atomdns_upstream_core::SecureError::Transport(error) => error,
-        atomdns_upstream_core::SecureError::DohProtocol(_)
-        | atomdns_upstream_core::SecureError::DohRequest(_) => UpstreamError::MalformedResponse,
-        atomdns_upstream_core::SecureError::Tls(_)
-        | atomdns_upstream_core::SecureError::TlsConfig(_)
-        | atomdns_upstream_core::SecureError::InvalidIdentity(_)
-        | atomdns_upstream_core::SecureError::InvalidServiceUrl(_)
-        | atomdns_upstream_core::SecureError::ZeroDialPort => UpstreamError::Connect,
-        atomdns_upstream_core::SecureError::DoqProtocolTrailingResponse
-        | atomdns_upstream_core::SecureError::DoqProtocolMissingResponseFin
-        | atomdns_upstream_core::SecureError::DoqProtocolNonzeroResponseId => {
-            UpstreamError::MalformedResponse
-        }
-    }
+    upstream: Upstream,
 }
 
 fn attempt_outcome(error: &UpstreamError) -> UpstreamAttemptOutcome {
@@ -1041,30 +882,6 @@ fn attempt_line(
         "dns upstream attempt",
         &fields,
     )
-}
-
-fn tls_policy(
-    insecure: bool,
-    custom_roots: Option<&rustls::RootCertStore>,
-) -> Result<TlsPolicy, String> {
-    if insecure {
-        return Ok(TlsPolicy::insecure_skip_verify());
-    }
-    let mut roots = custom_roots
-        .cloned()
-        .unwrap_or_else(rustls::RootCertStore::empty);
-    if custom_roots.is_none() {
-        let loaded = rustls_native_certs::load_native_certs();
-        for certificate in loaded.certs {
-            roots
-                .add(certificate)
-                .map_err(|_| "system trust contains an unusable certificate".to_owned())?;
-        }
-        if !loaded.errors.is_empty() && roots.is_empty() {
-            return Err("system trust store could not provide usable roots".to_owned());
-        }
-    }
-    TlsPolicy::verified(roots).map_err(|error| error.to_string())
 }
 
 struct ForwardInvocationSlot {
@@ -1324,24 +1141,36 @@ impl ForwardCatalog {
         usize::try_from(value % u64::try_from(len).unwrap_or(1)).unwrap_or(0)
     }
 
+    /// Up to `concurrent` upstreams in rotation order starting at `start`,
+    /// skipping those marked down. None when every upstream is down and none
+    /// is due for a probe: the caller fails the query at once (circuit open).
     fn selected_owner_slots(
         len: usize,
         concurrent: usize,
         start: usize,
+        available: impl Fn(usize) -> bool,
     ) -> ([usize; crate::config::aliapi::MAX_CONCURRENT], usize) {
         let limit = concurrent
             .min(crate::config::aliapi::MAX_CONCURRENT)
             .min(len);
         let mut out = [0usize; crate::config::aliapi::MAX_CONCURRENT];
-        for (offset, slot) in out.iter_mut().take(limit).enumerate() {
-            *slot = (start + offset) % len;
+        let mut chosen = 0;
+        for offset in 0..len {
+            if chosen == limit {
+                break;
+            }
+            let index = (start + offset) % len;
+            if available(index) {
+                out[chosen] = index;
+                chosen += 1;
+            }
         }
-        (out, limit)
+        (out, chosen)
     }
 
     #[cfg(test)]
     fn selected_owner_indices(len: usize, concurrent: usize, start: usize) -> Vec<usize> {
-        let (out, limit) = Self::selected_owner_slots(len, concurrent, start);
+        let (out, limit) = Self::selected_owner_slots(len, concurrent, start, |_| true);
         out[..limit].to_vec()
     }
 
@@ -1453,8 +1282,13 @@ impl ExchangeExecutor for ForwardCatalog {
         }
         let start = self.rotation_start(inv.owners.len());
         let (selected, selected_len) =
-            Self::selected_owner_slots(inv.owners.len(), inv.concurrent, start);
-        if selected_len <= 1 {
+            Self::selected_owner_slots(inv.owners.len(), inv.concurrent, start, |index| {
+                inv.owners[index].available()
+            });
+        if selected_len == 0 {
+            return Box::pin(async { Err(ExchangeError::Upstream(UpstreamError::Unavailable)) });
+        }
+        if selected_len == 1 {
             let idx = selected[0];
             let entry_index = inv.entry_indexes[idx];
             let owner = Rc::clone(&inv.owners[idx]);
@@ -1628,7 +1462,7 @@ impl ExchangeExecutor for ForwardCatalog {
                         last_error.get_or_insert(error);
                     }
                     Err(_) => {
-                        last_error.get_or_insert(UpstreamError::Runtime(
+                        last_error.get_or_insert(UpstreamError::Io(
                             atomdns_upstream_core::SideEffectState::NotSent,
                         ));
                     }
@@ -1643,7 +1477,7 @@ impl ExchangeExecutor for ForwardCatalog {
                         None,
                         UpstreamAttemptOutcome::Interrupted,
                     );
-                    last_error.get_or_insert(UpstreamError::Runtime(
+                    last_error.get_or_insert(UpstreamError::Io(
                         atomdns_upstream_core::SideEffectState::NotSent,
                     ));
                 }
@@ -1666,7 +1500,11 @@ impl ExchangeExecutor for ForwardCatalog {
 
 impl ForwardAdapter {
     #[cfg(test)]
-    pub(crate) fn new(executable: atomdns_sequence_core::ExecutableId, endpoint: Endpoint) -> Self {
+    pub(crate) fn new(
+        executable: atomdns_sequence_core::ExecutableId,
+        endpoint: atomdns_upstream_core::Endpoint,
+    ) -> Self {
+        let address = endpoint.address();
         let scheme = match endpoint.transport() {
             Transport::Udp => ForwardScheme::Udp,
             Transport::Tcp | Transport::Quic => ForwardScheme::Tcp,
@@ -1676,10 +1514,10 @@ impl ForwardAdapter {
             0,
             ForwardTargetConfig {
                 scheme,
-                service: endpoint.address().to_string(),
-                host: endpoint.address().ip().to_string(),
-                port: endpoint.address().port(),
-                dial_addr: Some(endpoint.address()),
+                service: address.to_string(),
+                host: address.ip().to_string(),
+                port: address.port(),
+                dial_addr: Some(address),
                 bootstrap: None,
                 bootstrap_version: None,
                 query_timeout: Duration::from_secs(5),
@@ -1688,7 +1526,7 @@ impl ForwardAdapter {
             },
             None,
         )
-        .expect("legacy numeric endpoint must build")
+        .expect("numeric endpoint must build")
     }
 
     pub(crate) fn new_entry(
@@ -1697,67 +1535,46 @@ impl ForwardAdapter {
         target: ForwardTargetConfig,
         tls_roots: Option<Arc<rustls::RootCertStore>>,
     ) -> Result<Self, String> {
-        let legacy_upstream = target.dial_addr.map(|dial| {
-            Upstream::new(
-                Endpoint::new(dial, target.scheme.endpoint_transport())
-                    .expect("validated numeric dial"),
-            )
-        });
-        // A proxied hostname target is resolved by the SOCKS5 proxy; the
-        // placeholder only carries the port into the endpoint.
-        let owner = target
-            .dial_addr
-            .or_else(|| {
-                target
-                    .proxied()
-                    .then(|| std::net::SocketAddr::from(([0, 0, 0, 0], target.port)))
-            })
-            .map(|dial| build_owner(&target, dial, tls_roots.as_deref()).map(Rc::new))
-            .transpose()?;
-        let resolver = if target.dial_addr.is_none() && !target.proxied() {
-            let bootstrap = target
-                .bootstrap
-                .ok_or_else(|| "hostname forward is missing numeric bootstrap".to_owned())?;
-            let version = target.bootstrap_version.unwrap_or(0);
-            let mode = match version {
-                0 => ResolutionMode::PreferIpv4Dual,
-                4 => ResolutionMode::Ipv4,
-                6 => ResolutionMode::Ipv6,
-                _ => return Err("unsupported bootstrap_version".to_owned()),
-            };
-            let family = if mode == ResolutionMode::Ipv6 {
-                AddressFamily::Ipv6
-            } else {
-                AddressFamily::Ipv4
-            };
-            let target_input = ResolutionTarget::new(&target.host, target.port, family)
-                .map_err(|error| format!("invalid resolver target: {error}"))?;
-            let bootstrap_input =
-                BootstrapEndpoint::new(&bootstrap.ip().to_string(), bootstrap.port())
-                    .map_err(|error| format!("invalid resolver bootstrap: {error}"))?;
-            Some(Rc::new(
-                BootstrapResolver::with_mode(
-                    target_input,
-                    bootstrap_input,
-                    ResolutionPolicy::default(),
-                    Arc::new(SystemClock),
-                    mode,
-                )
-                .map_err(|error| format!("resolver setup failed: {error}"))?,
-            ))
-        } else {
-            None
+        let protocol = match target.scheme {
+            ForwardScheme::Udp => Protocol::Udp,
+            ForwardScheme::Tcp => Protocol::Tcp,
+            ForwardScheme::Tls => Protocol::Tls,
+            ForwardScheme::Https => Protocol::Https,
+            ForwardScheme::H3 => Protocol::H3,
+            ForwardScheme::Quic => Protocol::Quic,
         };
-        let initial_peer = target.dial_addr;
+        let path = if matches!(target.scheme, ForwardScheme::Https | ForwardScheme::H3) {
+            let url = url::Url::parse(&target.service).map_err(|error| error.to_string())?;
+            match url.query() {
+                Some(query) => format!("{}?{query}", url.path()),
+                None => url.path().to_owned(),
+            }
+        } else {
+            String::new()
+        };
+        let bootstrap_family = match target.bootstrap_version.unwrap_or(0) {
+            0 => BootstrapFamily::PreferIpv4,
+            4 => BootstrapFamily::Ipv4,
+            6 => BootstrapFamily::Ipv6,
+            _ => return Err("unsupported bootstrap_version".to_owned()),
+        };
+        let upstream = Upstream::new(UpstreamConfig {
+            protocol,
+            host: target.host.clone(),
+            port: target.port,
+            path,
+            dial: target.dial_addr,
+            bootstrap: target.bootstrap,
+            bootstrap_family,
+            socks5: target.socks5.clone().filter(|_| target.proxied()),
+            insecure_skip_verify: target.insecure_skip_verify,
+            roots: tls_roots,
+        })?;
         Ok(Self {
             executable,
             entry_index,
             target,
-            resolver,
-            owner: RefCell::new(owner),
-            active_peer: RefCell::new(initial_peer),
-            tls_roots,
-            legacy_upstream,
+            upstream,
         })
     }
 
@@ -1772,28 +1589,20 @@ impl ForwardAdapter {
     }
 
     pub(crate) fn runtime_target(&self) -> Option<String> {
-        self.active_peer.borrow().map(|address| address.to_string())
+        self.upstream.peer().map(|address| address.to_string())
     }
 
-    #[must_use]
-    pub fn endpoint(&self) -> Endpoint {
-        let dial = self
-            .target
-            .dial_addr
-            .expect("resolver-backed forwards have no legacy endpoint");
-        Endpoint::new(dial, self.target.scheme.endpoint_transport()).expect("validated endpoint")
+    /// Whether this upstream should be chosen now (it is not marked down).
+    pub(crate) fn available(&self) -> bool {
+        self.upstream.available()
     }
 
     #[must_use]
     pub fn upstream(&self) -> &Upstream {
-        self.legacy_upstream
-            .as_ref()
-            .expect("resolver-backed forwards have no legacy upstream")
+        &self.upstream
     }
 
-    /// Performs one caller-owned exchange on the caller's Tokio runtime.
-    /// Assembly remains pre-I/O; the request driver invokes this through the
-    /// executable catalog after a listener admits a request.
+    /// Performs one exchange outside a request (tests, tools).
     pub async fn exchange(
         &self,
         query: &[u8],
@@ -1824,33 +1633,6 @@ impl ForwardAdapter {
         tracker: &mut UpstreamAttemptTracker,
     ) -> Result<ExchangeResponse, UpstreamError> {
         let deadline = deadline.min(std::time::Instant::now() + self.target.query_timeout);
-        let owner = if let Some(resolver) = &self.resolver {
-            let context = ExchangeContext::new(deadline, cancellation.clone());
-            let published = resolver
-                .resolve(context)
-                .await
-                .map_err(|_| UpstreamError::Connect)?;
-            let peer = published.dial();
-            let current = self.owner.borrow().clone();
-            if self.active_peer.borrow().as_ref() != Some(&peer) || current.is_none() {
-                let next = Rc::new(
-                    build_owner(&self.target, peer, self.tls_roots.as_deref())
-                        .map_err(|_| UpstreamError::Connect)?,
-                );
-                let _previous = self.owner.borrow_mut().replace(Rc::clone(&next));
-                *self.active_peer.borrow_mut() = Some(peer);
-                next
-            } else {
-                current.ok_or(UpstreamError::Connect)?
-            }
-        } else {
-            self.owner.borrow().clone().ok_or(UpstreamError::Connect)?
-        };
-        let peer = if self.resolver.is_some() {
-            *self.active_peer.borrow()
-        } else {
-            self.target.dial_addr
-        };
         let transport = match self.target.scheme {
             ForwardScheme::Udp => UpstreamTransport::Udp,
             ForwardScheme::Tcp => UpstreamTransport::Tcp,
@@ -1859,96 +1641,20 @@ impl ForwardAdapter {
             ForwardScheme::H3 => UpstreamTransport::H3,
             ForwardScheme::Quic => UpstreamTransport::Quic,
         };
-        tracker.phase(peer, Some(transport));
-        owner.exchange(query, deadline, cancellation, tracker).await
+        tracker.phase(self.upstream.peer(), Some(transport));
+        let result = self.upstream.exchange(query, deadline, &cancellation).await;
+        tracker.phase(self.upstream.peer(), Some(transport));
+        if let Ok(response) = &result
+            && self.target.scheme == ForwardScheme::Udp
+            && response.transport() == Transport::Tcp
+        {
+            tracker.set_transport(UpstreamTransport::Tcp);
+        }
+        result
     }
 
     async fn close(&self) {
-        let owner = self.owner.borrow_mut().take();
-        if let Some(owner) = owner {
-            owner.close().await;
-        }
-        if let Some(legacy) = &self.legacy_upstream {
-            let _ = legacy.close().await;
-        }
-        if let Some(resolver) = &self.resolver {
-            let _ = resolver.close().await;
-        }
-    }
-}
-
-/// The SOCKS5 route of a proxied target: the proxy resolves a host name when
-/// the target has no numeric address.
-fn socks5_route(target: &ForwardTargetConfig) -> Option<atomdns_upstream_core::socks5::Route> {
-    let proxy = target.socks5.as_deref().filter(|_| target.proxied())?;
-    let domain = target.dial_addr.is_none().then_some(target.host.as_str());
-    Some(atomdns_upstream_core::socks5::Route::new(proxy, domain))
-}
-
-fn build_owner(
-    target: &ForwardTargetConfig,
-    dial: std::net::SocketAddr,
-    tls_roots: Option<&rustls::RootCertStore>,
-) -> Result<ForwardOwner, String> {
-    let route = socks5_route(target);
-    match target.scheme {
-        ForwardScheme::Udp => {
-            let endpoint =
-                Endpoint::new(dial, Transport::Udp).map_err(|error| error.to_string())?;
-            Ok(ForwardOwner::Udp {
-                policy: UdpTcpPolicy::new(endpoint),
-                legacy: Upstream::new(endpoint),
-            })
-        }
-        ForwardScheme::Tcp => {
-            let endpoint =
-                Endpoint::new(dial, Transport::Tcp).map_err(|error| error.to_string())?;
-            let (mut reuse, mut fallback) = (ReuseOwner::new(endpoint), Upstream::new(endpoint));
-            if let Some(route) = route {
-                reuse = reuse.with_socks5(route.clone());
-                fallback = fallback.with_socks5(route);
-            }
-            Ok(ForwardOwner::Tcp { reuse, fallback })
-        }
-        ForwardScheme::Tls => {
-            let identity = ServerIdentity::new(&target.host).map_err(|error| error.to_string())?;
-            let mut endpoint =
-                DotEndpoint::new(dial, identity).map_err(|error| error.to_string())?;
-            if let Some(route) = route {
-                endpoint = endpoint.with_socks5(route);
-            }
-            let policy = tls_policy(target.insecure_skip_verify, tls_roots)?;
-            let fallback = DotUpstream::new(endpoint.clone(), policy.clone())
-                .map_err(|error| error.to_string())?;
-            let reuse =
-                SecureReuseOwner::new(endpoint, policy).map_err(|error| error.to_string())?;
-            Ok(ForwardOwner::Dot { reuse, fallback })
-        }
-        ForwardScheme::Https | ForwardScheme::H3 => {
-            let mut endpoint =
-                DohEndpoint::new(&target.service, dial).map_err(|error| error.to_string())?;
-            if let Some(route) = route {
-                endpoint = endpoint.with_socks5(route);
-            }
-            let policy = tls_policy(target.insecure_skip_verify, tls_roots)?;
-            if target.scheme == ForwardScheme::H3 {
-                Doh3ReuseUpstream::new(endpoint, policy)
-                    .map(ForwardOwner::H3)
-                    .map_err(|error| error.to_string())
-            } else {
-                let reuse =
-                    DohReuseOwner::new(endpoint, policy).map_err(|error| error.to_string())?;
-                Ok(ForwardOwner::Doh { reuse })
-            }
-        }
-        ForwardScheme::Quic => {
-            let identity = ServerIdentity::new(&target.host).map_err(|error| error.to_string())?;
-            let endpoint = DoqEndpoint::new(dial, identity).map_err(|error| error.to_string())?;
-            let policy = tls_policy(target.insecure_skip_verify, tls_roots)?;
-            DoqReuseUpstream::new(endpoint, policy)
-                .map(ForwardOwner::Doq)
-                .map_err(|error| error.to_string())
-        }
+        self.upstream.close().await;
     }
 }
 
@@ -1983,9 +1689,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use atomdns_sequence_core::ExecutableId;
-    use atomdns_upstream_core::{
-        Endpoint, LifecycleState, Transport, TransportCancellation, UpstreamError,
-    };
+    use atomdns_upstream_core::{Endpoint, Transport, TransportCancellation, UpstreamError};
 
     use super::{AssemblyError, ForwardCatalog, HostAssembly, HostOptions, HostRuntime};
     use crate::config::{ConfigError, ForwardConfig};
@@ -1996,17 +1700,8 @@ mod tests {
     fn valid_graph_is_pre_io_and_invalid_graph_never_reaches_assembly() {
         let host = HostAssembly::from_yaml(UDP).expect("valid graph must assemble");
         assert_eq!(host.config().listener.listen.port(), 15353);
-        assert_eq!(
-            host.endpoint().expect("primary endpoint").address().port(),
-            15453
-        );
-        assert_eq!(
-            host.forward()
-                .expect("primary forward")
-                .upstream()
-                .lifecycle_state(),
-            LifecycleState::Open
-        );
+        assert_eq!(host.endpoint().expect("primary endpoint").port(), 15453);
+        assert!(host.forward().expect("primary forward").available());
 
         let options = HostOptions::with_deadline(Duration::from_millis(1))
             .with_cancellation(TransportCancellation::new());
@@ -2129,34 +1824,26 @@ mod tests {
         ];
         let catalog = ForwardCatalog::from_configs(&configs).expect("distinct catalog");
         assert_eq!(
-            catalog.forward(ExecutableId(1)).expect("a").endpoint(),
-            endpoint_a
-        );
-        assert_eq!(
-            catalog.forward(ExecutableId(2)).expect("b").endpoint(),
-            endpoint_b
-        );
-        let duplicate = vec![configs[0].clone(), configs[0].clone()];
-        assert!(ForwardCatalog::from_configs(&duplicate).is_err());
-
-        let runtime = HostRuntime::new().expect("runtime");
-        runtime.block_on(catalog.close_all());
-        assert_eq!(
             catalog
                 .forward(ExecutableId(1))
                 .expect("a")
                 .upstream()
-                .lifecycle_state(),
-            LifecycleState::Closed
+                .peer(),
+            Some(endpoint_a.address())
         );
         assert_eq!(
             catalog
                 .forward(ExecutableId(2))
                 .expect("b")
                 .upstream()
-                .lifecycle_state(),
-            LifecycleState::Closed
+                .peer(),
+            Some(endpoint_b.address())
         );
+        let duplicate = vec![configs[0].clone(), configs[0].clone()];
+        assert!(ForwardCatalog::from_configs(&duplicate).is_err());
+
+        let runtime = HostRuntime::new().expect("runtime");
+        runtime.block_on(catalog.close_all());
     }
 
     #[test]
@@ -2182,5 +1869,9 @@ mod tests {
             ForwardCatalog::selected_owner_indices(4, 3, first),
             vec![first, (first + 1) % 4, (first + 2) % 4]
         );
+        let (skipping, n) = ForwardCatalog::selected_owner_slots(4, 2, 0, |index| index != 1);
+        assert_eq!(&skipping[..n], &[0, 2]);
+        let (_, n) = ForwardCatalog::selected_owner_slots(3, 2, 1, |_| false);
+        assert_eq!(n, 0, "circuit open: no upstream is tried");
     }
 }

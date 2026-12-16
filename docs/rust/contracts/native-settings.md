@@ -125,17 +125,12 @@ old generation still run on the DNS thread and can delay answers briefly; UDP qu
   on to off (every list when the master goes off) is flushed after the apply; if a flush fails the answer is 500 `settings were applied, but flushing failed: ...` (the settings stay applied).
 - Capabilities: `upstreams.manage` (an `aliapi` exists, file-backed), `system.global_overrides` (a `socks5_proxy` or `ecs_address`), `system.domain_generation` (a `domain_output`).
 
-## Migration from the reference override files (M1-f2)
+## Migration from the reference override files (M1-f2) — removed
 
-`atomdns-settings-migrate --from <reference dir> [-d <root>] -c <config> --out <dir>` reads `config_overrides.json`, `upstream_overrides.json` and `domain_generation_settings.json`
-(in `webinfo/`, `state/` or the directory itself), compiles the native configuration to get the YAML defaults, and writes `settings.json` (address/switch differences plus managed upstream lists) and `migration-report.txt` to `--out`. Mapped upstream lists remain stored even when equal to YAML so their enabled-count concurrency survives migration.
-It never changes its inputs or the native root. Exit code 0: everything mapped; 1: the report lists items that need a person (enabled signed-API entries, `so_mark`/`bind_to_device`/pipeline/HTTP3/QUIC/idle-timeout entries,
-an entry's own `socks5` that differs from the global one, `replacements`, tags the configuration does not have, an enabled entry without a tag); 2: usage, I/O, parse or the migrated settings do not load.
-The reference's rules are reproduced: `use_socks_proxy` unset means "TCP-class protocol and (own address or a `foreign`/`foreignecs` group)"; only those two groups fall back to the global address; UDP never uses a proxy.
-They become explicit `use_proxy` values. A repeated upstream tag in a later group is renamed `<tag>-<group>` (upstream tags are unique here) and reported.
-
-The GET entries of the settings-backed upstream page carry the reference field `use_socks_proxy` only (no `use_proxy`); `unsupported_features` omits `socks_proxy` there.
-`check` marks an `aliapi` entry that really connects through a proxy address with ` [proxy]` in its `EFFECTIVE` value.
+The one-time `atomdns-settings-migrate` tool (Go `config_overrides.json` / `upstream_overrides.json` /
+`domain_generation_settings.json` → `settings.json`) was removed after v0.8.0: production
+completed its Go cutover on 2026-10-21, and release packages never shipped the tool. Settings from a Go
+install are re-entered in the WebUI.
 
 ## Known differences from the reference
 

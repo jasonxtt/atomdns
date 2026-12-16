@@ -20,3 +20,10 @@ unsafe_op_in_unsafe_fn = "deny"
 [workspace.lints.clippy]
 all = "deny"
 pedantic = "deny"
+
+# One optimisation unit across all crates: smaller, faster code, and less of
+# the program mapped into memory (its code pages count towards RSS).
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,11 @@
+[package]
+name = "dnsload"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone (not in the rust/ workspace): std only, builds offline.
+[workspace]
+
+[profile.release]
+opt-level = 3

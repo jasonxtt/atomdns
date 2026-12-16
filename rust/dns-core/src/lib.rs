@@ -57,10 +57,10 @@ pub use resolver::{
 };
 pub use response::{
     AnswerRecord, AuditRdata, AuditWireOutcome, CacheAdmissionInfo, ResponseError,
-    ResponseMetadata, ResponseQuestion, ResponseSection, TtlInfo, age_response_ttls,
+    ResponseMetadata, ResponseQuestion, ResponseSection, TakenOpt, TtlInfo, age_response_ttls,
     answer_needs_cname_removal, clamp_response_ttls, format_raw_rdata_into, format_txt_rdata_into,
     observe_answer_addresses, observe_answer_records, observe_cache_admission,
     observe_response_metadata, observe_response_rcode, observe_response_ttl,
-    observe_wire_for_audit, qualify_response_summary, render_wire_name_into, replace_response_ttls,
-    validate_response,
+    observe_wire_for_audit, qualify_response_summary, remove_cnames, render_wire_name_into,
+    replace_response_ttls, strip_opt, take_opt, validate_response,
 };

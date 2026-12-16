@@ -13,7 +13,7 @@ use atomdns_sequence_core::{
     ProgramSpec, RuleSpec, SequenceId, SequenceRef, SequenceSpec, SharedStr, ValidatedExecutable,
     ValidatedProgram,
 };
-use atomdns_upstream_core::{Endpoint, ServerIdentity, Transport};
+use atomdns_upstream_core::{Endpoint, Transport};
 use serde::de::{self, Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use url::Url;
 
@@ -5325,20 +5325,22 @@ pub(crate) fn build_forward_target(
         ));
     }
     if !matches!(scheme, ForwardScheme::Udp | ForwardScheme::Tcp) {
-        ServerIdentity::new(&host).map_err(|error| {
+        atomdns_upstream_core::validate_server_name(&host).map_err(|error| {
             ConfigError::new(
                 format!("{path}.addr"),
                 format!("invalid secure identity: {error}"),
             )
         })?;
         if matches!(scheme, ForwardScheme::Https | ForwardScheme::H3) {
-            let dial = dial_addr.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], port)));
-            atomdns_upstream_core::DohEndpoint::new(&service, dial).map_err(|error| {
-                ConfigError::new(
+            let valid = url::Url::parse(&service).is_ok_and(|url| {
+                url.scheme() == "https" && url.host_str().is_some() && url.path().starts_with('/')
+            });
+            if !valid {
+                return Err(ConfigError::new(
                     format!("{path}.addr"),
-                    format!("invalid https endpoint: {error}"),
-                )
-            })?;
+                    format!("invalid https endpoint: {service}"),
+                ));
+            }
         }
     }
 

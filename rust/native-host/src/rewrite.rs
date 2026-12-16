@@ -20,9 +20,7 @@ use std::time::{Duration, Instant};
 
 use atomdns_matcher_core::{MixMatcher, normalize};
 use atomdns_sequence_core::{ExecutionState, RoutingField, SequenceId, SharedStr, StateMutation};
-use atomdns_upstream_core::{
-    Endpoint, ExchangeContext, ExchangeRequest, Transport, TransportCancellation, Upstream,
-};
+use atomdns_upstream_core::{Endpoint, Transport, TransportCancellation, Upstream};
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
 use serde::Deserialize;
@@ -235,7 +233,7 @@ impl DnsServer {
         }
         let fixed = |address: SocketAddr| {
             Endpoint::new(address, Transport::Udp)
-                .map(|endpoint| Self::Fixed(Upstream::new(endpoint)))
+                .map(|endpoint| Self::Fixed(Upstream::udp(endpoint.address())))
                 .map_err(|error| error.to_string())
         };
         if let Ok(address) = text.parse::<SocketAddr>() {
@@ -435,12 +433,13 @@ impl Rewrite {
                 let (id, resolver) = sequence?;
                 return resolver.resolve(id, &query, deadline).await;
             }
-            let request = ExchangeRequest::new(&query).ok()?;
-            let context = ExchangeContext::new(deadline, TransportCancellation::new());
+            let cancel = TransportCancellation::new();
             let remaining = deadline.saturating_duration_since(Instant::now());
             let response = match &self.dns {
                 DnsServer::Sequence(_) => None,
-                DnsServer::Fixed(upstream) => upstream.exchange(request, context).await.ok(),
+                DnsServer::Fixed(upstream) => {
+                    upstream.exchange(&query, deadline, &cancel).await.ok()
+                }
                 DnsServer::Named { host, port } => {
                     // The system resolver picks the address for this lookup.
                     let address = tokio::time::timeout(
@@ -451,11 +450,11 @@ impl Rewrite {
                     .ok()?
                     .ok()?
                     .next()?;
-                    let endpoint = Endpoint::new(address, Transport::Udp).ok()?;
-                    Upstream::new(endpoint)
-                        .exchange(request, context)
-                        .await
-                        .ok()
+                    let upstream =
+                        Upstream::udp(Endpoint::new(address, Transport::Udp).ok()?.address());
+                    let response = upstream.exchange(&query, deadline, &cancel).await.ok();
+                    upstream.close().await;
+                    response
                 }
             };
             response.map(|response| response.wire().to_vec())

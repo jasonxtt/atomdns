@@ -38,7 +38,6 @@ mod rule_sources;
 mod runtime_snapshot;
 mod settings_api;
 #[doc(hidden)]
-pub mod settings_migrate;
 #[cfg(test)]
 mod shared_strings_tests;
 mod special_groups;
@@ -48,8 +47,6 @@ mod system_api;
 mod tcp;
 mod transaction;
 mod udp;
-#[cfg(target_os = "linux")]
-mod udp_batch;
 mod udp_response;
 #[cfg(test)]
 mod udp_truncation_tests;
