@@ -201,6 +201,174 @@ pub fn answer_needs_cname_removal(packet: &[u8]) -> Result<bool, ResponseError> 
     Ok(has_cname && has_addr && !has_dname)
 }
 
+/// The response without its OPT record, when there is exactly one, it sits in
+/// the Additional section, its owner is the root, and it carries EDNS version
+/// 0 without extended RCODE bits. Records after it are written with expanded
+/// names, so no compression pointer can land in the removed bytes. `Ok(None)`
+/// for any other shape.
+///
+/// # Errors
+///
+/// Returns [`ResponseError`] on a wire defect.
+pub fn strip_opt(packet: &[u8]) -> Result<Option<Vec<u8>>, ResponseError> {
+    let mut opt = None;
+    let mut opts = 0;
+    let mut after = Vec::new();
+    walk_records(packet, |record| {
+        if record.rrtype == TYPE_OPT {
+            opts += 1;
+            opt = Some((record.section, record.start, record.ttl, record.ttl_offset));
+        } else if opt.is_some() {
+            after.push(record);
+        }
+        Ok(())
+    })?;
+    let Some((section, start, ttl, ttl_offset)) = opt else {
+        return Ok(None);
+    };
+    if opts != 1
+        || section != ResponseSection::Additional
+        || ttl_offset != start + 5
+        || packet[start] != 0
+        || ttl >> 16 != 0
+    {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(packet.len());
+    out.extend_from_slice(&packet[..start]);
+    for record in &after {
+        push_record(packet, record, None, &mut out)?;
+    }
+    let arcount = u16::from_be_bytes([out[10], out[11]]) - 1;
+    out[10..12].copy_from_slice(&arcount.to_be_bytes());
+    Ok(validate_response(&out).is_ok().then_some(out))
+}
+
+/// RR types whose RDATA may hold compressed names (RFC 3597 §4): they are
+/// written expanded when a message is rebuilt.
+fn compressed_rdata_names(rrtype: u16) -> Option<(usize, usize)> {
+    // (fixed bytes before the first name, number of names)
+    match rrtype {
+        2 | 5 | 12 => Some((0, 1)),
+        6 => Some((0, 2)),
+        15 => Some((2, 1)),
+        _ => None,
+    }
+}
+
+fn push_expanded_name(
+    packet: &[u8],
+    offset: usize,
+    out: &mut Vec<u8>,
+) -> Result<usize, ResponseError> {
+    let mut buf = [0_u8; EXPANDED_NAME_BUF_LEN];
+    let (end, len) = read_name_into_buf(packet, offset, &mut buf)?;
+    out.extend_from_slice(&buf[..len]);
+    Ok(end)
+}
+
+/// Appends one record with an expanded owner (or `owner` when given) and
+/// RDATA whose names are expanded, so it no longer depends on offsets in
+/// `packet`.
+fn push_record(
+    packet: &[u8],
+    record: &RecordMetadata<'_>,
+    owner: Option<&[u8]>,
+    out: &mut Vec<u8>,
+) -> Result<(), ResponseError> {
+    match owner {
+        Some(owner) => out.extend_from_slice(owner),
+        None => {
+            push_expanded_name(packet, record.start, out)?;
+        }
+    }
+    // type, class, TTL
+    out.extend_from_slice(&packet[record.ttl_offset - 4..record.ttl_offset + 4]);
+    let Some((fixed, names)) = compressed_rdata_names(record.rrtype) else {
+        out.extend_from_slice(&packet[record.ttl_offset + 4..record.rdata_offset]);
+        out.extend_from_slice(record.rdata);
+        return Ok(());
+    };
+    let length_at = out.len();
+    out.extend_from_slice(&[0, 0]);
+    let rdata_end = record.rdata_offset + record.rdata.len();
+    let mut position = record.rdata_offset + fixed;
+    if position > rdata_end {
+        return Err(ResponseError::InvalidRecordData);
+    }
+    out.extend_from_slice(&packet[record.rdata_offset..position]);
+    for _ in 0..names {
+        position = push_expanded_name(packet, position, out)?;
+        if position > rdata_end {
+            return Err(ResponseError::InvalidRecordData);
+        }
+    }
+    out.extend_from_slice(&packet[position..rdata_end]);
+    let length =
+        u16::try_from(out.len() - length_at - 2).map_err(|_| ResponseError::InvalidRecordData)?;
+    out[length_at..length_at + 2].copy_from_slice(&length.to_be_bytes());
+    Ok(())
+}
+
+/// `cname_remover`: when the Answer section holds a CNAME and an A/AAAA record
+/// and no DNAME, the response without its CNAME records and with every other
+/// answer owned by `qname_wire` (the query name). Other sections are kept;
+/// names are written expanded except answer owners, which point at the
+/// question when it spells the same name. `Ok(None)` when nothing changes.
+///
+/// # Errors
+///
+/// Returns [`ResponseError`] on a wire defect.
+pub fn remove_cnames(packet: &[u8], qname_wire: &[u8]) -> Result<Option<Vec<u8>>, ResponseError> {
+    if !answer_needs_cname_removal(packet)? {
+        return Ok(None);
+    }
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    let mut out = Vec::with_capacity(packet.len());
+    out.extend_from_slice(&packet[..DNS_HEADER_LEN]);
+    // Questions are written expanded; the first one starts at offset 12, so an
+    // answer owner can point at it when it spells the query name.
+    let mut owner = qname_wire.to_vec();
+    let mut position = DNS_HEADER_LEN;
+    for index in 0..qdcount {
+        let name_at = out.len();
+        position = push_expanded_name(packet, position, &mut out)?;
+        if index == 0 && out[name_at..].eq_ignore_ascii_case(qname_wire) {
+            owner = vec![0xc0, 0x0c];
+        }
+        let fixed = packet
+            .get(position..position + 4)
+            .ok_or(ResponseError::TruncatedQuestion)?;
+        out.extend_from_slice(fixed);
+        position += 4;
+    }
+    let mut answers = 0_u16;
+    let mut failure = None;
+    walk_records(packet, |record| {
+        if failure.is_some() {
+            return Ok(());
+        }
+        let result = if record.section == ResponseSection::Answer {
+            if record.rrtype == TYPE_CNAME {
+                return Ok(());
+            }
+            answers += 1;
+            push_record(packet, &record, Some(&owner), &mut out)
+        } else {
+            push_record(packet, &record, None, &mut out)
+        };
+        if let Err(error) = result {
+            failure = Some(error);
+        }
+        Ok(())
+    })?;
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    out[6..8].copy_from_slice(&answers.to_be_bytes());
+    Ok(Some(out))
+}
+
 /// Single-pass zero-allocation wire qualification and priority computation,
 /// matching `inspect_response_header` + `observe_response_metadata` +
 /// `observe_answer_addresses` + `validate_response` + `response_priority`.
@@ -883,6 +1051,8 @@ fn patch_ttls(packet: &[u8], transform: impl Fn(u32) -> u32) -> Result<Vec<u8>, 
 /// Visits the TTL offset of every non-OPT record; returns the count visited.
 struct RecordMetadata<'a> {
     section: ResponseSection,
+    /// Offset of the owner name.
+    start: usize,
     rrtype: u16,
     ttl: u32,
     ttl_offset: usize,
@@ -923,6 +1093,7 @@ fn walk_records<'a>(
     ];
     for (section, count) in sections {
         for _ in 0..count {
+            let start = position;
             position = skip_name(packet, position).ok_or(ResponseError::BadName)?;
             let fixed_end = position
                 .checked_add(RR_FIXED_LEN)
@@ -944,6 +1115,7 @@ fn walk_records<'a>(
                 .ok_or(ResponseError::TruncatedRecord)?;
             visitor(RecordMetadata {
                 section,
+                start,
                 rrtype,
                 ttl,
                 ttl_offset: position + 4,
@@ -1150,6 +1322,84 @@ mod tests {
             }
         }
         w
+    }
+
+    #[test]
+    fn strips_one_root_opt_of_edns_version_zero() {
+        use super::strip_opt;
+        let plain = resp_wire(&[a_rr(60, &[192, 0, 2, 1])], &[], &[]);
+        let with_opt = resp_wire(&[a_rr(60, &[192, 0, 2, 1])], &[], &[opt(1232, 0x8000, &[])]);
+        assert_eq!(strip_opt(&with_opt).unwrap(), Some(plain.clone()));
+        assert_eq!(strip_opt(&plain).unwrap(), None, "no OPT");
+        let version_one = resp_wire(
+            &[a_rr(60, &[192, 0, 2, 1])],
+            &[],
+            &[opt(1232, 0x0001_0000, &[])],
+        );
+        assert_eq!(strip_opt(&version_one).unwrap(), None, "EDNS version 1");
+        let not_last = resp_wire(&[], &[], &[opt(1232, 0, &[]), a_rr(60, &[192, 0, 2, 2])]);
+        let stripped = strip_opt(&not_last).unwrap().expect("OPT before a record");
+        assert_eq!(&stripped[10..12], &[0, 1], "ARCOUNT");
+        assert!(stripped.ends_with(&[0, 4, 192, 0, 2, 2]));
+        let two = resp_wire(&[], &[], &[opt(1232, 0, &[]), opt(1232, 0, &[])]);
+        assert_eq!(strip_opt(&two).unwrap(), None, "two OPT records");
+        assert!(strip_opt(&with_opt[..with_opt.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn removes_cnames_and_renames_answers_to_the_query_name() {
+        use super::{observe_answer_records, remove_cnames};
+        // example.org CNAME target.example.org (compressed), target A 192.0.2.7,
+        // an NS record in authority whose RDATA points into the dropped CNAME.
+        let mut cname_rdata = vec![6];
+        cname_rdata.extend_from_slice(b"target");
+        cname_rdata.extend_from_slice(&[0xc0, 0x0c]);
+        let cname = rr(5, &cname_rdata);
+        // The CNAME RDATA starts at 12 + 17 (question) + 12 (owner..rdlen) = 41.
+        let mut target_a = vec![0xc0, 41, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4];
+        target_a.extend_from_slice(&[192, 0, 2, 7]);
+        let ns = rr(2, &[0xc0, 41]);
+        let packet = resp_wire(&[cname, target_a], &[ns], &[opt(1232, 0, &[])]);
+        validate_response(&packet).unwrap();
+        let out = remove_cnames(&packet, &name(&["Example", "ORG"]))
+            .unwrap()
+            .unwrap();
+        validate_response(&out).unwrap();
+        assert_eq!(u16::from_be_bytes([out[6], out[7]]), 1, "one answer left");
+        assert_eq!(
+            &out[12 + 17..12 + 19],
+            &[0xc0, 0x0c],
+            "owner points at the question"
+        );
+        let answers = observe_answer_records(&out).unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(
+            (answers[0].rrtype, answers[0].data.as_str()),
+            (1, "192.0.2.7")
+        );
+        let target = name(&["target", "example", "org"]);
+        let mut ns_rdata = (target.len() as u16).to_be_bytes().to_vec();
+        ns_rdata.extend_from_slice(&target);
+        assert!(
+            out.windows(ns_rdata.len())
+                .any(|w| w == ns_rdata.as_slice()),
+            "the NS RDATA no longer points into the dropped CNAME"
+        );
+        // A different query name is written out in full.
+        let other = remove_cnames(&packet, &name(&["other", "test"]))
+            .unwrap()
+            .unwrap();
+        assert!(
+            other
+                .windows(12)
+                .any(|w| w == name(&["other", "test"]).as_slice())
+        );
+        // Nothing to do without an address next to the CNAME.
+        let only_cname = resp_wire(&[rr(5, &[0xc0, 0x0c])], &[], &[]);
+        assert_eq!(
+            remove_cnames(&only_cname, &name(&["example", "org"])).unwrap(),
+            None
+        );
     }
 
     #[test]

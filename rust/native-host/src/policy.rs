@@ -446,13 +446,32 @@ pub(crate) fn redirects_with_inputs(
                 "redirect rule requires exactly two fields",
             ));
         }
-        let mut name = hickory_proto::rr::Name::from_ascii(fields[0]).map_err(|error| {
+        fqdn(fields[0]).map_err(|error| {
             ConfigError::new(location, format!("invalid redirect target: {error}"))
-        })?;
-        name.set_fqdn(true);
-        Ok(name.to_ascii())
+        })
     })
 }
+/// A domain name in absolute form (`example.org.`): labels of 1..=63 bytes,
+/// at most 253 bytes in all; the root is `.`.
+fn fqdn(text: &str) -> Result<String, String> {
+    let name = text.strip_suffix('.').unwrap_or(text);
+    if name.is_empty() {
+        return Ok(".".to_owned());
+    }
+    if name.len() > 253 {
+        return Err(format!("{text:?} is longer than 253 bytes"));
+    }
+    if let Some(label) = name
+        .split('.')
+        .find(|label| label.is_empty() || label.len() > 63)
+    {
+        return Err(format!(
+            "{text:?} has an empty or over-long label {label:?}"
+        ));
+    }
+    Ok(format!("{name}."))
+}
+
 pub(crate) fn ip_prefix(field: &str, path: &str) -> Result<(IpAddr, u8), ConfigError> {
     let (address, bits) = match field.split_once('/') {
         Some((a, b)) => (a, Some(b)),
@@ -831,48 +850,14 @@ pub(crate) fn apply_wire_policy(
             let atomdns_sequence_core::ResponseState::Raw(wire) = &state.response else {
                 return Ok(false);
             };
-            // Fast zero-allocation wire scan: skip full hickory Message decode
-            // when the Answer section has no CNAME+address pair (or has DNAME).
-            if matches!(
-                atomdns_dns_core::answer_needs_cname_removal(wire.as_bytes()),
-                Ok(false)
-            ) {
-                return Ok(false);
+            let rewritten =
+                atomdns_dns_core::remove_cnames(wire.as_bytes(), &state.query.question.qname_wire)
+                    .map_err(|error| {
+                        ExecutorError::new(format!("invalid CNAME response: {error:?}"))
+                    })?;
+            if let Some(rewritten) = rewritten {
+                state.rewrite_raw_response(rewritten);
             }
-            let mut message = hickory_proto::op::Message::from_vec(wire.as_bytes())
-                .map_err(|e| ExecutorError::new(format!("invalid CNAME response: {e}")))?;
-            use hickory_proto::rr::RecordType;
-            if message
-                .answers()
-                .iter()
-                .any(|r| u16::from(r.record_type()) == 39)
-                || !message
-                    .answers()
-                    .iter()
-                    .any(|r| matches!(r.record_type(), RecordType::A | RecordType::AAAA))
-                || !message
-                    .answers()
-                    .iter()
-                    .any(|r| r.record_type() == RecordType::CNAME)
-            {
-                return Ok(false);
-            }
-            let name = hickory_proto::rr::Name::from_ascii(
-                crate::matchers::wire_name_to_ascii_domain(&state.query.question.qname_wire)
-                    .ok_or_else(|| ExecutorError::new("invalid question name"))?,
-            )
-            .map_err(|e| ExecutorError::new(e.to_string()))?;
-            message
-                .answers_mut()
-                .retain(|r| r.record_type() != RecordType::CNAME);
-            for answer in message.answers_mut() {
-                answer.set_name(name.clone());
-            }
-            state.rewrite_raw_response(
-                message
-                    .to_vec()
-                    .map_err(|e| ExecutorError::new(e.to_string()))?,
-            );
             Ok(false)
         }
         ResponsePolicy::Hosts(rules) => {
