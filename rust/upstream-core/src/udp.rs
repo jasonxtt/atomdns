@@ -336,4 +336,9 @@ fn sweep(sock: &Sock, pool: &PoolInner, silence: Duration) {
     for _ in 0..failures {
         pool.health.failed();
     }
+    // Once the upstream counts as down, a query that has been silent this long
+    // (a probe included) fails now instead of at its deadline.
+    if pool.health.is_down() {
+        sock.slots.borrow_mut().retain(|_, slot| !slot.counted);
+    }
 }

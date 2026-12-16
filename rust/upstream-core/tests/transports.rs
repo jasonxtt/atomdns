@@ -250,6 +250,34 @@ fn silent_upstream_is_marked_down_and_an_answer_restores_it() {
 }
 
 #[test]
+fn queries_waiting_on_an_upstream_marked_down_fail_before_their_deadline() {
+    let (address, stop) = udp_server(|_, _| None);
+    run(async {
+        let upstream = std::rc::Rc::new(Upstream::udp(address));
+        let started = Instant::now();
+        let mut waiting = Vec::new();
+        for index in 0..4 {
+            let upstream = std::rc::Rc::clone(&upstream);
+            waiting.push(tokio::task::spawn_local(async move {
+                let cancel = TransportCancellation::new();
+                let result = upstream
+                    .exchange(&query(index, "silent.example"), deadline(5000), &cancel)
+                    .await;
+                (result.unwrap_err(), started.elapsed())
+            }));
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        for task in waiting {
+            let (error, elapsed) = task.await.unwrap();
+            assert!(!error.is_timeout(), "{error}");
+            assert!(elapsed < Duration::from_millis(3600), "{elapsed:?}");
+        }
+        assert!(upstream.is_down());
+    });
+    stop.store(true, Ordering::SeqCst);
+}
+
+#[test]
 fn tcp_pipelines_queries_on_one_connection_and_matches_answers_by_id() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
