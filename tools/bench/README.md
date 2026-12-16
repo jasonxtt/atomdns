@@ -7,7 +7,7 @@ DNS/路由正确性仍由测试和 `tools/config-diff` 负责。
 
 | 角色 | 机器 | 内容 |
 | --- | --- | --- |
-| 负载机 | 4 vCPU Linux（`mosdns-rust`） | dnsperf（CPU 0,1）＋假上游 CoreDNS（CPU 2,3） |
+| 负载机 | 4 vCPU Linux（`vm92`） | dnsperf（CPU 0,1）＋假上游 CoreDNS（CPU 2,3） |
 | 被测机 | 2 vCPU / 2 GB VM | 被测 DNS 程序，独占整台 VM，不绑核 |
 | 工作站 | Mac | `bench.py` 经 ssh 驱动两边，结果存本地 |
 
