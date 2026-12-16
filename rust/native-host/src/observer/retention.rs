@@ -512,13 +512,14 @@ pub(crate) struct AuditRetention {
 /// The original record is the shared template, with only its per-row fields
 /// replaced by empty placeholders. Filters/ranks explicitly read common facts
 /// without allocating a full record for every inspected row.
+#[derive(Clone)]
 pub(crate) struct RetainedAuditRecord {
     /// Wall time as signed nanoseconds from the Unix epoch.
     unix_nanos: i64,
     elapsed_nanos: u64,
     pub trace_id: RetainedTraceId,
     client: RetainedClient,
-    pub qname: Box<str>,
+    pub qname: QName,
     response: RetainedResponse,
     template: Arc<AuditRecord>,
 }
@@ -564,9 +565,54 @@ impl RetainedAuditRecord {
     }
 }
 
+const INLINE_QNAME: usize = 30;
+
+/// A query name kept inside the record when it fits 30 bytes (most names
+/// do), so retaining it allocates nothing.
+#[derive(Clone)]
+pub(crate) enum QName {
+    Inline { len: u8, bytes: [u8; INLINE_QNAME] },
+    Heap(Box<str>),
+}
+
+impl QName {
+    fn new(name: String) -> Self {
+        if name.len() > INLINE_QNAME {
+            return Self::Heap(name.into_boxed_str());
+        }
+        let mut bytes = [0; INLINE_QNAME];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Self::Inline {
+            len: u8::try_from(name.len()).expect("inline name length fits u8"),
+            bytes,
+        }
+    }
+}
+
+impl std::ops::Deref for QName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            // Copied from a `String`, so always valid UTF-8.
+            Self::Inline { len, bytes } => {
+                std::str::from_utf8(&bytes[..usize::from(*len)]).unwrap_or_default()
+            }
+            Self::Heap(name) => name,
+        }
+    }
+}
+
+impl AsRef<str> for QName {
+    fn as_ref(&self) -> &str {
+        self
+    }
+}
+
 /// A client socket address in 24 bytes instead of `SocketAddr`'s 32. IPv6
 /// addresses with a flow label or scope id (link-local clients) keep the full
 /// value out of line, so every address round-trips exactly.
+#[derive(Clone)]
 enum RetainedClient {
     V4 { ip: [u8; 4], port: u16 },
     V6 { ip: [u8; 16], port: u16 },
@@ -676,7 +722,7 @@ impl AuditRetention {
             )),
             elapsed_nanos: u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
             client: std::mem::replace(&mut record.client_addr, ([0, 0, 0, 0], 0).into()).into(),
-            qname: std::mem::take(&mut record.qname).into_boxed_str(),
+            qname: QName::new(std::mem::take(&mut record.qname)),
             trace_id: RetainedTraceId::new(
                 std::mem::take(&mut record.trace_id),
                 &mut self.native_prefix,
@@ -689,7 +735,7 @@ impl AuditRetention {
 
 /// A trace id in 16 bytes. Native ids (`n-<nonce>-<counter>`) keep only the
 /// counter per record; the nonce is the same for the whole process and is shared.
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct RetainedTraceId {
     counter: u64,
     prefix: Arc<TracePrefix>,
@@ -806,9 +852,12 @@ mod tests {
         ] {
             assert_eq!(system_time(unix_nanos(time)), time);
         }
-        // Plus 16 B Arc header = 112 B, same mimalloc 112 B size class as the
-        // former 104 B (no production memory increase).
-        assert!(std::mem::size_of::<RetainedAuditRecord>() <= 96);
+        // Rows live by value in ring chunks; a name of up to 30 bytes is inside.
+        assert!(std::mem::size_of::<RetainedAuditRecord>() <= 112);
+        assert!(std::mem::size_of::<super::QName>() <= 32);
+        for name in ["", "a.example.", &"x".repeat(30), &"y".repeat(31)] {
+            assert_eq!(&*super::QName::new(name.to_owned()), name);
+        }
     }
 
     #[test]

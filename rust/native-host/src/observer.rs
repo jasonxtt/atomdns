@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::ops::Index;
 use std::rc::Rc;
@@ -12,6 +12,8 @@ use atomdns_sequence_core::{ExecutableId, SharedStr};
 use atomdns_upstream_core::TransportCancellation;
 
 mod retention;
+mod ring;
+
 #[cfg(test)]
 pub(crate) use retention::AuditRetention;
 #[cfg(not(test))]
@@ -22,6 +24,8 @@ pub(crate) use retention::{
     RetainedAuditRecord, RetainedResponse, encode_flags_and_status, for_each_packed_record,
     format_packed_answer_data_into, push_packed_record,
 };
+use ring::AuditRing;
+pub(crate) use ring::AuditRows;
 
 /// One final-wire Answer record retained for diagnostics.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -71,7 +75,6 @@ const DURATION_BUCKET_UPPER_BOUNDS_MICROS: [u64; 15] = [
     1_000_000, 2_500_000,
 ];
 const DURATION_HISTOGRAM_BUCKET_COUNT: usize = DURATION_BUCKET_UPPER_BOUNDS_MICROS.len() + 1;
-const INITIAL_AUDIT_RECORD_CAPACITY: usize = 1_024;
 /// Rows kept in the slowest-queries list (`/api/v2/audit/rank/slowest`).
 const SLOWEST_RECORDS: usize = 300;
 const MAX_NATIVE_REQUEST_ID: u64 = u64::MAX;
@@ -1054,7 +1057,7 @@ pub(crate) struct AuditStatsSnapshot {
 }
 
 pub(crate) struct AuditReadSnapshot {
-    pub records: Vec<Arc<RetainedAuditRecord>>,
+    pub records: AuditRows,
     pub slowest: Vec<Arc<RetainedAuditRecord>>,
 }
 
@@ -1383,7 +1386,7 @@ impl MetricsState {
 #[derive(Default)]
 struct ObserverState {
     metrics: MetricsState,
-    audit_records: VecDeque<Arc<RetainedAuditRecord>>,
+    audit_records: AuditRing,
     slowest_records: Vec<Arc<RetainedAuditRecord>>,
     retention: AuditRetention,
     audit_elapsed_micros: u128,
@@ -1494,11 +1497,7 @@ impl QueryObserver {
                 .entry(identity.to_string())
                 .or_default();
         }
-        let audit_records = VecDeque::with_capacity(if audit_enabled {
-            audit_capacity.min(INITIAL_AUDIT_RECORD_CAPACITY)
-        } else {
-            0
-        });
+        let audit_records = AuditRing::new(audit_capacity);
         Self {
             audit_enabled: AtomicBool::new(audit_enabled),
             audit_clock,
@@ -1569,9 +1568,7 @@ impl QueryObserver {
             let can_retain = if state.audit_capacity == 0 {
                 true
             } else {
-                let ring_ready = state.audit_records.len() == state.audit_capacity
-                    || state.audit_records.try_reserve(1).is_ok();
-                ring_ready && state.slowest_records.try_reserve(1).is_ok()
+                state.audit_records.reserve_one() && state.slowest_records.try_reserve(1).is_ok()
             };
             if !can_retain {
                 // Retention is best-effort at the configured fallible
@@ -1603,11 +1600,9 @@ impl QueryObserver {
             if state.audit_capacity == 0 {
                 return;
             }
-            let record = Arc::new(
-                state
-                    .retention
-                    .retain_with_response(record, response_details),
-            );
+            let record = state
+                .retention
+                .retain_with_response(record, response_details);
             // The list stays sorted slowest first, so one binary-search insert
             // replaces re-sorting all 300 rows on every query. The position is
             // after equal rows, as the former push + stable sort placed it.
@@ -1621,21 +1616,20 @@ impl QueryObserver {
                 .slowest_records
                 .partition_point(|row| slowest_first(row, &record).is_le());
             if position < SLOWEST_RECORDS {
-                state.slowest_records.insert(position, Arc::clone(&record));
+                state
+                    .slowest_records
+                    .insert(position, Arc::new(record.clone()));
                 state.slowest_records.truncate(SLOWEST_RECORDS);
             }
-            if state.audit_records.len() == state.audit_capacity {
-                if let Some(evicted) = state.audit_records.pop_front() {
-                    state.audit_elapsed_micros = state
-                        .audit_elapsed_micros
-                        .saturating_sub(evicted.elapsed().as_micros());
-                }
+            let elapsed = record.elapsed().as_micros();
+            let capacity = state.audit_capacity;
+            if let Some(evicted) = state.audit_records.push(record, capacity) {
+                state.audit_elapsed_micros = state
+                    .audit_elapsed_micros
+                    .saturating_sub(evicted.as_micros());
                 state.evicted_total = state.evicted_total.saturating_add(1);
             }
-            state.audit_elapsed_micros = state
-                .audit_elapsed_micros
-                .saturating_add(record.elapsed().as_micros());
-            state.audit_records.push_back(record);
+            state.audit_elapsed_micros = state.audit_elapsed_micros.saturating_add(elapsed);
         } else {
             let mut state = self.lock();
             state.metrics.record_terminal(
@@ -1673,8 +1667,9 @@ impl QueryObserver {
             let mut state = self.lock();
             state.audit_elapsed_micros = 0;
             state.evicted_total = 0;
+            let fresh = AuditRing::new(state.audit_capacity);
             (
-                std::mem::take(&mut state.audit_records),
+                std::mem::replace(&mut state.audit_records, fresh),
                 std::mem::take(&mut state.slowest_records),
                 std::mem::take(&mut state.retention),
             )
@@ -1690,7 +1685,7 @@ impl QueryObserver {
             state.audit_elapsed_micros = 0;
             state.evicted_total = 0;
             (
-                std::mem::take(&mut state.audit_records),
+                std::mem::replace(&mut state.audit_records, AuditRing::new(capacity)),
                 std::mem::take(&mut state.slowest_records),
                 std::mem::take(&mut state.retention),
             )
@@ -1877,11 +1872,7 @@ impl QueryObserver {
 
     pub(crate) fn audit_read_snapshot(&self) -> Result<AuditReadSnapshot, ()> {
         let state = self.lock();
-        let mut records = Vec::new();
-        records
-            .try_reserve(state.audit_records.len())
-            .map_err(|_| ())?;
-        records.extend(state.audit_records.iter().cloned());
+        let records = state.audit_records.rows()?;
         let mut slowest = Vec::new();
         slowest
             .try_reserve(state.slowest_records.len())
@@ -2206,11 +2197,11 @@ mod tests {
     use atomdns_upstream_core::TransportCancellation;
 
     use super::{
-        AuditRecord, CacheStatus, FailureProvenance, INITIAL_AUDIT_RECORD_CAPACITY,
-        LocalFailureKind, MAX_NATIVE_REQUEST_ID, NativeRequestIdAllocator, QueryObserver,
-        QueryTerminalOutcome, QueryTransport, ResponseDetails, ResponseSource, ResponseState,
-        TerminalObservation, TraceId, UpstreamAttemptList, UpstreamAttemptOutcome,
-        UpstreamAttemptRecord, UpstreamAttemptTracker, UpstreamTransport,
+        AuditRecord, CacheStatus, FailureProvenance, LocalFailureKind, MAX_NATIVE_REQUEST_ID,
+        NativeRequestIdAllocator, QueryObserver, QueryTerminalOutcome, QueryTransport,
+        ResponseDetails, ResponseSource, ResponseState, TerminalObservation, TraceId,
+        UpstreamAttemptList, UpstreamAttemptOutcome, UpstreamAttemptRecord, UpstreamAttemptTracker,
+        UpstreamTransport,
     };
 
     fn observer(audit_enabled: bool, capacity: usize) -> QueryObserver {
@@ -2626,18 +2617,47 @@ mod tests {
     }
 
     #[test]
-    fn audit_ring_reserves_a_bounded_initial_capacity_only_when_enabled() {
+    fn audit_ring_chunks_fit_the_capacity_and_are_allocated_on_first_use() {
         let enabled = observer(true, 100_000);
+        assert_eq!(enabled.lock().audit_records.chunk_rows(), 1024);
+        assert_eq!(enabled.lock().audit_records.allocated_chunks(), 0);
+        assert_eq!(observer(true, 2).lock().audit_records.chunk_rows(), 2);
+    }
+
+    #[test]
+    fn audit_ring_keeps_the_newest_rows_across_chunks_and_readers() {
+        let mut retention = super::AuditRetention::default();
+        let mut record = |name: &str| {
+            retention.retain(audit_record(observation(Duration::from_micros(1)), name))
+        };
+        let names = |ring: &super::AuditRing| {
+            ring.iter()
+                .map(|row| row.qname.to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut ring = super::AuditRing::new(3);
+        for name in ["a", "b", "c", "d"] {
+            assert!(ring.reserve_one());
+            ring.push(record(name), 3);
+        }
+        assert_eq!(names(&ring), ["b", "c", "d"]);
+        let rows = ring.rows().unwrap();
+        // The reader shares the tail chunk now: the next push copies it.
+        assert!(ring.reserve_one());
+        assert!(ring.push(record("e"), 3).is_some());
+        assert_eq!(names(&ring), ["c", "d", "e"]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(&*rows[0].qname, "b");
         assert_eq!(
-            enabled.lock().audit_records.capacity(),
-            INITIAL_AUDIT_RECORD_CAPACITY
+            rows.iter().rev().map(|row| &*row.qname).collect::<Vec<_>>(),
+            ["d", "c", "b"]
         );
-
-        let small = observer(true, 2);
-        assert_eq!(small.lock().audit_records.capacity(), 2);
-
-        let disabled = observer(false, 100_000);
-        assert_eq!(disabled.lock().audit_records.capacity(), 0);
+        for name in ["f", "g", "h"] {
+            assert!(ring.reserve_one());
+            ring.push(record(name), 3);
+        }
+        assert_eq!(names(&ring), ["f", "g", "h"]);
+        assert!(ring.allocated_chunks() <= 2);
     }
 
     #[test]

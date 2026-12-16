@@ -2502,7 +2502,7 @@ fn reference_audit_record_matches(record: &RetainedAuditRecord, filter: &AuditFi
 }
 
 fn audit_logs_from_records(
-    records: Vec<Arc<RetainedAuditRecord>>,
+    records: &[&RetainedAuditRecord],
     page: usize,
     limit: usize,
 ) -> Result<AuditLogsResponse, ()> {
@@ -2568,7 +2568,7 @@ enum AuditReadFailure {
 }
 
 fn rank_items<'a, K: Ord>(
-    records: &'a [Arc<RetainedAuditRecord>],
+    records: &[&'a RetainedAuditRecord],
     key: impl Fn(&'a RetainedAuditRecord) -> Option<K>,
     mut display: impl FnMut(K) -> String,
     shutdown: &TransportCancellation,
@@ -2648,7 +2648,7 @@ impl PartialOrd for DomainRankKey<'_> {
 }
 
 fn domain_rank_response(
-    records: &[Arc<RetainedAuditRecord>],
+    records: &[&RetainedAuditRecord],
     limit: usize,
     shutdown: &TransportCancellation,
 ) -> Result<Response, AuditReadFailure> {
@@ -2685,26 +2685,23 @@ fn rank_response(
     filter: Option<AuditFilter>,
     shutdown: &TransportCancellation,
 ) -> Result<Response, AuditReadFailure> {
-    let records = match filter {
-        None => snapshot.records,
-        Some(filter) => {
-            let compiled = CompiledAuditFilter::compile(&filter);
-            let mut scratch = String::new();
-            let mut records = Vec::new();
-            records
-                .try_reserve(snapshot.records.len())
-                .map_err(|_| AuditReadFailure::Allocation)?;
-            for (index, record) in snapshot.records.into_iter().enumerate() {
-                if index % 1024 == 0 && shutdown.is_cancelled() {
-                    return Err(AuditReadFailure::Canceled);
-                }
-                if compiled.matches(&record, &mut scratch) {
-                    records.push(record);
-                }
-            }
-            records
+    let compiled = filter.as_ref().map(CompiledAuditFilter::compile);
+    let mut scratch = String::new();
+    let mut records = Vec::new();
+    records
+        .try_reserve(snapshot.records.len())
+        .map_err(|_| AuditReadFailure::Allocation)?;
+    for (index, record) in snapshot.records.iter().enumerate() {
+        if index % 1024 == 0 && shutdown.is_cancelled() {
+            return Err(AuditReadFailure::Canceled);
         }
-    };
+        if compiled
+            .as_ref()
+            .is_none_or(|compiled| compiled.matches(record, &mut scratch))
+        {
+            records.push(record);
+        }
+    }
     match kind {
         AuditReadKind::Logs { .. } => unreachable!("logs use their own projection"),
         AuditReadKind::RankDomain => domain_rank_response(&records, limit, shutdown),
@@ -2802,13 +2799,13 @@ async fn dispatch_audit_read(
             if records.try_reserve(snapshot.records.len()).is_err() {
                 return Response::error(500, "audit read failed");
             }
-            for (index, record) in snapshot.records.into_iter().enumerate() {
+            for (index, record) in snapshot.records.iter().enumerate() {
                 if index % 1024 == 0 && shutdown.is_cancelled() {
                     return Response::empty(499);
                 }
                 if compiled
                     .as_ref()
-                    .is_none_or(|compiled| compiled.matches(&record, &mut scratch))
+                    .is_none_or(|compiled| compiled.matches(record, &mut scratch))
                 {
                     records.push(record);
                 }
@@ -2816,7 +2813,7 @@ async fn dispatch_audit_read(
             if shutdown.is_cancelled() {
                 return Response::empty(499);
             }
-            match audit_logs_from_records(records, page, limit)
+            match audit_logs_from_records(&records, page, limit)
                 .ok()
                 .and_then(|logs| Response::try_json_compact(&logs).ok())
             {
@@ -4066,8 +4063,9 @@ mod tests {
             ));
         }
         let snapshot = observer.audit_read_snapshot().unwrap();
+        let rows = snapshot.records.iter().collect::<Vec<_>>();
         let names = super::rank_items(
-            &snapshot.records,
+            &rows,
             |r| Some(super::projected_query_name(r)),
             str::to_owned,
             &TransportCancellation::new(),
@@ -4081,7 +4079,7 @@ mod tests {
             [("b", 2), ("a", 1)]
         );
         let clients = super::rank_items(
-            &snapshot.records,
+            &rows,
             |r| Some(super::canonical_ip(r.client_addr().ip())),
             |ip| ip.to_string(),
             &TransportCancellation::new(),
@@ -4098,7 +4096,7 @@ mod tests {
         canceled.cancel();
         assert!(matches!(
             super::rank_items(
-                &snapshot.records,
+                &rows,
                 |r| Some(super::projected_query_name(r)),
                 str::to_owned,
                 &canceled
