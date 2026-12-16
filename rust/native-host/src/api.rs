@@ -97,13 +97,6 @@ fn audit_settings_path(root: &Path) -> PathBuf {
     root.join("webinfo").join(AUDIT_SETTINGS_FILENAME)
 }
 
-fn legacy_audit_settings_paths(root: &Path) -> [PathBuf; 2] {
-    [
-        root.join("state").join(AUDIT_SETTINGS_FILENAME),
-        root.join(AUDIT_SETTINGS_FILENAME),
-    ]
-}
-
 fn audit_settings_diagnostic(path: &Path, message: impl AsRef<str>) {
     crate::diag::warn_line!(
         "native audit settings diagnostic: {} ({})",
@@ -112,83 +105,22 @@ fn audit_settings_diagnostic(path: &Path, message: impl AsRef<str>) {
     );
 }
 
-/// Loads the canonical settings first. A present but malformed canonical file
-/// wins over legacy locations and falls back to the caller's default.
+/// The saved capacity, or `fallback` (with a diagnostic) when the settings
+/// file is missing or unreadable.
 pub(crate) fn load_audit_capacity(root: &Path, fallback: usize) -> usize {
-    let canonical = audit_settings_path(root);
-    match std::fs::read(&canonical) {
+    let path = audit_settings_path(root);
+    let error = match std::fs::read(&path) {
         Ok(bytes) => match parse_audit_capacity(&bytes) {
-            Ok(capacity) => capacity,
-            Err(error) => {
-                audit_settings_diagnostic(&canonical, format!("using default: {error}"));
-                fallback
-            }
+            Ok(capacity) => return capacity,
+            Err(error) => error,
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            for legacy in legacy_audit_settings_paths(root) {
-                match std::fs::read(&legacy) {
-                    Ok(bytes) => {
-                        let capacity = match parse_audit_capacity(&bytes) {
-                            Ok(capacity) => capacity,
-                            Err(error) => {
-                                audit_settings_diagnostic(
-                                    &legacy,
-                                    format!("using default: {error}"),
-                                );
-                                return fallback;
-                            }
-                        };
-                        if let Err(error) = migrate_legacy_settings(&canonical, &legacy, &bytes) {
-                            audit_settings_diagnostic(
-                                &legacy,
-                                format!("migration failed: {error}"),
-                            );
-                        };
-                        return capacity;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => {
-                        audit_settings_diagnostic(&legacy, format!("using default: {error}"));
-                        return fallback;
-                    }
-                }
-            }
-            audit_settings_diagnostic(&canonical, "using default: settings file is missing");
-            fallback
+            "settings file is missing".to_owned()
         }
-        Err(error) => {
-            audit_settings_diagnostic(&canonical, format!("using default: {error}"));
-            fallback
-        }
-    }
-}
-
-fn migrate_legacy_settings(canonical: &Path, legacy: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = canonical
-        .parent()
-        .ok_or_else(|| io::Error::other("canonical settings path has no parent"))?;
-    std::fs::create_dir_all(parent)?;
-    let counter = AUDIT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temporary = parent.join(format!(
-        ".{AUDIT_SETTINGS_FILENAME}.migration.{}.{}",
-        std::process::id(),
-        counter
-    ));
-    let result = (|| {
-        std::fs::write(&temporary, bytes)?;
-        std::fs::rename(&temporary, canonical)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-        return result;
-    }
-    if let Err(error) = std::fs::remove_file(legacy) {
-        audit_settings_diagnostic(
-            legacy,
-            format!("canonicalized but could not remove source: {error}"),
-        );
-    }
-    Ok(())
+        Err(error) => error.to_string(),
+    };
+    audit_settings_diagnostic(&path, format!("using default: {error}"));
+    fallback
 }
 
 fn write_audit_settings(
@@ -3923,8 +3855,8 @@ mod tests {
 
     use super::{
         AuditReadKind, QueryObserver, ResponseState, dispatch_audit_read, load_audit_capacity,
-        migrate_legacy_settings, normalized_ip, parse_audit_filter, parse_rank_limit, query_pairs,
-        query_type_name, response_code_name,
+        normalized_ip, parse_audit_filter, parse_rank_limit, query_pairs, query_type_name,
+        response_code_name,
     };
 
     #[test]
@@ -4033,60 +3965,21 @@ mod tests {
     }
 
     #[test]
-    fn canonical_settings_win_before_legacy_and_clamp_saved_values() {
-        let root = test_root("precedence");
+    fn saved_capacity_is_clamped_and_bad_or_missing_files_use_the_default() {
+        let root = test_root("capacity");
+        assert_eq!(load_audit_capacity(&root, 100_000), 100_000, "missing");
         fs::create_dir_all(root.join("webinfo")).expect("webinfo");
-        fs::create_dir_all(root.join("state")).expect("state");
-        fs::write(root.join("webinfo/audit_settings.json"), b"not-json").expect("canonical");
-        fs::write(root.join("state/audit_settings.json"), b"{\"capacity\":2}").expect("legacy");
-        assert_eq!(load_audit_capacity(&root, 100_000), 100_000);
-
-        fs::remove_file(root.join("webinfo/audit_settings.json")).expect("remove canonical");
-        assert_eq!(load_audit_capacity(&root, 100_000), 2);
-        assert!(root.join("webinfo/audit_settings.json").is_file());
-        assert!(!root.join("state/audit_settings.json").exists());
-
-        fs::write(
-            root.join("webinfo/audit_settings.json"),
-            b"{\"capacity\":999999}",
-        )
-        .expect("above-range canonical");
-        assert_eq!(load_audit_capacity(&root, 100_000), 400_000);
-
-        fs::remove_file(root.join("webinfo/audit_settings.json")).expect("remove canonical");
-        fs::write(root.join("audit_settings.json"), b"{\"capacity\":3}")
-            .expect("root-level legacy");
-        assert_eq!(load_audit_capacity(&root, 100_000), 3);
-        assert!(root.join("webinfo/audit_settings.json").is_file());
-        assert!(!root.join("audit_settings.json").exists());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn null_or_missing_capacity_is_zero_and_failed_migration_keeps_source() {
-        let root = test_root("migration");
-        fs::create_dir_all(root.join("webinfo")).expect("webinfo");
-        fs::write(root.join("webinfo/audit_settings.json"), b"{}").expect("missing capacity");
-        assert_eq!(load_audit_capacity(&root, 100_000), 0);
-        fs::write(
-            root.join("webinfo/audit_settings.json"),
-            b"{\"capacity\":null}",
-        )
-        .expect("null capacity");
-        assert_eq!(load_audit_capacity(&root, 100_000), 0);
-
-        fs::remove_file(root.join("webinfo/audit_settings.json")).expect("remove canonical");
-        fs::create_dir(root.join("webinfo/audit_settings.json")).expect("blocking target");
-        fs::create_dir_all(root.join("state")).expect("state");
-        let legacy = root.join("state/audit_settings.json");
-        let bytes = b"{\"capacity\":7}";
-        fs::write(&legacy, bytes).expect("legacy");
-        migrate_legacy_settings(&root.join("webinfo/audit_settings.json"), &legacy, bytes)
-            .expect_err("blocked migration");
-        assert!(legacy.is_file());
-        fs::remove_dir(root.join("webinfo/audit_settings.json")).expect("remove blocking target");
-        assert_eq!(load_audit_capacity(&root, 100_000), 7);
-        assert!(!legacy.exists());
+        let path = root.join("webinfo/audit_settings.json");
+        for (bytes, expected) in [
+            (&b"not-json"[..], 100_000),
+            (b"{\"capacity\":2}", 2),
+            (b"{\"capacity\":999999}", 400_000),
+            (b"{}", 0),
+            (b"{\"capacity\":null}", 0),
+        ] {
+            fs::write(&path, bytes).expect("settings");
+            assert_eq!(load_audit_capacity(&root, 100_000), expected);
+        }
         let _ = fs::remove_dir_all(root);
     }
 

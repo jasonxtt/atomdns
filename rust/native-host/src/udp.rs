@@ -10,15 +10,9 @@ use atomdns_upstream_core::TransportCancellation;
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
 
-#[cfg(test)]
-use crate::assembly::HostOptions;
 use crate::assembly::{ForwardCatalog, HostAssembly};
 use crate::cache::CacheCatalog;
-#[cfg(test)]
-use crate::config::CompiledConfig;
 use crate::config::ListenerKind;
-#[cfg(test)]
-use crate::execution::execute_request;
 use crate::execution::{
     ExecutionRequest, ExecutionResult, RootEnv, RootRun, SuspendedRoot, SyncStop,
 };
@@ -51,20 +45,6 @@ pub struct UdpServer {
     control: crate::runtime_snapshot::RuntimeControl,
     listener_tag: String,
     listener_addr: SocketAddr,
-    #[cfg(test)]
-    mode: DispatchMode,
-}
-
-/// Test seam: how the receive loop hands a datagram over.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DispatchMode {
-    /// The product path: handled in the receive loop, moved to a task only
-    /// when it has to wait.
-    Inline,
-    /// Every datagram in its own task from the start (the path before the
-    /// inline handling), for comparing the two.
-    Legacy,
 }
 
 impl Drop for UdpServer {
@@ -102,17 +82,9 @@ impl UdpServer {
             control: assembly.control(),
             listener_tag: declared.tag.clone(),
             listener_addr: declared.listen,
-            #[cfg(test)]
-            mode: DispatchMode::Inline,
         };
         server.publish_receive_buffer();
         Ok(server)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_mode(mut self, mode: DispatchMode) -> Self {
-        self.mode = mode;
-        self
     }
 
     /// Makes the receive buffer the kernel granted visible to the health endpoint.
@@ -138,8 +110,6 @@ impl UdpServer {
             control,
             listener_tag: declared.tag.clone(),
             listener_addr: declared.listen,
-            #[cfg(test)]
-            mode: DispatchMode::Inline,
         };
         server.publish_receive_buffer();
         Ok(server)
@@ -189,11 +159,6 @@ impl UdpServer {
                 received = self.socket.recv_from(&mut packet) => {
                     match received {
                         Ok((length, peer)) => {
-                            #[cfg(test)]
-                            if self.mode == DispatchMode::Legacy {
-                                self.spawn_legacy(&mut tasks, &packet[..length], peer, &shutdown);
-                                continue;
-                            }
                             // A panic while handling one datagram ends the
                             // listener exactly as a panicking request task does.
                             let handled = self.handle_caught(&mut tasks, &packet[..length], peer, &shutdown);
@@ -468,48 +433,6 @@ impl UdpServer {
             }
         }
     }
-
-    #[cfg(test)]
-    fn spawn_legacy(
-        &self,
-        tasks: &mut JoinSet<()>,
-        packet: &[u8],
-        peer: SocketAddr,
-        shutdown: &TransportCancellation,
-    ) {
-        let raw = packet.to_vec();
-        let socket = Arc::clone(&self.socket);
-        let Some(admission) =
-            self.control
-                .capture(&self.listener_tag, ListenerKind::Udp, self.listener_addr)
-        else {
-            return;
-        };
-        let config = admission.snapshot.config.clone();
-        let forwards = admission.snapshot.forwards.clone();
-        let cache = admission.snapshot.cache.clone();
-        let observer = Arc::clone(&self.observer);
-        let mut options = admission.options.clone();
-        options.admission_deadline = Some(Instant::now() + options.request_deadline);
-        let request_shutdown = shutdown.child_token();
-        let enable_audit = admission.enable_audit;
-        tasks.spawn_local(async move {
-            process_request(RequestTask {
-                socket,
-                config,
-                forwards,
-                cache,
-                observer,
-                options,
-                raw,
-                peer,
-                request_shutdown,
-                enable_audit,
-                _admission: admission,
-            })
-            .await;
-        });
-    }
 }
 
 #[cfg(test)]
@@ -744,151 +667,6 @@ fn try_send(
     }
 }
 
-#[cfg(test)]
-struct RequestTask {
-    socket: Arc<UdpSocket>,
-    config: Rc<CompiledConfig>,
-    forwards: Rc<ForwardCatalog>,
-    cache: Rc<CacheCatalog>,
-    observer: Arc<QueryObserver>,
-    options: HostOptions,
-    raw: Vec<u8>,
-    peer: SocketAddr,
-    request_shutdown: TransportCancellation,
-    enable_audit: bool,
-    _admission: crate::runtime_snapshot::AdmittedSnapshot,
-}
-
-#[cfg(test)]
-async fn process_request(task: RequestTask) {
-    let RequestTask {
-        socket,
-        config,
-        forwards,
-        cache,
-        observer,
-        options,
-        raw,
-        peer,
-        request_shutdown,
-        enable_audit,
-        _admission,
-    } = task;
-    let (header, question) = match atomdns_dns_core::parse_query(&raw) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            // Malformed or unsupported input is isolated to this datagram. It is
-            // answered with a header-only FORMERR/NOTIMP when it carries an ID
-            // and is not itself a response, so clients do not wait for a timeout.
-            observer.record_malformed();
-            if let Some(reply) = atomdns_dns_core::query_error_reply(&raw, error) {
-                let _ = send_with_control(&request_shutdown, socket.send_to(&reply, peer)).await;
-            }
-            return;
-        }
-    };
-
-    // A dual-stack wildcard socket reports IPv4 peers as IPv4-mapped IPv6;
-    // audit and client matching see the plain IPv4 address.
-    let client_addr = crate::bind::canonical_peer(peer);
-    let mut admitted = match observer.try_admit_on_listener(
-        enable_audit,
-        client_addr,
-        QueryTransport::Udp,
-        &question,
-        request_shutdown.clone(),
-    ) {
-        Ok(admitted) => admitted,
-        Err(error) => {
-            crate::diag::error_line!("native query admission failed: {error}");
-            return;
-        }
-    };
-    let udp_limit = crate::udp_response::payload_limit(&raw);
-    let capture_audit_details = admitted.execution_checkpoint().capture_audit_details();
-    let mut execution = execute_request(
-        ExecutionRequest {
-            client: atomdns_sequence_core::ClientContext::from_peer(
-                client_addr.ip(),
-                atomdns_sequence_core::ClientTransport::Udp,
-            ),
-            config: &config,
-            cache: &cache,
-            options: &options,
-            raw: &raw,
-            header,
-            question,
-        },
-        &forwards,
-        request_shutdown.clone(),
-        admitted.execution_checkpoint(),
-    )
-    .await;
-    let response_formed = matches!(
-        &execution.response,
-        crate::observer::ResponseState::Dns { .. }
-    );
-    let mut framed_response = None;
-    let terminal = if request_shutdown.is_cancelled() {
-        Some(QueryTerminalOutcome::Canceled)
-    } else if !response_formed {
-        Some(QueryTerminalOutcome::NoResponse)
-    } else {
-        match crate::udp_response::prepare_response(
-            std::mem::take(&mut execution.response_wire),
-            udp_limit,
-            &raw,
-        ) {
-            Ok((framed, records_removed)) => {
-                if records_removed && capture_audit_details {
-                    execution.response_details =
-                        crate::execution::observe_and_diagnose_wire(&framed).1;
-                }
-                framed_response = Some(framed);
-                None
-            }
-            Err(_) => {
-                execution.failure_provenance =
-                    Some(crate::observer::FailureProvenance::LocalFailure(
-                        crate::observer::LocalFailureKind::ResponseConstruction,
-                    ));
-                Some(QueryTerminalOutcome::SendFailed)
-            }
-        }
-    };
-    admitted.capture_execution(TerminalObservation {
-        outcome: terminal.unwrap_or(QueryTerminalOutcome::NoResponse),
-        response: execution.response,
-        response_details: execution.response_details,
-        cache_status: execution.cache_status,
-        final_sequence: execution.final_sequence,
-        matched_group: execution.matched_group,
-        domain_set: execution.domain_set,
-        effective_tag: execution.effective_tag,
-        matched_rule_source: execution.matched_rule_source,
-        final_upstream: execution.final_upstream,
-        upstream_targets: execution.upstream_targets,
-        selected_upstream: execution.selected_upstream,
-        upstream_attempts: execution.upstream_attempts,
-        upstream_diagnostics: execution.upstream_diagnostics,
-        failure_provenance: execution.failure_provenance,
-        elapsed: std::time::Duration::ZERO,
-    });
-    let terminal = match terminal {
-        Some(outcome) => outcome,
-        None => {
-            send_response(
-                socket,
-                framed_response.expect("response is framed before the send await"),
-                peer,
-                request_shutdown,
-            )
-            .await
-        }
-    };
-    admitted.finish(terminal);
-}
-
 async fn send_response(
     socket: Arc<UdpSocket>,
     response: Vec<u8>,
@@ -1111,9 +889,12 @@ mod tests {
                 finish_server(&host.forwards_handle(), &mut tasks, &mut task_error, None).await;
             assert!(matches!(result, Err(super::UdpServerError::Task(_))));
             assert!(tasks.is_empty());
-            assert!(host.forward()
+            assert!(
+                host.forward()
                     .expect("primary forward")
-                    .upstream().is_closed());
+                    .upstream()
+                    .is_closed()
+            );
         });
     }
 
@@ -1304,7 +1085,7 @@ mod tests {
 
     // ---- the inline receive path against the task-per-datagram path ----
 
-    use super::{DispatchMode, INJECTED_SENDS, PANIC_NEXT, YIELDS};
+    use super::{INJECTED_SENDS, PANIC_NEXT, YIELDS};
     use crate::assembly::HostOptions;
     use crate::cache::CacheTestClock;
     use crate::observer::TraceId;
@@ -1434,7 +1215,6 @@ mod tests {
     }
 
     fn run_twin(
-        mode: DispatchMode,
         upstream: &std::net::UdpSocket,
         client: &std::net::UdpSocket,
         rules: &std::path::Path,
@@ -1457,8 +1237,7 @@ mod tests {
             let server =
                 super::UdpServer::bind(&assembly, "127.0.0.1:0".parse().expect("listen address"))
                     .await
-                    .expect("UDP listener")
-                    .with_mode(mode);
+                    .expect("UDP listener");
             let server_addr = server.local_addr().expect("bound listener");
             let shutdown = TransportCancellation::new();
             let mut server_task = Some(tokio::task::spawn_local(server.serve(shutdown.clone())));
@@ -1515,9 +1294,7 @@ mod tests {
                         }
                     }
                     TwinStep::InjectSend(kind) => {
-                        if mode != DispatchMode::Legacy {
-                            INJECTED_SENDS.with(|sends| sends.borrow_mut().push_back(kind));
-                        }
+                        INJECTED_SENDS.with(|sends| sends.borrow_mut().push_back(kind));
                     }
                     TwinStep::Shutdown => {
                         shutdown.cancel();
@@ -1573,26 +1350,8 @@ mod tests {
             }
         }
 
-        /// Runs the same steps on the inline path and on the
-        /// task-per-datagram path (plus per-datagram inline on Linux) and
-        /// returns the inline output after checking that all are identical.
         fn run(&self, steps: impl Fn() -> Vec<TwinStep>) -> TwinOutput {
-            let inline = run_twin(
-                DispatchMode::Inline,
-                &self.upstream,
-                &self.client,
-                &self.rules,
-                steps(),
-            );
-            let legacy = run_twin(
-                DispatchMode::Legacy,
-                &self.upstream,
-                &self.client,
-                &self.rules,
-                steps(),
-            );
-            assert_eq!(inline, legacy, "inline and task-per-datagram paths differ");
-            inline
+            run_twin(&self.upstream, &self.client, &self.rules, steps())
         }
     }
 
@@ -1667,7 +1426,6 @@ mod tests {
     fn a_failed_inline_send_is_recorded_as_send_failed() {
         let twins = Twins::new("send-failed");
         let output = run_twin(
-            DispatchMode::Inline,
             &twins.upstream,
             &twins.client,
             &twins.rules,
@@ -1754,25 +1512,20 @@ mod tests {
                 }
                 other => panic!("unexpected listener result {other:?}"),
             }
-            assert!(assembly
-                    .forward()
-                    .expect("forward")
-                    .upstream().is_closed());
+            assert!(assembly.forward().expect("forward").upstream().is_closed());
         });
     }
 
     #[test]
     fn the_receive_loop_yields_after_each_burst_of_inline_datagrams() {
         let twins = Twins::new("yield");
-        for (mode, expected) in [(DispatchMode::Inline, 2), (DispatchMode::Legacy, 0)] {
-            YIELDS.with(|count| count.set(0));
-            let steps = (0..64)
-                .map(|id| TwinStep::Query(header_only_query(id)))
-                .collect();
-            let output = run_twin(mode, &twins.upstream, &twins.client, &twins.rules, steps);
-            assert!(output.metrics.contains("malformed_total: 64"));
-            assert_eq!(YIELDS.with(Cell::get), expected, "{mode:?}");
-        }
+        YIELDS.with(|count| count.set(0));
+        let steps = (0..64)
+            .map(|id| TwinStep::Query(header_only_query(id)))
+            .collect();
+        let output = run_twin(&twins.upstream, &twins.client, &twins.rules, steps);
+        assert!(output.metrics.contains("malformed_total: 64"));
+        assert_eq!(YIELDS.with(Cell::get), 2);
     }
 
     #[test]
