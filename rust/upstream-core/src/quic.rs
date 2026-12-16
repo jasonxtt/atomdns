@@ -199,7 +199,9 @@ impl Client {
             .recv_response()
             .await
             .map_err(|_| UpstreamError::Io(SideEffectState::Sent))?;
-        if response.status() != hyper::StatusCode::OK {
+        if response.status() != hyper::StatusCode::OK
+            || !crate::doh::dns_message(response.headers())
+        {
             return Err(UpstreamError::MalformedResponse);
         }
         let mut body = Vec::new();

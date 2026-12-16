@@ -190,7 +190,7 @@ impl Client {
                 (response, Some(s))
             }
         };
-        if response.status() != hyper::StatusCode::OK {
+        if response.status() != hyper::StatusCode::OK || !dns_message(response.headers()) {
             return Err(UpstreamError::MalformedResponse);
         }
         let body = Limited::new(response.into_body(), MAX_BODY)
@@ -209,4 +209,23 @@ impl Client {
         }
         Ok(body.to_vec())
     }
+}
+
+/// An RFC 8484 answer: media type `application/dns-message` (any case, with
+/// or without parameters) and no content coding other than `identity`.
+pub(crate) fn dns_message(headers: &hyper::HeaderMap) -> bool {
+    let media = headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/dns-message"));
+    let identity = headers
+        .get_all(hyper::header::CONTENT_ENCODING)
+        .iter()
+        .all(|value| {
+            value
+                .to_str()
+                .is_ok_and(|value| value.trim().eq_ignore_ascii_case("identity"))
+        });
+    media && identity
 }

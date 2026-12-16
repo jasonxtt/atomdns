@@ -438,7 +438,10 @@ fn tls_fixture(alpn: &[u8]) -> (rustls::RootCertStore, Arc<rustls::ServerConfig>
     let issuer = Issuer::from_params(&root_params, &root_key);
     let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut leaf_params = CertificateParams::default();
-    leaf_params.subject_alt_names = vec![SanType::IpAddress([127, 0, 0, 1].into())];
+    leaf_params.subject_alt_names = vec![
+        SanType::IpAddress([127, 0, 0, 1].into()),
+        SanType::DnsName("dns.example".try_into().unwrap()),
+    ];
     leaf_params.not_before = date_time_ymd(2024, 1, 1);
     leaf_params.not_after = date_time_ymd(2036, 1, 1);
     let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
@@ -744,4 +747,415 @@ fn single_family_bootstrap_asks_only_for_its_family() {
         assert_eq!(*seen.lock().unwrap(), vec![28]);
     });
     stop.store(true, Ordering::SeqCst);
+}
+
+// ------------------------------------------------------------------ protocol edges
+
+/// A UDP server that sends every datagram `respond` returns for a query.
+fn udp_server_multi(
+    respond: impl Fn(&[u8]) -> Vec<Vec<u8>> + Send + 'static,
+) -> (SocketAddr, Arc<AtomicBool>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let address = socket.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while !flag.load(Ordering::SeqCst) {
+            if let Ok((n, peer)) = socket.recv_from(&mut buf) {
+                for reply in respond(&buf[..n]) {
+                    let _ = socket.send_to(&reply, peer);
+                }
+            }
+        }
+    });
+    (address, stop)
+}
+
+#[test]
+fn udp_ignores_a_datagram_with_another_id_until_its_own_arrives() {
+    let (address, stop) = udp_server_multi(|q| {
+        let mut other = answer(q, 9, false);
+        other[1] ^= 1;
+        vec![other, answer(q, 3, false)]
+    });
+    run(async {
+        let upstream = Upstream::udp(address);
+        let cancel = TransportCancellation::new();
+        let response = upstream
+            .exchange(&query(2, "id.example"), deadline(1000), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(last_octet(response.wire()), 3);
+    });
+    stop.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn udp_datagram_with_its_id_that_is_not_a_response_is_malformed() {
+    let (address, stop) = udp_server_multi(|q| vec![q.to_vec()]);
+    run(async {
+        let upstream = Upstream::udp(address);
+        let cancel = TransportCancellation::new();
+        let error = upstream
+            .exchange(&query(3, "echo.example"), deadline(1000), &cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, UpstreamError::MalformedResponse), "{error}");
+    });
+    stop.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn udp_answer_larger_than_4_kib_is_not_truncated() {
+    let (address, stop) = udp_server_multi(|q| {
+        let mut reply = answer(q, 1, false);
+        reply.resize(reply.len() + 9000, 0);
+        vec![reply]
+    });
+    run(async {
+        let upstream = Upstream::udp(address);
+        let cancel = TransportCancellation::new();
+        let response = upstream
+            .exchange(&query(4, "large.example"), deadline(1000), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            response.wire().len(),
+            query(4, "large.example").len() + 16 + 9000
+        );
+    });
+    stop.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn concurrent_udp_queries_each_get_their_own_answer() {
+    // The answer's last octet is the number in the query name (qNN.example).
+    let (address, stop) = udp_server_multi(|q| {
+        let n = (q[14] - b'0') * 10 + (q[15] - b'0');
+        vec![answer(q, n, false)]
+    });
+    run(async {
+        let upstream = std::rc::Rc::new(Upstream::udp(address));
+        let mut tasks = Vec::new();
+        for n in 0..40u8 {
+            let upstream = std::rc::Rc::clone(&upstream);
+            tasks.push(tokio::task::spawn_local(async move {
+                let cancel = TransportCancellation::new();
+                let response = upstream
+                    .exchange(
+                        &query(7, &format!("q{n:02}.example")),
+                        deadline(2000),
+                        &cancel,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.request_id(), 7);
+                assert_eq!(last_octet(response.wire()), n);
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+    });
+    stop.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn invalid_queries_fail_before_io_and_waits_report_that_the_query_was_sent() {
+    let (address, stop) = udp_server_multi(|_| Vec::new());
+    run(async {
+        let upstream = Upstream::udp(address);
+        let cancel = TransportCancellation::new();
+        let short = upstream.exchange(&[0; 11], deadline(1000), &cancel).await;
+        assert!(matches!(short, Err(UpstreamError::InvalidRequest(_))));
+        let huge = upstream
+            .exchange(&vec![0; 65_536], deadline(1000), &cancel)
+            .await;
+        assert!(matches!(huge, Err(UpstreamError::InvalidRequest(_))));
+
+        let error = upstream
+            .exchange(&query(1, "slow.example"), deadline(100), &cancel)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                UpstreamError::DeadlineExceeded(atomdns_upstream_core::SideEffectState::Sent)
+            ),
+            "{error:?}"
+        );
+
+        let cancel = TransportCancellation::new();
+        let q = query(2, "slow.example");
+        let (result, ()) = tokio::join!(upstream.exchange(&q, deadline(2000), &cancel), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.cancel();
+        });
+        assert!(
+            matches!(
+                result,
+                Err(UpstreamError::Cancelled(
+                    atomdns_upstream_core::SideEffectState::Sent
+                ))
+            ),
+            "{result:?}"
+        );
+    });
+    stop.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn tcp_refused_connect_is_a_connect_error_and_a_fragmented_answer_is_reassembled() {
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_nodelay(true).unwrap();
+        let q = read_frame(&mut stream).unwrap();
+        let reply = answer(&q, 6, false);
+        let mut out = u16::try_from(reply.len()).unwrap().to_be_bytes().to_vec();
+        out.extend_from_slice(&reply);
+        for byte in out {
+            stream.write_all(&[byte]).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = read_frame(&mut stream);
+    });
+    run(async {
+        let cancel = TransportCancellation::new();
+        let refused = Upstream::new(config(Protocol::Tcp, closed)).unwrap();
+        let error = refused
+            .exchange(&query(1, "refused.example"), deadline(1000), &cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, UpstreamError::Connect), "{error}");
+
+        let upstream = Upstream::new(config(Protocol::Tcp, address)).unwrap();
+        let response = upstream
+            .exchange(&query(5, "slow.example"), deadline(2000), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(response.request_id(), 5);
+        assert_eq!(last_octet(response.wire()), 6);
+    });
+}
+
+/// A DNS-over-TLS server thread answering every query on every connection.
+fn dot_server(server: Arc<rustls::ServerConfig>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || {
+                let connection = rustls::ServerConnection::new(server).unwrap();
+                let mut tls = rustls::StreamOwned::new(connection, stream);
+                while let Some(q) = read_frame(&mut tls) {
+                    write_frame(&mut tls, &answer(&q, 8, false));
+                }
+            });
+        }
+    });
+    address
+}
+
+#[test]
+fn dot_verifies_the_certificate_against_the_service_name_unless_told_not_to() {
+    let (roots, server) = tls_fixture(b"dot");
+    let (other_roots, _) = tls_fixture(b"dot");
+    let address = dot_server(server);
+    run(async {
+        let cancel = TransportCancellation::new();
+        let exchange = |host: &str, roots: &rustls::RootCertStore, insecure: bool| {
+            let mut settings = config(Protocol::Tls, address);
+            settings.host = host.into();
+            settings.roots = Some(Arc::new(roots.clone()));
+            settings.insecure_skip_verify = insecure;
+            Upstream::new(settings).unwrap()
+        };
+        for (host, roots, insecure, ok) in [
+            ("dns.example", &roots, false, true),
+            ("127.0.0.1", &roots, false, true),
+            ("other.example", &roots, false, false),
+            ("dns.example", &other_roots, false, false),
+            ("dns.example", &other_roots, true, true),
+        ] {
+            let result = exchange(host, roots, insecure)
+                .exchange(&query(1, "tls.example"), deadline(2000), &cancel)
+                .await;
+            match (ok, result) {
+                (true, Ok(response)) => assert_eq!(last_octet(response.wire()), 8),
+                (false, Err(UpstreamError::Connect)) => {}
+                (ok, result) => {
+                    panic!("{host} insecure={insecure}: expected ok={ok}, got {result:?}")
+                }
+            }
+        }
+    });
+}
+
+/// A `DoH` server over TLS speaking HTTP/1.1, one request per connection.
+/// `respond` gets the request head and the decoded DNS query and returns the
+/// raw HTTP response. Returns the address and the request heads it saw.
+fn doh_server(
+    server: Arc<rustls::ServerConfig>,
+    respond: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+) -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    use base64::Engine as _;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&heads);
+    let respond = Arc::new(respond);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let (server, seen, respond) =
+                (Arc::clone(&server), Arc::clone(&seen), Arc::clone(&respond));
+            std::thread::spawn(move || {
+                let connection = rustls::ServerConnection::new(server).unwrap();
+                let mut tls = rustls::StreamOwned::new(connection, stream);
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if tls.read(&mut byte).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8(head).unwrap();
+                let target = head.split_whitespace().nth(1).unwrap().to_owned();
+                let encoded = target
+                    .split("dns=")
+                    .nth(1)
+                    .unwrap()
+                    .split('&')
+                    .next()
+                    .unwrap();
+                let dns = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(encoded)
+                    .unwrap();
+                seen.lock().unwrap().push(head);
+                let _ = tls.write_all(&respond(&dns));
+                let _ = tls.flush();
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            });
+        }
+    });
+    (address, heads)
+}
+
+fn http(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn doh(address: SocketAddr, roots: &rustls::RootCertStore) -> Upstream {
+    let mut settings = config(Protocol::Https, address);
+    settings.host = "dns.example".into();
+    settings.roots = Some(Arc::new(roots.clone()));
+    Upstream::new(settings).unwrap()
+}
+
+#[test]
+fn doh_sends_a_get_with_id_zero_to_the_service_authority_and_restores_the_id() {
+    let (roots, server) = tls_fixture(b"http/1.1");
+    let (address, heads) = doh_server(server, |dns| {
+        assert_eq!(&dns[..2], &[0, 0], "DoH queries carry ID 0");
+        http(
+            "200 OK",
+            "Content-Type: Application/DNS-Message; charset=binary\r\n",
+            &answer(dns, 2, false),
+        )
+    });
+    run(async {
+        let cancel = TransportCancellation::new();
+        let response = doh(address, &roots)
+            .exchange(&query(0x4242, "doh.example"), deadline(3000), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(response.request_id(), 0x4242);
+        assert_eq!(&response.wire()[..2], &[0x42, 0x42]);
+        assert_eq!(last_octet(response.wire()), 2);
+    });
+    let heads = heads.lock().unwrap();
+    let head = heads[0].to_ascii_lowercase();
+    assert!(head.starts_with("get /dns-query?dns="), "{head}");
+    assert!(
+        head.contains(&format!("host: dns.example:{}\r\n", address.port())),
+        "{head}"
+    );
+    assert!(head.contains("accept: application/dns-message"), "{head}");
+    assert!(
+        !head.contains("content-length"),
+        "a GET has no body: {head}"
+    );
+}
+
+#[test]
+fn doh_rejects_non_200_redirects_wrong_media_types_codings_and_oversized_bodies() {
+    let (roots, server) = tls_fixture(b"http/1.1");
+    let case = Arc::new(AtomicUsize::new(0));
+    let which = Arc::clone(&case);
+    let (address, heads) = doh_server(server, move |dns| {
+        let ok = answer(dns, 2, false);
+        match which.load(Ordering::SeqCst) {
+            0 => http(
+                "503 Service Unavailable",
+                "Content-Type: application/dns-message\r\n",
+                &ok,
+            ),
+            1 => http(
+                "301 Moved Permanently",
+                "Location: https://dns.example/elsewhere\r\n",
+                b"",
+            ),
+            2 => http("200 OK", "Content-Type: text/plain\r\n", &ok),
+            3 => http("200 OK", "", &ok),
+            4 => http(
+                "200 OK",
+                "Content-Type: application/dns-message\r\nContent-Encoding: gzip\r\n",
+                &ok,
+            ),
+            _ => {
+                let mut big = ok;
+                big.resize(70_000, 0);
+                http("200 OK", "Content-Type: application/dns-message\r\n", &big)
+            }
+        }
+    });
+    run(async {
+        let cancel = TransportCancellation::new();
+        for index in 0..6 {
+            case.store(index, Ordering::SeqCst);
+            let error = doh(address, &roots)
+                .exchange(&query(1, "doh.example"), deadline(3000), &cancel)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, UpstreamError::MalformedResponse),
+                "case {index}: {error:?}"
+            );
+        }
+    });
+    assert_eq!(
+        heads.lock().unwrap().len(),
+        6,
+        "the redirect was not followed"
+    );
 }
