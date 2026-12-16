@@ -280,27 +280,119 @@ fn a_burst_to_a_silent_upstream_that_gets_no_more_queries_fails_before_its_deadl
     let (address, stop) = udp_server(|_, _| None);
     run(async {
         let upstream = std::rc::Rc::new(Upstream::udp(address));
-        let started = Instant::now();
-        let waiting: Vec<_> = (0..8)
-            .map(|index| {
-                let upstream = std::rc::Rc::clone(&upstream);
-                tokio::task::spawn_local(async move {
-                    let cancel = TransportCancellation::new();
-                    let result = upstream
-                        .exchange(&query(index, "burst.example"), deadline(5000), &cancel)
-                        .await;
-                    (result.unwrap_err(), started.elapsed())
-                })
-            })
-            .collect();
-        for task in waiting {
-            let (error, elapsed) = task.await.unwrap();
+        for (error, elapsed) in burst(&upstream).await {
             assert!(!error.is_timeout(), "{error}");
             assert!(elapsed < Duration::from_millis(3600), "{elapsed:?}");
         }
         assert!(upstream.is_down());
     });
     stop.store(true, Ordering::SeqCst);
+}
+
+/// A TCP (or, with `tls`, TLS) server that accepts and reads but never answers.
+fn silent_stream_server(tls: Option<Arc<rustls::ServerConfig>>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let tls = tls.clone();
+            std::thread::spawn(move || {
+                let mut sink = [0u8; 4096];
+                if let Some(server) = tls {
+                    let connection = rustls::ServerConnection::new(server).unwrap();
+                    let mut tls = rustls::StreamOwned::new(connection, stream);
+                    while tls.read(&mut sink).is_ok_and(|n| n > 0) {}
+                } else {
+                    let mut stream = stream;
+                    while stream.read(&mut sink).is_ok_and(|n| n > 0) {}
+                }
+            });
+        }
+    });
+    address
+}
+
+/// Sends eight queries at once with a 5 s deadline and returns each outcome
+/// with the time it took.
+async fn burst(upstream: &std::rc::Rc<Upstream>) -> Vec<(UpstreamError, Duration)> {
+    let started = Instant::now();
+    let waiting: Vec<_> = (0..8)
+        .map(|index| {
+            let upstream = std::rc::Rc::clone(upstream);
+            tokio::task::spawn_local(async move {
+                let cancel = TransportCancellation::new();
+                let result = upstream
+                    .exchange(&query(index, "burst.example"), deadline(5000), &cancel)
+                    .await;
+                (result.unwrap_err(), started.elapsed())
+            })
+        })
+        .collect();
+    let mut outcomes = Vec::new();
+    for task in waiting {
+        outcomes.push(task.await.unwrap());
+    }
+    outcomes
+}
+
+#[test]
+fn a_burst_to_a_silent_tcp_or_doh_upstream_fails_before_its_deadline() {
+    let tcp = silent_stream_server(None);
+    let (roots, server) = tls_fixture(b"http/1.1");
+    let https = silent_stream_server(Some(server));
+    run(async {
+        for upstream in [
+            Upstream::new(config(Protocol::Tcp, tcp)).unwrap(),
+            doh(https, &roots),
+        ] {
+            let upstream = std::rc::Rc::new(upstream);
+            for (error, elapsed) in burst(&upstream).await {
+                assert!(!error.is_timeout(), "{error}");
+                assert!(elapsed < Duration::from_millis(3600), "{elapsed:?}");
+            }
+            assert!(upstream.is_down());
+        }
+    });
+}
+
+#[test]
+fn queries_their_callers_gave_up_on_do_not_count_against_a_tcp_upstream() {
+    let address = silent_stream_server(None);
+    run(async {
+        let upstream = std::rc::Rc::new(Upstream::new(config(Protocol::Tcp, address)).unwrap());
+        let cancel = TransportCancellation::new();
+        let abandoned: Vec<_> = (0..8)
+            .map(|index| {
+                let (upstream, cancel) = (std::rc::Rc::clone(&upstream), cancel.clone());
+                tokio::task::spawn_local(async move {
+                    upstream
+                        .exchange(&query(index, "race.example"), deadline(5000), &cancel)
+                        .await
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        cancel.cancel();
+        for task in abandoned {
+            let result = task.await.unwrap();
+            assert!(
+                matches!(result, Err(UpstreamError::Cancelled(_))),
+                "{result:?}"
+            );
+        }
+        // One silent query alone never makes four.
+        let error = upstream
+            .exchange(
+                &query(9, "alone.example"),
+                deadline(3000),
+                &TransportCancellation::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.is_timeout(), "{error}");
+        assert!(!upstream.is_down());
+    });
 }
 
 /// Marks `upstream` down with timed-out queries (4 over more than 1.5 s) and

@@ -18,6 +18,11 @@
 //! noticed within about a second.
 //! Answers that arrive after the caller gave up (a lost race) still count, so a
 //! slower but healthy upstream is never mistaken for a dead one.
+//! A query counts as unanswered once it has waited a second (UDP: five round
+//! trips, at least a second); queries still waiting keep re-checking, so a
+//! burst followed by no further traffic is noticed too, and once the upstream
+//! is down they fail at once. A TCP, DoT, DoH or QUIC query whose caller gave
+//! up stops counting, since its late answer could not be seen.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::pedantic)]
@@ -334,6 +339,19 @@ impl Health {
         }
     }
 
+    /// A query counted as unanswered was given up by its caller: it no longer
+    /// counts (unless the upstream already went down).
+    fn retract(&self) {
+        if self.next_probe.get().is_some() {
+            return;
+        }
+        let n = self.unanswered.get().saturating_sub(1);
+        self.unanswered.set(n);
+        if n == 0 {
+            self.first_unanswered.set(None);
+        }
+    }
+
     fn available(&self, now: Instant) -> bool {
         self.next_probe.get().is_none_or(|at| now >= at)
     }
@@ -350,6 +368,43 @@ impl Health {
 
     fn is_down(&self) -> bool {
         self.next_probe.get().is_some()
+    }
+}
+
+/// How long a TCP, DoT, DoH or QUIC exchange may wait before it counts as
+/// unanswered (UDP's shortest silence).
+const SILENCE: Duration = Duration::from_secs(1);
+/// How often an exchange that counts as unanswered checks whether its
+/// upstream went down meanwhile.
+const SILENT_CHECK: Duration = Duration::from_millis(200);
+
+/// Runs a TCP, DoT, DoH or QUIC exchange, which (unlike UDP) has no pool-wide
+/// sweep: once it has waited [`SILENCE`] it counts as unanswered, and while it
+/// keeps waiting it re-checks the silence, so a burst to an upstream that then
+/// gets no more queries still marks it down. Once the upstream is down the
+/// exchange fails at once instead of at its deadline. Returns whether it was
+/// counted. `start` makes the exchange's future here, so it is not stored twice.
+async fn watch<T, F: std::future::Future<Output = Result<T, UpstreamError>>>(
+    health: &Health,
+    start: impl FnOnce() -> F,
+) -> (Result<T, UpstreamError>, bool) {
+    let work = start();
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        result = &mut work => return (result, false),
+        () = tokio::time::sleep(SILENCE) => {}
+    }
+    health.failed();
+    loop {
+        if health.is_down() {
+            return (Err(UpstreamError::Io(SideEffectState::MaybeSent)), true);
+        }
+        tokio::select! {
+            biased;
+            result = &mut work => return (result, true),
+            () = tokio::time::sleep(SILENT_CHECK) => health.still_silent(Instant::now()),
+        }
     }
 }
 
@@ -502,23 +557,34 @@ impl Upstream {
                 return Err(error);
             }
         };
-        let result = match &*engine {
-            Engine::Udp(udp, tcp) => match udp.exchange(query, deadline, cancel).await {
-                Ok(response) if response.truncated() => tcp.exchange(query, deadline, cancel).await,
-                other => other,
-            },
-            Engine::Stream(pool) => pool.exchange(query, deadline, cancel).await,
-            Engine::Doh(client) => client.exchange(query, deadline, cancel).await,
-            Engine::Quic(client) => client.exchange(query, deadline, cancel).await,
+        let health = &self.0.health;
+        let (result, counted) = match &*engine {
+            Engine::Udp(udp, tcp) => (
+                match udp.exchange(query, deadline, cancel).await {
+                    Ok(response) if response.truncated() => {
+                        tcp.exchange(query, deadline, cancel).await
+                    }
+                    other => other,
+                },
+                false,
+            ),
+            Engine::Stream(pool) => watch(health, || pool.exchange(query, deadline, cancel)).await,
+            Engine::Doh(client) => watch(health, || client.exchange(query, deadline, cancel)).await,
+            Engine::Quic(client) => {
+                watch(health, || client.exchange(query, deadline, cancel)).await
+            }
         };
         match &result {
-            Ok(_) => self.0.health.answered(),
+            Ok(_) => health.answered(),
+            // A caller that gave up (a lost race) says nothing about the
+            // upstream: its silence no longer counts.
+            Err(UpstreamError::Cancelled(_)) if counted => health.retract(),
             // UDP counts its own unanswered queries (it also sees answers to
-            // abandoned ones).
-            Err(_) if matches!(&*engine, Engine::Udp(..)) => {}
+            // abandoned ones); a watched exchange was counted once already.
+            Err(_) if counted || matches!(&*engine, Engine::Udp(..)) => {}
             Err(
                 UpstreamError::Connect | UpstreamError::DeadlineExceeded(_) | UpstreamError::Io(_),
-            ) => self.0.health.failed(),
+            ) => health.failed(),
             Err(_) => {}
         }
         result
@@ -718,5 +784,21 @@ mod health_tests {
         health.answered();
         health.still_silent(later);
         assert!(!health.is_down(), "an answer ends the silence");
+    }
+
+    #[test]
+    fn a_retracted_query_no_longer_counts() {
+        let health = Health::default();
+        for _ in 0..4 {
+            health.failed();
+        }
+        health.retract();
+        health.still_silent(Instant::now() + DOWN_AFTER_SILENCE);
+        assert!(!health.is_down(), "three are not enough");
+        for _ in 0..3 {
+            health.retract();
+        }
+        assert_eq!(health.unanswered.get(), 0);
+        assert_eq!(health.first_unanswered.get(), None);
     }
 }
