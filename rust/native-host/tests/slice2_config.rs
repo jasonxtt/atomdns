@@ -26,13 +26,7 @@ fn invalid_configuration_is_rejected_before_pre_io_assembly() {
 fn assembly_owns_one_upstream_and_no_listener_socket() {
     let assembly = HostAssembly::from_yaml(UDP).expect("frozen graph must assemble");
     assert_eq!(assembly.config().listener.listen.port(), 15353);
-    assert_eq!(
-        assembly
-            .endpoint()
-            .expect("primary forward")
-            .port(),
-        15453
-    );
+    assert_eq!(assembly.endpoint().expect("primary forward").port(), 15453);
 }
 
 #[test]

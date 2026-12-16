@@ -437,7 +437,9 @@ impl Rewrite {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let response = match &self.dns {
                 DnsServer::Sequence(_) => None,
-                DnsServer::Fixed(upstream) => upstream.exchange(&query, deadline, &cancel).await.ok(),
+                DnsServer::Fixed(upstream) => {
+                    upstream.exchange(&query, deadline, &cancel).await.ok()
+                }
                 DnsServer::Named { host, port } => {
                     // The system resolver picks the address for this lookup.
                     let address = tokio::time::timeout(
@@ -448,7 +450,8 @@ impl Rewrite {
                     .ok()?
                     .ok()?
                     .next()?;
-                    let upstream = Upstream::udp(Endpoint::new(address, Transport::Udp).ok()?.address());
+                    let upstream =
+                        Upstream::udp(Endpoint::new(address, Transport::Udp).ok()?.address());
                     let response = upstream.exchange(&query, deadline, &cancel).await.ok();
                     upstream.close().await;
                     response

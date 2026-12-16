@@ -396,10 +396,13 @@ fn assert_w3_shutdown_observations(assembly: &HostAssembly, events: &[RouteEvent
     assert_eq!(attempts["route_a"].canceled_total, 1);
     assert_eq!(attempts["route_b"].responses_total, 2);
     assert_eq!(attempts["route_c"].canceled_total, 1);
-    assert!(assembly
+    assert!(
+        assembly
             .forward()
             .expect("primary forward")
-            .upstream().is_closed());
+            .upstream()
+            .is_closed()
+    );
 }
 
 fn verify_route_evidence(cases: &[RoutingCase], events: &[RouteEvent]) -> Result<(), String> {
@@ -747,10 +750,13 @@ fn w3_shutdown_after_b_is_observed_prevents_late_response_and_rebinds() {
     assert_eq!(metrics.completed_total, 1);
     assert_eq!(metrics.canceled_total, 1);
     assert_eq!(metrics.in_flight, 0);
-    assert!(assembly
+    assert!(
+        assembly
             .forward()
             .expect("primary forward")
-            .upstream().is_closed());
+            .upstream()
+            .is_closed()
+    );
     let rebound = assembly
         .block_on(UdpServer::bind(&assembly, listener))
         .expect("W3 listener must rebind after shutdown");

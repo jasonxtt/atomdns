@@ -5332,8 +5332,9 @@ pub(crate) fn build_forward_target(
             )
         })?;
         if matches!(scheme, ForwardScheme::Https | ForwardScheme::H3) {
-            let valid = url::Url::parse(&service)
-                .is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some() && url.path().starts_with('/'));
+            let valid = url::Url::parse(&service).is_ok_and(|url| {
+                url.scheme() == "https" && url.host_str().is_some() && url.path().starts_with('/')
+            });
             if !valid {
                 return Err(ConfigError::new(
                     format!("{path}.addr"),
