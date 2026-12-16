@@ -469,6 +469,8 @@ impl HostAssembly {
             .local_addr()?;
         let api = match &self.config.api {
             Some(config) => {
+                let web_auth = crate::web_auth::WebAuth::from_env()
+                    .map_err(|error| HostRunError::Api(crate::api::ApiServerError::Auth(error)))?;
                 let server = ApiServer::bind(
                     self.config_handle(),
                     self.cache_handle(),
@@ -480,7 +482,8 @@ impl HostAssembly {
                 )
                 .await
                 .map_err(HostRunError::Api)?
-                .with_control(self.control());
+                .with_control(self.control())
+                .with_auth(web_auth);
                 let address = server.local_addr().map_err(HostRunError::Api)?;
                 Some((server, address))
             }

@@ -53,6 +53,7 @@ mod udp_truncation_tests;
 mod ui_manifest;
 mod update;
 mod upstream_metrics;
+mod web_auth;
 mod webinfo;
 
 pub use api::{ApiServer, ApiServerError};

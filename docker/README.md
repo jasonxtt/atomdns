@@ -30,7 +30,7 @@ docker run -d --name atomdns --restart unless-stopped --network host \
   jasonxtt/atomdns:latest
 ```
 
-打开 `http://<主机 IP>:9099/` 进入 WebUI，把路由器下发的 DNS 改成这台主机的 IP 即可使用。
+打开 `http://<主机 IP>:9099/` 进入 WebUI，把路由器下发的 DNS 改成这台主机的 IP 即可使用。如需为 WebUI 和管理接口开启密码认证，同时传入 `-e ATOMDNS_WEB_USER=admin -e ATOMDNS_WEB_PASS=your_password` 即可（默认不开启）。
 
 ## Docker Compose
 

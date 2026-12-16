@@ -320,6 +320,14 @@ pub(crate) fn is_healthy(
 
 /// A bounded blocking `GET http://host:port/path` (the local management address only).
 fn http_get(url: &str) -> Option<(u16, Vec<u8>)> {
+    let auth = crate::web_auth::WebAuth::from_env().ok().flatten();
+    http_get_with_auth(url, auth.as_ref())
+}
+
+fn http_get_with_auth(
+    url: &str,
+    auth: Option<&crate::web_auth::WebAuth>,
+) -> Option<(u16, Vec<u8>)> {
     let rest = url.strip_prefix("http://")?;
     let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
     let address = authority.to_socket_addrs().ok()?.next()?;
@@ -328,11 +336,19 @@ fn http_get(url: &str) -> Option<(u16, Vec<u8>)> {
     stream
         .set_write_timeout(Some(HEALTH_REQUEST_TIMEOUT))
         .ok()?;
-    write!(
-        stream,
-        "GET /{path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
-    )
-    .ok()?;
+    match auth {
+        Some(auth) => write!(
+            stream,
+            "GET /{path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: {}\r\nConnection: close\r\n\r\n",
+            auth.authorization_header()
+        )
+        .ok()?,
+        None => write!(
+            stream,
+            "GET /{path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+        )
+        .ok()?,
+    }
     let mut response = Vec::new();
     stream
         .take(MAX_HEALTH_BYTES as u64)
@@ -698,5 +714,47 @@ mod tests {
         let cut = tail(&text);
         assert_eq!(cut.chars().count(), 400);
         assert_eq!(tail("  short \n"), "short");
+    }
+
+    #[test]
+    fn health_probe_sends_basic_authorization_when_configured() {
+        let auth = crate::web_auth::WebAuth::new("admin", "secret").unwrap();
+        let expected_line = format!("Authorization: {}", auth.authorization_header());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 256];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let head = String::from_utf8_lossy(&raw);
+                if head.contains(&expected_line) {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    );
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+                let _ = stream.flush();
+            }
+        });
+        let url = format!("http://{address}/api/v1/system/health");
+        assert_eq!(http_get_with_auth(&url, None), Some((401, Vec::new())));
+        assert_eq!(
+            http_get_with_auth(&url, Some(&auth)),
+            Some((200, b"ok".to_vec()))
+        );
+        server.join().unwrap();
     }
 }

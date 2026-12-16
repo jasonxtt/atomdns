@@ -33,3 +33,30 @@ WebUI 在 `http://<主机 IP>:9099/`。日常调整都在这里完成，保存�
 
 WebUI 的改动保存在配置目录的 `webinfo/` 下（主要是 `webinfo/settings.json`，只记录与默认不同的值），
 配置文件本身保持不变。删除 `webinfo/settings.json` 即回到默认设置。
+
+## 访问认证（可选）
+
+默认不开启认证，局域网内直接访问。需要在多用户内网等环境加密码保护时，为进程设置两个环境变量即可开启 HTTP Basic 认证（同时保护 WebUI 页面与全部管理 API，不在页面中单独配置）：
+
+- `ATOMDNS_WEB_USER`：用户名（不能包含 `:` 或换行）
+- `ATOMDNS_WEB_PASS`：密码（不能为空或包含换行）
+
+两个变量都不设置时关闭认证；只设置其中一个或留空时程序会拒绝启动。
+
+**Docker Compose 示例**：
+
+```yaml
+environment:
+  TZ: Asia/Shanghai
+  ATOMDNS_WEB_USER: admin
+  ATOMDNS_WEB_PASS: your_password
+```
+
+**systemd 二进制部署示例**（在 `/etc/systemd/system/atomdns.service` 的 `[Service]` 段添加）：
+
+```ini
+Environment="ATOMDNS_WEB_USER=admin"
+Environment="ATOMDNS_WEB_PASS=your_password"
+```
+
+也可以放入权限为 `600` 的独立文件，改用 `EnvironmentFile=/etc/atomdns/auth.env`。修改后重启服务生效，在线更新与原地重启会自动继承这两个环境变量。
