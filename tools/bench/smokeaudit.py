@@ -40,7 +40,10 @@ def main():
         request = urllib.request.Request(args.api + path, data=data, method=method, headers=headers)
         with urllib.request.urlopen(request, timeout=10) as response:
             text = response.read()
-            return json.loads(text) if text else None
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text.decode(errors="replace")
 
     def ask(name):
         subprocess.run(
@@ -52,23 +55,26 @@ def main():
     def names(path="/api/v2/audit/logs?limit=100"):
         return [row["query_name"] for row in call("GET", path)["logs"]]
 
+    # Names on no list (registries of small ccTLDs), asked once each: safe mode
+    # asks the ECS group first; a foreign answer then goes on to the proxy path,
+    # so the ECS exchange shows among the attempts, not as the final upstream.
     call("POST", "/api/v1/flags/core_mode", {"value": "safe"})
-    ecs = []
-    for name in ("www.ietf.org", "www.debian.org", "www.kernel.org", "www.python.org", "www.rust-lang.org"):
+    ecs = None
+    for name in ("www.iis.se", "www.dk-hostmaster.dk", "www.eurid.eu", "www.dnsbelgium.be"):
         ask(name)
-        ecs += [
-            row
-            for row in call("GET", "/api/v2/audit/logs?limit=100")["logs"]
-            if row["query_name"] == name
-            and "foreignecs" in " ".join(str(row.get(key, "")) for key in ("final_upstream", "selected_upstream", "upstream_targets"))
-        ]
+        for row in call("GET", "/api/v2/audit/logs?limit=100")["logs"]:
+            attempts = (row.get("upstream_diagnostics") or {}).get("attempts", [])
+            if row["query_name"] == name and any(
+                "foreignecs" in attempt.get("entry", "") and attempt.get("outcome") == "response"
+                for attempt in attempts
+            ):
+                ecs = row
         if ecs:
             break
     call("DELETE", "/api/v1/flags/core_mode")
     check(
-        bool(ecs) and ecs[0]["response_code"] == "NOERROR" and ecs[0]["answers"],
-        "safe mode: unlisted name answered by foreignecs"
-        + (f" ({ecs[0]['query_name']} via {ecs[0].get('selected_upstream')})" if ecs else ""),
+        ecs is not None and ecs["response_code"] == "NOERROR" and bool(ecs["answers"]),
+        "safe mode: an unlisted name is asked through foreignecs" + (f" ({ecs['query_name']})" if ecs else ""),
     )
 
     original = call("GET", "/api/v1/audit/capacity")["capacity"]
