@@ -9,8 +9,11 @@
 //!
 //! Health: an upstream that has sent queries for a while without receiving a
 //! single answer is marked down for a back-off period; callers that race or
-//! rotate upstreams skip it (see [`Upstream::available`]). After the back-off
-//! one probe exchange is let through; an answer brings it back at once.
+//! rotate upstreams skip it (see [`Upstream::available`]), and when all of a
+//! group's upstreams are down its queries fail at once
+//! ([`UpstreamError::Unavailable`]) instead of each waiting for its deadline.
+//! After the back-off (0.5 s doubling to 4 s) one probe exchange is let
+//! through; an answer brings the upstream back at once.
 //! Answers that arrive after the caller gave up (a lost race) still count, so a
 //! slower but healthy upstream is never mistaken for a dead one.
 
@@ -103,13 +106,16 @@ pub enum UpstreamError {
     Backpressure(SideEffectState),
     Io(SideEffectState),
     MalformedResponse,
+    /// Every candidate upstream is marked down and none is due for a probe:
+    /// the query fails at once instead of waiting for its deadline.
+    Unavailable,
 }
 
 impl UpstreamError {
     #[must_use]
     pub const fn side_effect(&self) -> SideEffectState {
         match self {
-            Self::InvalidRequest(_) | Self::Connect => SideEffectState::NotSent,
+            Self::InvalidRequest(_) | Self::Connect | Self::Unavailable => SideEffectState::NotSent,
             Self::Cancelled(s)
             | Self::DeadlineExceeded(s)
             | Self::Closed(s)
@@ -136,6 +142,7 @@ impl fmt::Display for UpstreamError {
             Self::Backpressure(_) => "local backpressure",
             Self::Io(_) => "i/o failure",
             Self::MalformedResponse => "malformed response",
+            Self::Unavailable => "all upstreams down",
         })
     }
 }
@@ -268,8 +275,10 @@ pub(crate) async fn bounded<T>(
 const DOWN_AFTER_UNANSWERED: u32 = 4;
 /// ... and the first of them must be at least this old.
 const DOWN_AFTER_SILENCE: Duration = Duration::from_millis(1500);
-const BACKOFF_MIN: Duration = Duration::from_secs(1);
-const BACKOFF_MAX: Duration = Duration::from_secs(30);
+const BACKOFF_MIN: Duration = Duration::from_millis(500);
+/// Short: while every upstream of a group is down its queries fail at once,
+/// so a recovered upstream must be probed again soon.
+const BACKOFF_MAX: Duration = Duration::from_secs(4);
 
 #[derive(Default)]
 pub(crate) struct Health {

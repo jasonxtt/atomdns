@@ -1139,8 +1139,8 @@ impl ForwardCatalog {
     }
 
     /// Up to `concurrent` upstreams in rotation order starting at `start`,
-    /// skipping those marked down; when all are down the plain rotation is
-    /// used so the query still goes out (and doubles as a probe).
+    /// skipping those marked down. None when every upstream is down and none
+    /// is due for a probe: the caller fails the query at once (circuit open).
     fn selected_owner_slots(
         len: usize,
         concurrent: usize,
@@ -1161,12 +1161,6 @@ impl ForwardCatalog {
                 out[chosen] = index;
                 chosen += 1;
             }
-        }
-        if chosen == 0 {
-            for (offset, slot) in out.iter_mut().take(limit).enumerate() {
-                *slot = (start + offset) % len;
-            }
-            chosen = limit;
         }
         (out, chosen)
     }
@@ -1288,7 +1282,10 @@ impl ExchangeExecutor for ForwardCatalog {
             Self::selected_owner_slots(inv.owners.len(), inv.concurrent, start, |index| {
                 inv.owners[index].available()
             });
-        if selected_len <= 1 {
+        if selected_len == 0 {
+            return Box::pin(async { Err(ExchangeError::Upstream(UpstreamError::Unavailable)) });
+        }
+        if selected_len == 1 {
             let idx = selected[0];
             let entry_index = inv.entry_indexes[idx];
             let owner = Rc::clone(&inv.owners[idx]);
@@ -1689,9 +1686,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use atomdns_sequence_core::ExecutableId;
-    use atomdns_upstream_core::{
-        Endpoint, Transport, TransportCancellation, UpstreamError,
-    };
+    use atomdns_upstream_core::{Endpoint, Transport, TransportCancellation, UpstreamError};
 
     use super::{AssemblyError, ForwardCatalog, HostAssembly, HostOptions, HostRuntime};
     use crate::config::{ConfigError, ForwardConfig};
@@ -1702,10 +1697,7 @@ mod tests {
     fn valid_graph_is_pre_io_and_invalid_graph_never_reaches_assembly() {
         let host = HostAssembly::from_yaml(UDP).expect("valid graph must assemble");
         assert_eq!(host.config().listener.listen.port(), 15353);
-        assert_eq!(
-            host.endpoint().expect("primary endpoint").port(),
-            15453
-        );
+        assert_eq!(host.endpoint().expect("primary endpoint").port(), 15453);
         assert!(host.forward().expect("primary forward").available());
 
         let options = HostOptions::with_deadline(Duration::from_millis(1))
@@ -1829,11 +1821,19 @@ mod tests {
         ];
         let catalog = ForwardCatalog::from_configs(&configs).expect("distinct catalog");
         assert_eq!(
-            catalog.forward(ExecutableId(1)).expect("a").upstream().peer(),
+            catalog
+                .forward(ExecutableId(1))
+                .expect("a")
+                .upstream()
+                .peer(),
             Some(endpoint_a.address())
         );
         assert_eq!(
-            catalog.forward(ExecutableId(2)).expect("b").upstream().peer(),
+            catalog
+                .forward(ExecutableId(2))
+                .expect("b")
+                .upstream()
+                .peer(),
             Some(endpoint_b.address())
         );
         let duplicate = vec![configs[0].clone(), configs[0].clone()];
@@ -1868,7 +1868,7 @@ mod tests {
         );
         let (skipping, n) = ForwardCatalog::selected_owner_slots(4, 2, 0, |index| index != 1);
         assert_eq!(&skipping[..n], &[0, 2]);
-        let (all_down, n) = ForwardCatalog::selected_owner_slots(3, 2, 1, |_| false);
-        assert_eq!(&all_down[..n], &[1, 2]);
+        let (_, n) = ForwardCatalog::selected_owner_slots(3, 2, 1, |_| false);
+        assert_eq!(n, 0, "circuit open: no upstream is tried");
     }
 }

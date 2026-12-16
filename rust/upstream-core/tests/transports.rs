@@ -233,8 +233,8 @@ fn silent_upstream_is_marked_down_and_an_answer_restores_it() {
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
-        // The sweep counts the fourth expiry right after its deadline.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // A sweep (every 200 ms) has counted the fourth expiry by now, and
+        // the first back-off (500 ms) is still running.
         assert!(upstream.is_down());
         assert!(!upstream.available());
         tokio::time::sleep(Duration::from_millis(1100)).await;

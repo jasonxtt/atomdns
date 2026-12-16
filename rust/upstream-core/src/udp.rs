@@ -193,7 +193,6 @@ impl Pool {
                 counted: false,
             },
         );
-        sock.changed.notify_one();
         if sock.socket.send(&wire).await.is_err() {
             sock.slots.borrow_mut().remove(&id);
             self.0.health.failed();
@@ -236,30 +235,15 @@ impl Pool {
     }
 }
 
+/// How often a socket's receive task settles expired and silent queries.
+const SWEEP: Duration = Duration::from_millis(200);
+
 async fn receive(sock: Rc<Sock>, pool: Rc<PoolInner>) {
+    let mut sweep_at = tokio::time::Instant::now() + SWEEP;
     loop {
         if sock.retired.get() && sock.slots.borrow().is_empty() {
             return;
         }
-        let silence = silence(pool.rtt_us.get());
-        let wake = sock
-            .slots
-            .borrow()
-            .values()
-            .map(|slot| {
-                if slot.counted {
-                    slot.expires
-                } else {
-                    slot.expires.min(slot.sent + silence)
-                }
-            })
-            .min();
-        let sleep = async {
-            match wake {
-                Some(at) => tokio::time::sleep_until(at.into()).await,
-                None => std::future::pending().await,
-            }
-        };
         tokio::select! {
             ready = sock.socket.ready(Interest::READABLE | Interest::ERROR) => match ready {
                 Ok(ready) if !ready.is_error() => drain(&sock, &pool),
@@ -268,7 +252,10 @@ async fn receive(sock: Rc<Sock>, pool: Rc<PoolInner>) {
                     refuse(&sock, &pool);
                 }
             },
-            () = sleep => sweep(&sock, &pool, silence),
+            () = tokio::time::sleep_until(sweep_at) => {
+                sweep(&sock, &pool, silence(pool.rtt_us.get()));
+                sweep_at += SWEEP;
+            }
             () = sock.changed.notified() => {}
         }
     }
