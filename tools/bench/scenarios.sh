@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # Home-scale scenarios on one Linux box: SUT pinned to CPU 0, mock upstream + load on CPUs 2-3.
-#   scenarios.sh <atomdns binary> <scenario: cold|s2a|s6|loss|down> <label>
-# Results: ~/bench/results/<label>-<scenario>.txt
+#   OUTDIR=<fresh dir> scenarios.sh <atomdns binary> <scenario: cold|s2a|s6|loss|down> <label>
+# Results: $OUTDIR/<scenario>.txt (never overwritten). Fails (non-zero) when the
+# program does not come up, dies, a flush fails or no summary is produced.
+# RUN_ID (default 1) fixes the generated names so runs compare like for like.
 set -euo pipefail
 BIN=$1; SCEN=$2; LABEL=$3
+RUN_ID=${RUN_ID:-1}
 KIT=$(cd "$(dirname "$0")" && pwd)
 LOAD=${DNSLOAD:-$HOME/dnsload}
 SRC=${CONFIG_SRC:-$KIT/../../config/full/config_rust}
 WORK=$(mktemp -d /tmp/atomdns-bench-XXXX)
-OUT=$HOME/bench/results/$LABEL-$SCEN.txt
-mkdir -p "$(dirname "$OUT")"
+OUT=${OUTDIR:?set OUTDIR to a fresh results directory}/$SCEN.txt
+mkdir -p "$OUTDIR"
+if [ -e "$OUT" ]; then echo "$OUT exists" >&2; exit 1; fi
 DNS=15353; API=19099; UP=15300
 python3 -I "$KIT/prepare_atomdns.py" "$SRC" "$WORK/root" --upstream 127.0.0.1:$UP --dns-port $DNS >/dev/null
 sed -i "s|http: \"0.0.0.0:9099\"|http: \"127.0.0.1:$API\"|; s|file: \"/tmp/mosdns.log\"|file: \"$WORK/atomdns.log\"|" "$WORK/root/config_custom.yaml"
@@ -27,23 +31,29 @@ taskset -c 0 "$BIN" start -d "$WORK/root" -c config_custom.yaml > "$WORK/stdout.
 SUT=$!
 cleanup() { kill $SUT $MOCK 2>/dev/null || true; wait 2>/dev/null || true; rm -rf "$WORK"; }
 trap cleanup EXIT
+up=0
 for _ in $(seq 1 120); do
-  (exec 3<>/dev/tcp/127.0.0.1/$API) 2>/dev/null && break; sleep 0.5
+  if (exec 3<>/dev/tcp/127.0.0.1/$API) 2>/dev/null && ss -lun | grep -q ":$DNS\b"; then up=1; break; fi
+  kill -0 $SUT 2>/dev/null || break
+  sleep 0.5
 done
+if [ $up != 1 ]; then echo "SUT did not come up on DNS $DNS / API $API" >&2; tail -20 "$WORK/stdout.log" >&2; exit 1; fi
 sleep 5
 rss() { awk '/VmRSS/{printf "%.1f", $2/1024}' /proc/$SUT/status; }
 {
 echo "label=$LABEL scenario=$SCEN bin=$BIN"
 echo "cold_rss_mb=$(rss) threads=$(ls /proc/$SUT/task | wc -l)"
 CACHES=$(for t in cache_all cache_all_noleak cache_cn cache_google cache_google_node cache_cnmihomo; do printf 'http://127.0.0.1:%s/plugins/%s/flush,' $API $t; done)
-R="taskset -c 2 $LOAD run --server 127.0.0.1:$DNS --pid $SUT"
+R="taskset -c 2 $LOAD run --server 127.0.0.1:$DNS --pid $SUT --run-id $RUN_ID"
 case $SCEN in
   cold) sleep 10; echo "idle_rss_mb=$(rss)" ;;
   s2a) $R --workload unique --rate 3000 --secs 120 --flush-at 121 --flush-url "$CACHES" --tail 15 ;;
   s6) $R --workload mixed --rate 10000 --secs 300 ;;
   loss) $R --workload unique --rate 500 --secs 60 ;;
-  down) $R --workload unique --rate 500 --secs 80 ;;
+  down) $R --workload unique --rate 500 --secs 80 --phases 20,50 --recover-at 50 ;;
   hot) $R --workload hot --rate 1000 --secs 15 >/dev/null; $R --workload hot --rate 150000 --secs 15 ;;
 esac
-grep -c . "$WORK/mock.log" >/dev/null && { echo "--- mock"; cat "$WORK/mock.log" | awk '{print}' | tail -100; }
-} 2>&1 | tee "$OUT" | grep -E 'SUMMARY|cold_rss|idle_rss|flush' || true
+kill -0 $SUT 2>/dev/null || { echo "SUT exited during the run" >&2; exit 1; }
+echo "--- mock"; tail -100 "$WORK/mock.log"
+} 2>&1 | tee "$OUT" | grep -E 'SUMMARY|PHASE|cold_rss|idle_rss|flush'
+grep -qE 'SUMMARY|idle_rss' "$OUT" || { echo "no summary in $OUT" >&2; exit 1; }

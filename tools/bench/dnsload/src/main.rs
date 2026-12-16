@@ -3,12 +3,21 @@
 //!   dnsload mock --listen 0.0.0.0:5300 [--delay-ms 15] [--ttl 60] [--loss 0.05]
 //!                [--down-from S --down-to S]
 //!   dnsload run --server 127.0.0.1:5353 --rate 10000 --secs 300 --workload mixed
-//!               [--hot 10000] [--zipf 1.0] [--new-frac 0.2] [--pid N]
+//!               [--hot 10000] [--zipf 1.0] [--new-frac 0.2] [--pid N] [--run-id N]
+//!               [--timeout-ms 5000] [--phases 20,50] [--recover-at 50]
 //!               [--flush-at S --flush-url http://127.0.0.1:9099/plugins/cache_all/flush,...]
 //!
 //! Workloads: `unique` (every query a new name, A), `mixed` (Zipf hot set plus
 //! `--new-frac` new names; A 70% / AAAA 20% / HTTPS 10%), `hot` (uniform hot set, A).
 //! `run` prints one line per second and a summary; `--pid` adds VmRSS and CPU.
+//!
+//! Every query ends as exactly one of: `ok` (NOERROR or NXDOMAIN within the
+//! timeout), `servfail`, `other_rcode`, or `timeout` (no answer within
+//! `--timeout-ms`; a later answer is also counted as `late`). Latency
+//! percentiles are over `ok` answers only. `--phases` splits the counts by the
+//! second each query was sent (`PHASE` lines); `--recover-at` reports when the
+//! first query sent at or after that second was answered `ok`. A flush that
+//! does not return 200 makes the run fail (exit status 1).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -199,16 +208,61 @@ impl Hist {
     }
 }
 
+/// Counts for the queries sent in one phase.
+struct Phase {
+    hist: Hist,
+    ok: AtomicU64,
+    servfail: AtomicU64,
+    other: AtomicU64,
+    timeouts: AtomicU64,
+}
+
+impl Phase {
+    fn new() -> Self {
+        Phase {
+            hist: Hist::new(),
+            ok: AtomicU64::new(0),
+            servfail: AtomicU64::new(0),
+            other: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
+        }
+    }
+}
+
 struct Shared {
     slots: Vec<Vec<AtomicU64>>,
-    hist: Hist,
-    answered: AtomicU64,
-    servfail: AtomicU64,
+    /// Phase boundaries in nanoseconds since the start; phase `i` holds the
+    /// queries sent before `bounds[i]` (the last one: after every bound).
+    bounds: Vec<u64>,
+    phases: Vec<Phase>,
+    sent: Vec<AtomicU64>,
     late: AtomicU64,
-    timeouts: AtomicU64,
+    answered_sec: AtomicU64,
+    servfail_sec: AtomicU64,
+    timeout_sec: AtomicU64,
     sec_max: AtomicU64,
     max: AtomicU64,
+    timeout_ns: u64,
+    recover_ns: u64,
+    /// When the first `ok` answer to a query sent at or after `recover_ns`
+    /// arrived (nanoseconds since the start, 0: not yet).
+    recovered_ns: AtomicU64,
     done: AtomicBool,
+}
+
+impl Shared {
+    fn phase(&self, sent_ns: u64) -> &Phase {
+        &self.phases[self.bounds.partition_point(|bound| *bound <= sent_ns)]
+    }
+
+    fn timed_out(&self, sent_ns: u64) {
+        self.phase(sent_ns).timeouts.fetch_add(1, Relaxed);
+        self.timeout_sec.fetch_add(1, Relaxed);
+    }
+
+    fn total(&self, pick: impl Fn(&Phase) -> &AtomicU64) -> u64 {
+        self.phases.iter().map(|phase| pick(phase).load(Relaxed)).sum()
+    }
 }
 
 fn read_proc(pid: u32) -> (f64, f64) {
@@ -257,6 +311,13 @@ fn run() {
     let tail: f64 = get(&a, "tail", 0.0);
     let nsock: usize = get(&a, "sockets", 16);
     let run_id: u64 = get(&a, "run-id", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
+    let timeout_ms: u64 = get(&a, "timeout-ms", 5000);
+    let bounds: Vec<u64> = get(&a, "phases", String::new())
+        .split(',')
+        .filter_map(|bound| bound.trim().parse::<f64>().ok())
+        .map(|secs| (secs * 1e9) as u64)
+        .collect();
+    let recover_at: f64 = get(&a, "recover-at", -1.0);
 
     let mut cdf = Vec::with_capacity(hot);
     let mut acc = 0.0;
@@ -278,13 +339,18 @@ fn run() {
         .collect();
     let sh = Arc::new(Shared {
         slots: (0..nsock).map(|_| (0..65536).map(|_| AtomicU64::new(0)).collect()).collect(),
-        hist: Hist::new(),
-        answered: AtomicU64::new(0),
-        servfail: AtomicU64::new(0),
+        phases: (0..=bounds.len()).map(|_| Phase::new()).collect(),
+        sent: (0..=bounds.len()).map(|_| AtomicU64::new(0)).collect(),
+        bounds,
         late: AtomicU64::new(0),
-        timeouts: AtomicU64::new(0),
+        answered_sec: AtomicU64::new(0),
+        servfail_sec: AtomicU64::new(0),
+        timeout_sec: AtomicU64::new(0),
         sec_max: AtomicU64::new(0),
         max: AtomicU64::new(0),
+        timeout_ns: timeout_ms * 1_000_000,
+        recover_ns: if recover_at < 0.0 { u64::MAX } else { (recover_at * 1e9) as u64 },
+        recovered_ns: AtomicU64::new(0),
         done: AtomicBool::new(false),
     });
     let start = Instant::now();
@@ -305,26 +371,47 @@ fn run() {
                     sh.late.fetch_add(1, Relaxed);
                     continue;
                 }
-                let us = (now - sent) / 1000;
-                sh.hist.add(us);
-                sh.answered.fetch_add(1, Relaxed);
-                sh.sec_max.fetch_max(us, Relaxed);
-                sh.max.fetch_max(us, Relaxed);
-                if buf[3] & 0x0f == 2 {
-                    sh.servfail.fetch_add(1, Relaxed);
+                // Stamps are send time + 1 ns, so 0 means "free".
+                let sent_ns = sent - 1;
+                if now - sent > sh.timeout_ns {
+                    // Already past its timeout: a timeout, answered late.
+                    sh.late.fetch_add(1, Relaxed);
+                    sh.timed_out(sent_ns);
+                    continue;
+                }
+                let phase = sh.phase(sent_ns);
+                sh.answered_sec.fetch_add(1, Relaxed);
+                match buf[3] & 0x0f {
+                    0 | 3 => {
+                        let us = (now - sent) / 1000;
+                        phase.hist.add(us);
+                        phase.ok.fetch_add(1, Relaxed);
+                        sh.sec_max.fetch_max(us, Relaxed);
+                        sh.max.fetch_max(us, Relaxed);
+                        if sent_ns >= sh.recover_ns && sh.recovered_ns.load(Relaxed) == 0 {
+                            sh.recovered_ns.store(now, Relaxed);
+                        }
+                    }
+                    2 => {
+                        phase.servfail.fetch_add(1, Relaxed);
+                        sh.servfail_sec.fetch_add(1, Relaxed);
+                    }
+                    _ => {
+                        phase.other.fetch_add(1, Relaxed);
+                    }
                 }
             }
         }));
     }
-    // reporter
+    // reporter: one line per second; also expires queries past their timeout.
     let reporter = {
         let sh = sh.clone();
         std::thread::spawn(move || {
-            let mut last_ans = 0;
             let mut last_cpu = if pid > 0 { read_proc(pid).1 } else { 0.0 };
             let (mut peak_rss, mut cpu_total, mut secs_n) = (0f64, 0f64, 0u64);
             let mut t = 1u64;
             let mut flushed = flush_at < 0.0;
+            let mut flush_ok = true;
             while !sh.done.load(Relaxed) {
                 let target = start + Duration::from_secs(t);
                 let now = Instant::now();
@@ -333,28 +420,29 @@ fn run() {
                 }
                 if !flushed && t as f64 >= flush_at {
                     for u in flush_url.split(',').filter(|u| !u.is_empty()) {
-                        println!("flush {u}: {}", http_get(u));
+                        let status = http_get(u);
+                        flush_ok &= status.split_whitespace().nth(1) == Some("200");
+                        println!("flush {u}: {status}");
                     }
                     flushed = true;
                 }
-                let ans = sh.answered.load(Relaxed);
+                expire(&sh, start.elapsed().as_nanos() as u64 + 1);
                 let (rss, cpu) = if pid > 0 { read_proc(pid) } else { (0.0, 0.0) };
                 peak_rss = peak_rss.max(rss);
                 cpu_total += cpu - last_cpu;
                 secs_n += 1;
                 println!(
                     "t={t} ans={} max_ms={:.2} timeouts={} servfail={} rss_mb={rss:.1} cpu={:.3}",
-                    ans - last_ans,
+                    sh.answered_sec.swap(0, Relaxed),
                     sh.sec_max.swap(0, Relaxed) as f64 / 1000.0,
-                    sh.timeouts.load(Relaxed),
-                    sh.servfail.load(Relaxed),
+                    sh.timeout_sec.swap(0, Relaxed),
+                    sh.servfail_sec.swap(0, Relaxed),
                     cpu - last_cpu
                 );
-                last_ans = ans;
                 last_cpu = cpu;
                 t += 1;
             }
-            (peak_rss, cpu_total / secs_n.max(1) as f64)
+            (peak_rss, cpu_total / secs_n.max(1) as f64, flush_ok)
         })
     };
 
@@ -391,36 +479,82 @@ fn run() {
             let si = (n as usize) % nsock;
             let id = ((n / nsock as u64) & 0xffff) as usize;
             let stamp = start.elapsed().as_nanos() as u64 + 1;
-            if sh.slots[si][id].swap(stamp, Relaxed) != 0 {
-                sh.timeouts.fetch_add(1, Relaxed);
+            sh.sent[sh.bounds.partition_point(|bound| *bound < stamp)].fetch_add(1, Relaxed);
+            let previous = sh.slots[si][id].swap(stamp, Relaxed);
+            if previous != 0 {
+                sh.timed_out(previous - 1);
             }
             let _ = socks[si].send(&query(id as u16, &name, qtype));
             n += 1;
         }
     }
-    std::thread::sleep(Duration::from_millis(2500));
-    let pending: u64 = sh.slots.iter().flatten().filter(|s| s.load(Relaxed) != 0).count() as u64;
-    sh.timeouts.fetch_add(pending, Relaxed);
+    // Every query gets its full timeout, then whatever is left timed out.
+    std::thread::sleep(Duration::from_millis(timeout_ms + 300));
+    expire(&sh, u64::MAX);
     if tail > 0.0 {
         std::thread::sleep(Duration::from_secs_f64(tail));
     }
     sh.done.store(true, Relaxed);
-    let (peak_rss, avg_cpu) = reporter.join().unwrap();
+    let (peak_rss, avg_cpu, flush_ok) = reporter.join().unwrap();
     for h in handles {
         let _ = h.join();
     }
     let end_rss = if pid > 0 { read_proc(pid).0 } else { 0.0 };
+    if !sh.bounds.is_empty() {
+        for (index, phase) in sh.phases.iter().enumerate() {
+            let from = if index == 0 { 0.0 } else { sh.bounds[index - 1] as f64 / 1e9 };
+            let to = sh.bounds.get(index).map_or(secs, |bound| *bound as f64 / 1e9);
+            println!(
+                "PHASE {from:.0}-{to:.0}s sent={} ok={} servfail={} other_rcode={} timeouts={} ok_p50_ms={:.3} ok_p99_ms={:.3}",
+                sh.sent[index].load(Relaxed),
+                phase.ok.load(Relaxed),
+                phase.servfail.load(Relaxed),
+                phase.other.load(Relaxed),
+                phase.timeouts.load(Relaxed),
+                phase.hist.pct(0.50) as f64 / 1000.0,
+                phase.hist.pct(0.99) as f64 / 1000.0,
+            );
+        }
+    }
+    let recovered = match (sh.recover_ns, sh.recovered_ns.load(Relaxed)) {
+        (u64::MAX, _) => String::new(),
+        (_, 0) => " recover_first_ok_ms=never".to_string(),
+        (from, at) => format!(" recover_first_ok_ms={:.0}", at.saturating_sub(from) as f64 / 1e6),
+    };
+    let merged = Hist::new();
+    for phase in &sh.phases {
+        for (into, from) in merged.0.iter().zip(&phase.hist.0) {
+            into.fetch_add(from.load(Relaxed), Relaxed);
+        }
+    }
+    let ok = sh.total(|phase| &phase.ok);
     println!(
-        "SUMMARY sent={n} answered={} timeouts={} servfail={} late={} p50_ms={:.3} p99_ms={:.3} p999_ms={:.3} max_ms={:.2} peak_rss_mb={peak_rss:.1} end_rss_mb={end_rss:.1} avg_cpu={avg_cpu:.3}",
-        sh.answered.load(Relaxed),
-        sh.timeouts.load(Relaxed),
-        sh.servfail.load(Relaxed),
+        "SUMMARY sent={n} ok={ok} servfail={} other_rcode={} timeouts={} late={} ok_rate={:.4} ok_p50_ms={:.3} ok_p99_ms={:.3} ok_p999_ms={:.3} ok_max_ms={:.2} peak_rss_mb={peak_rss:.1} end_rss_mb={end_rss:.1} avg_cpu={avg_cpu:.3} flush_ok={flush_ok}{recovered}",
+        sh.total(|phase| &phase.servfail),
+        sh.total(|phase| &phase.other),
+        sh.total(|phase| &phase.timeouts),
         sh.late.load(Relaxed),
-        sh.hist.pct(0.50) as f64 / 1000.0,
-        sh.hist.pct(0.99) as f64 / 1000.0,
-        sh.hist.pct(0.999) as f64 / 1000.0,
+        ok as f64 / n.max(1) as f64,
+        merged.pct(0.50) as f64 / 1000.0,
+        merged.pct(0.99) as f64 / 1000.0,
+        merged.pct(0.999) as f64 / 1000.0,
         sh.max.load(Relaxed) as f64 / 1000.0,
     );
+    if !flush_ok {
+        std::process::exit(1);
+    }
+}
+
+/// Counts every query sent before `now - timeout` and still unanswered as a
+/// timeout and frees its slot.
+fn expire(sh: &Shared, now: u64) {
+    let cutoff = now.saturating_sub(sh.timeout_ns);
+    for slot in sh.slots.iter().flatten() {
+        let sent = slot.load(Relaxed);
+        if sent != 0 && sent <= cutoff && slot.compare_exchange(sent, 0, Relaxed, Relaxed).is_ok() {
+            sh.timed_out(sent - 1);
+        }
+    }
 }
 
 fn main() {
