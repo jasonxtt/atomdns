@@ -62,5 +62,5 @@ pub use response::{
     observe_answer_addresses, observe_answer_records, observe_cache_admission,
     observe_response_metadata, observe_response_rcode, observe_response_ttl,
     observe_wire_for_audit, qualify_response_summary, remove_cnames, render_wire_name_into,
-    replace_response_ttls, strip_opt, validate_response,
+    replace_response_ttls, strip_opt, take_opt, validate_response, TakenOpt,
 };

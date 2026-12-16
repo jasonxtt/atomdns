@@ -201,36 +201,52 @@ pub fn answer_needs_cname_removal(packet: &[u8]) -> Result<bool, ResponseError> 
     Ok(has_cname && has_addr && !has_dname)
 }
 
-/// The response without its OPT record, when there is exactly one, it sits in
-/// the Additional section, its owner is the root, and it carries EDNS version
-/// 0 without extended RCODE bits. Records after it are written with expanded
-/// names, so no compression pointer can land in the removed bytes. `Ok(None)`
-/// for any other shape.
+/// A response split from its OPT record by [`take_opt`].
+#[derive(Debug)]
+pub struct TakenOpt {
+    /// The response without the OPT record.
+    pub response: Vec<u8>,
+    /// The OPT TTL field: extended RCODE, version and flags.
+    pub ttl: u32,
+    /// The OPT RDATA: its options.
+    pub options: Vec<u8>,
+}
+
+/// The response without its OPT record, with that record's TTL field (extended
+/// RCODE, version, flags) and RDATA (options), when there is exactly one OPT,
+/// it sits in the Additional section and its owner is the root. Records after
+/// it are written with expanded names, so no compression pointer can land in
+/// the removed bytes. `Ok(None)` for any other shape.
 ///
 /// # Errors
 ///
 /// Returns [`ResponseError`] on a wire defect.
-pub fn strip_opt(packet: &[u8]) -> Result<Option<Vec<u8>>, ResponseError> {
+pub fn take_opt(packet: &[u8]) -> Result<Option<TakenOpt>, ResponseError> {
     let mut opt = None;
     let mut opts = 0;
     let mut after = Vec::new();
     walk_records(packet, |record| {
         if record.rrtype == TYPE_OPT {
             opts += 1;
-            opt = Some((record.section, record.start, record.ttl, record.ttl_offset));
+            opt = Some((
+                record.section,
+                record.start,
+                record.ttl,
+                record.ttl_offset,
+                record.rdata,
+            ));
         } else if opt.is_some() {
             after.push(record);
         }
         Ok(())
     })?;
-    let Some((section, start, ttl, ttl_offset)) = opt else {
+    let Some((section, start, ttl, ttl_offset, rdata)) = opt else {
         return Ok(None);
     };
     if opts != 1
         || section != ResponseSection::Additional
         || ttl_offset != start + 5
         || packet[start] != 0
-        || ttl >> 16 != 0
     {
         return Ok(None);
     }
@@ -241,7 +257,24 @@ pub fn strip_opt(packet: &[u8]) -> Result<Option<Vec<u8>>, ResponseError> {
     }
     let arcount = u16::from_be_bytes([out[10], out[11]]) - 1;
     out[10..12].copy_from_slice(&arcount.to_be_bytes());
-    Ok(validate_response(&out).is_ok().then_some(out))
+    if validate_response(&out).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(TakenOpt {
+        response: out,
+        ttl,
+        options: rdata.to_vec(),
+    }))
+}
+
+/// [`take_opt`] for an OPT of EDNS version 0 without extended RCODE bits:
+/// the response without it.
+///
+/// # Errors
+///
+/// Returns [`ResponseError`] on a wire defect.
+pub fn strip_opt(packet: &[u8]) -> Result<Option<Vec<u8>>, ResponseError> {
+    Ok(take_opt(packet)?.and_then(|taken| (taken.ttl >> 16 == 0).then_some(taken.response)))
 }
 
 /// RR types whose RDATA may hold compressed names (RFC 3597 §4): they are
