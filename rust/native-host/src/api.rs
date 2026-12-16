@@ -115,6 +115,21 @@ pub(crate) fn load_audit_capacity(root: &Path, fallback: usize) -> usize {
             Err(error) => error,
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // Releases up to v0.8.1 moved these into webinfo/ at startup.
+            for legacy in [
+                root.join("state").join(AUDIT_SETTINGS_FILENAME),
+                root.join(AUDIT_SETTINGS_FILENAME),
+            ] {
+                if legacy.is_file() {
+                    audit_settings_diagnostic(
+                        &legacy,
+                        format!(
+                            "not read: only {} is; move the file there to keep its capacity",
+                            path.display()
+                        ),
+                    );
+                }
+            }
             "settings file is missing".to_owned()
         }
         Err(error) => error.to_string(),
