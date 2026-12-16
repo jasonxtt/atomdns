@@ -64,6 +64,8 @@ case $SCEN in
   hot) $R --workload hot --rate 1000 --secs 15 >/dev/null; $R --workload hot --rate 150000 --secs 15 ;;
 esac
 kill -0 $SUT 2>/dev/null || { echo "SUT exited during the run" >&2; exit 1; }
+# Optional look at the live program, e.g. AFTER_HOOK='curl -s "$API/api/v2/audit/rank/slowest"'
+if [ -n "${AFTER_HOOK:-}" ]; then echo "--- after hook"; API="http://127.0.0.1:$API" bash -c "$AFTER_HOOK"; fi
 echo "--- mock"; tail -100 "$WORK/mock.log"
 if [ -n "$MOCK2" ]; then echo "--- mock2"; sed 's/^mock /mock2 /' "$WORK/mock2.log" | tail -100; fi
 } 2>&1 | tee "$OUT" | grep -E 'SUMMARY|PHASE|cold_rss|idle_rss|flush'

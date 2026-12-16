@@ -309,11 +309,26 @@ impl Health {
             return;
         }
         let now = Instant::now();
-        let n = self.unanswered.get() + 1;
-        self.unanswered.set(n);
-        let first = *self.first_unanswered.get().get_or_insert(now);
-        self.first_unanswered.set(Some(first));
-        if n >= DOWN_AFTER_UNANSWERED && now.duration_since(first) >= DOWN_AFTER_SILENCE {
+        self.unanswered.set(self.unanswered.get() + 1);
+        if self.first_unanswered.get().is_none() {
+            self.first_unanswered.set(Some(now));
+        }
+        self.still_silent(now);
+    }
+
+    /// Unanswered queries are still waiting at `now` and nothing has been
+    /// answered since they were counted: the upstream goes down once there are
+    /// enough of them and the first is old enough. A burst counted all at once
+    /// that is followed by no further traffic is thus still noticed.
+    pub(crate) fn still_silent(&self, now: Instant) {
+        if self.next_probe.get().is_some() || self.unanswered.get() < DOWN_AFTER_UNANSWERED {
+            return;
+        }
+        if self
+            .first_unanswered
+            .get()
+            .is_some_and(|first| now.duration_since(first) >= DOWN_AFTER_SILENCE)
+        {
             self.interval.set(PROBE_MIN);
             self.next_probe.set(Some(now + PROBE_MIN));
         }
@@ -680,5 +695,28 @@ mod health_tests {
         health.failed();
         assert!(health.is_down());
         assert!(!health.available(Instant::now()));
+    }
+    #[test]
+    fn a_burst_still_unanswered_later_marks_the_upstream_down_without_new_failures() {
+        let health = Health::default();
+        for _ in 0..3 {
+            health.failed();
+        }
+        let later = Instant::now() + DOWN_AFTER_SILENCE;
+        health.still_silent(later);
+        assert!(!health.is_down(), "three are not enough");
+        health.failed();
+        health.still_silent(Instant::now());
+        assert!(!health.is_down(), "the first must be 1.5 s old");
+        health.still_silent(later);
+        assert!(health.is_down());
+
+        let health = Health::default();
+        for _ in 0..4 {
+            health.failed();
+        }
+        health.answered();
+        health.still_silent(later);
+        assert!(!health.is_down(), "an answer ends the silence");
     }
 }

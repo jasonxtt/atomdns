@@ -275,6 +275,34 @@ fn queries_waiting_on_an_upstream_marked_down_fail_before_their_deadline() {
     stop.store(true, Ordering::SeqCst);
 }
 
+#[test]
+fn a_burst_to_a_silent_upstream_that_gets_no_more_queries_fails_before_its_deadline() {
+    let (address, stop) = udp_server(|_, _| None);
+    run(async {
+        let upstream = std::rc::Rc::new(Upstream::udp(address));
+        let started = Instant::now();
+        let waiting: Vec<_> = (0..8)
+            .map(|index| {
+                let upstream = std::rc::Rc::clone(&upstream);
+                tokio::task::spawn_local(async move {
+                    let cancel = TransportCancellation::new();
+                    let result = upstream
+                        .exchange(&query(index, "burst.example"), deadline(5000), &cancel)
+                        .await;
+                    (result.unwrap_err(), started.elapsed())
+                })
+            })
+            .collect();
+        for task in waiting {
+            let (error, elapsed) = task.await.unwrap();
+            assert!(!error.is_timeout(), "{error}");
+            assert!(elapsed < Duration::from_millis(3600), "{elapsed:?}");
+        }
+        assert!(upstream.is_down());
+    });
+    stop.store(true, Ordering::SeqCst);
+}
+
 /// Marks `upstream` down with timed-out queries (4 over more than 1.5 s) and
 /// waits until it is due for a probe.
 async fn mark_down(upstream: &Upstream, name: &str) {

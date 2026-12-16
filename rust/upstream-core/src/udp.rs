@@ -336,6 +336,11 @@ fn sweep(sock: &Sock, pool: &PoolInner, silence: Duration) {
     for _ in 0..failures {
         pool.health.failed();
     }
+    // Silent queries still waiting keep the silence going even without new
+    // failures (a burst counted at once, then no more traffic).
+    if sock.slots.borrow().values().any(|slot| slot.counted) {
+        pool.health.still_silent(now);
+    }
     // Once the upstream counts as down, a query that has been silent this long
     // (a probe included) fails now instead of at its deadline.
     if pool.health.is_down() {
