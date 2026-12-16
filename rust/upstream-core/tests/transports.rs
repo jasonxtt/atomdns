@@ -233,12 +233,10 @@ fn silent_upstream_is_marked_down_and_an_answer_restores_it() {
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
-        // A sweep (every 200 ms) has counted the fourth expiry by now, and
-        // the first back-off (500 ms) is still running.
+        // A sweep (every 200 ms) has counted the fourth expiry by now.
         assert!(upstream.is_down());
-        assert!(!upstream.available());
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert!(upstream.available(), "due for a probe after the back-off");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(upstream.available(), "due for a probe");
         answering.store(true, Ordering::SeqCst);
         upstream
             .exchange(&query(9, "back.example"), deadline(2000), &cancel)
@@ -295,7 +293,7 @@ async fn mark_down(upstream: &Upstream, name: &str) {
 }
 
 #[test]
-fn a_cancelled_or_dropped_probe_leaves_the_upstream_due_for_another() {
+fn probes_continue_after_a_cancelled_dropped_or_failed_probe_and_an_answer_restores() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let answering = Arc::new(AtomicBool::new(false));
@@ -317,7 +315,8 @@ fn a_cancelled_or_dropped_probe_leaves_the_upstream_due_for_another() {
         let upstream = Upstream::new(config(Protocol::Tcp, address)).unwrap();
         mark_down(&upstream, "silent.example").await;
 
-        // The probe loses a race: its caller cancels it.
+        // The probe loses a race: its caller cancels it. Probes do not wait
+        // for each other, so the next one goes through after the interval.
         let cancel = TransportCancellation::new();
         let race = query(10, "race.example");
         let probe = upstream.exchange(&race, deadline(2000), &cancel);
@@ -330,7 +329,8 @@ fn a_cancelled_or_dropped_probe_leaves_the_upstream_due_for_another() {
             matches!(result, Err(UpstreamError::Cancelled(_))),
             "{result:?}"
         );
-        assert!(upstream.available(), "a cancelled probe is released");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(upstream.available(), "probed again after a cancelled probe");
 
         // The probe's future is dropped mid-flight.
         let cancel = TransportCancellation::new();
@@ -339,15 +339,20 @@ fn a_cancelled_or_dropped_probe_leaves_the_upstream_due_for_another() {
             _ = upstream.exchange(&dropped, deadline(2000), &cancel) => panic!("no answer expected"),
             () = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
-        assert!(upstream.available(), "a dropped probe is released");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(upstream.available(), "probed again after a dropped probe");
 
-        // A probe that times out backs off.
+        // A probe that times out: still down, the next probe comes within a second.
         let error = upstream
             .exchange(&query(12, "probe.example"), deadline(200), &cancel)
             .await
             .unwrap_err();
         assert!(error.is_timeout());
-        assert!(!upstream.available(), "backing off after a failed probe");
+        assert!(upstream.is_down());
+        assert!(
+            !upstream.available(),
+            "the next probe waits for the interval"
+        );
 
         // Once the upstream answers again, the next probe restores it.
         answering.store(true, Ordering::SeqCst);
