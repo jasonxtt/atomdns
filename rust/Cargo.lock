@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "atomdns-native-host"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "atomdns-cache-core",
  "atomdns-dns-core",
