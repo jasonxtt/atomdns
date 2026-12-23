@@ -513,7 +513,7 @@ impl Requery {
         if seq <= *guard {
             return Ok(());
         }
-        crate::rule_sources::write_atomically(file, bytes)
+        crate::atomic_file::write(file, bytes)
             .map_err(|error| format!("{}: {error}", file.display()))?;
         *guard = seq;
         Ok(())
@@ -727,7 +727,7 @@ impl Requery {
                     .next()
                     .and_then(|path| path.strip_prefix("/plugins/"))
                     .and_then(|rest| rest.strip_suffix("/flush"))
-                    .and_then(crate::api::decode_plugin_tag)
+                    .and_then(crate::percent::decode)
                     .is_some_and(|tag| protected.iter().any(|have| *have == *tag)),
                 Target::Http(_) => false,
             };

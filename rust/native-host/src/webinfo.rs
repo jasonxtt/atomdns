@@ -77,9 +77,8 @@ impl WebInfo {
         )
         .into_bytes();
         let file = self.file.clone();
-        let saved = crate::transaction::blocking_io(move || {
-            crate::rule_sources::write_atomically(&file, &bytes)
-        });
+        let saved =
+            crate::transaction::blocking_io(move || crate::atomic_file::write(&file, &bytes));
         if !matches!(saved, Ok(Ok(()))) {
             return json_error(500, "Failed to save data to file");
         }

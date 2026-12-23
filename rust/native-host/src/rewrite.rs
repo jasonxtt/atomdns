@@ -523,7 +523,7 @@ impl Rewrite {
         let count = set.len();
         *self.rules.borrow_mut() = Rc::new(set);
         let written = crate::transaction::blocking_io(move || {
-            crate::rule_sources::write_atomically(&file, content.as_bytes())
+            crate::atomic_file::write(&file, content.as_bytes())
         });
         match written {
             Ok(Ok(())) => Reply {

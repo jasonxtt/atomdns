@@ -180,7 +180,7 @@ impl Profile {
         if read_state(&self.base)? != self.expected_state {
             return Err(error("group state changed before startup recovery"));
         }
-        crate::runtime_snapshot::write_durably(&self.base.join(GENERATED), &self.generated)
+        crate::atomic_file::write(&self.base.join(GENERATED), &self.generated)
             .map_err(|e| error(format!("generated config recovery: {e}")))?;
         Ok(self.sweep_orphans())
     }

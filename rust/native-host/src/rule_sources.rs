@@ -15,7 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use atomdns_matcher_core::{
@@ -626,7 +626,7 @@ impl RuleSources {
         let item = match item {
             None => None,
             Some(raw) if raw.is_empty() || raw.contains('/') => return Reply::not_found(),
-            Some(raw) => match crate::api::decode_plugin_tag(raw) {
+            Some(raw) => match crate::percent::decode(raw) {
                 Some(decoded) => Some(decoded.into_owned()),
                 None => return Reply::not_found(),
             },
@@ -734,7 +734,7 @@ impl RuleSources {
         let result = on_build_thread(move || {
             let rules = providers::load_light(&spec, None).map_err(|e| e.to_string())?;
             let file = spec.writable_file().expect("checked").to_path_buf();
-            write_atomically(&file, &rule_lines(rules.iter().map(|e| e.rule.as_str())))
+            crate::atomic_file::write(&file, &rule_lines(rules.iter().map(|e| e.rule.as_str())))
                 .map_err(|e| e.to_string())
         })
         .await;
@@ -777,7 +777,7 @@ impl RuleSources {
         let count = values.len();
         let guard = provider.mutate.lock().await;
         let bytes = rule_lines(values.iter().map(String::as_str));
-        match tokio::task::spawn_blocking(move || write_atomically(&file, &bytes)).await {
+        match tokio::task::spawn_blocking(move || crate::atomic_file::write(&file, &bytes)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Reply::error(500, &error.to_string()),
             Err(error) => return Reply::error(500, &error.to_string()),
@@ -1189,7 +1189,7 @@ async fn save_manifest(
     }
     let bytes = manifest_bytes(provider.kind, &mut sources);
     let path = owner.spec.manifest.clone();
-    match tokio::task::spawn_blocking(move || write_atomically(&path, &bytes)).await {
+    match tokio::task::spawn_blocking(move || crate::atomic_file::write(&path, &bytes)).await {
         Ok(Ok(())) => {
             *owner.sources.borrow_mut() = sources;
             Ok(())
@@ -1404,7 +1404,7 @@ fn store_download(
         Kind::Light => return Err("not a downloadable provider".to_owned()),
     };
     let content = stored.content.as_deref().unwrap_or(bytes);
-    write_atomically(file, content)
+    crate::atomic_file::write(file, content)
         .map_err(|error| format!("write {}: {error}", file.display()))?;
     let skipped = if stored.skipped.total() > 0 {
         format!(" ({})", stored.skipped.summary())
@@ -1918,38 +1918,9 @@ fn rule_lines<'a>(rules: impl Iterator<Item = &'a str>) -> Vec<u8> {
     bytes
 }
 
-/// Replaces `path` through a same-directory temporary file and a rename,
-/// creating the directory when needed. A failure removes the temporary file
-/// and leaves `path` untouched.
-pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(directory)?;
-    let name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
-    })?;
-    let mut temporary = std::ffi::OsString::from(".");
-    temporary.push(name);
-    temporary.push(format!(
-        ".tmp-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let temporary = directory.join(temporary);
-    let outcome =
-        std::fs::write(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, path));
-    if outcome.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    outcome
-}
-
 fn decode_query(value: &str) -> String {
     let value = value.replace('+', " ");
-    crate::api::decode_plugin_tag(&value).map_or(value.clone(), std::borrow::Cow::into_owned)
+    crate::percent::decode(&value).map_or(value.clone(), std::borrow::Cow::into_owned)
 }
 
 fn now_text() -> String {
@@ -2160,28 +2131,6 @@ mod tests {
         assert_eq!(&id[14..15], "4");
         assert!(matches!(&id[19..20], "8" | "9" | "a" | "b"));
         assert_ne!(id, new_uuid().unwrap());
-    }
-
-    #[test]
-    fn atomic_writes_replace_or_leave_the_target() {
-        let root = std::env::temp_dir().join(format!("rule-sources-write-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let target = root.join("deep/dir/file.json");
-        write_atomically(&target, b"one").unwrap();
-        write_atomically(&target, b"two").unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"two");
-        // A directory in the way of the rename fails without touching it.
-        let blocked = root.join("blocked");
-        std::fs::create_dir_all(blocked.join("child")).unwrap();
-        assert!(write_atomically(&blocked, b"x").is_err());
-        assert!(blocked.join("child").is_dir());
-        let leftovers: Vec<_> = std::fs::read_dir(&root)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
-            .collect();
-        assert!(leftovers.is_empty());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn store(

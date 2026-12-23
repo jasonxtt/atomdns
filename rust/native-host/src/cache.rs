@@ -1146,43 +1146,19 @@ impl Drop for CommitGuard {
         self.owner.blocked.set(false);
     }
 }
-static DUMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn persist_dump(
     path: &std::path::Path,
     bytes: &[u8],
     fault: crate::managed::PersistFault,
 ) -> std::io::Result<()> {
-    use crate::managed::PersistFault;
-    use std::io::Write;
-    let parent = path
+    // The directory of `dump_file` is the operator's: a missing one is an error.
+    if let Some(parent) = path
         .parent()
-        .ok_or_else(|| std::io::Error::other("dump target has no parent"))?;
-    let number = DUMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temporary = parent.join(format!(
-        ".atomdns-cache-{}-{number}.tmp",
-        std::process::id()
-    ));
-    let mut created = false;
-    let result = (|| {
-        if fault == PersistFault::WriteTemp {
-            return Err(std::io::Error::other("injected temporary write failure"));
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        created = true;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        if fault == PersistFault::Rename {
-            return Err(std::io::Error::other("injected rename failure"));
-        }
-        std::fs::rename(&temporary, path)
-    })();
-    if result.is_err() && created {
-        let _ = std::fs::remove_file(&temporary);
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::metadata(parent)?;
     }
-    result
+    crate::managed::persist_with_fault(path, bytes, fault)
 }
 struct RefreshGuard {
     owner: Rc<CacheOwner>,

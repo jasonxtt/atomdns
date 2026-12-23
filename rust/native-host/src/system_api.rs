@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::config::CompiledConfig;
-use crate::rule_sources::{Reply, write_atomically};
+use crate::rule_sources::Reply;
 use crate::runtime_snapshot::RuntimeControl;
 
 const PORT_FILE: &str = "webinfo/webui_port_settings.json";
@@ -80,7 +80,7 @@ pub(crate) fn with_saved_port(root: &Path, configured: SocketAddr) -> SocketAddr
 fn save_port(root: &Path, port: u16) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(&serde_json::json!({ "port": port }))
         .map_err(std::io::Error::other)?;
-    write_atomically(&root.join(PORT_FILE), &bytes)
+    crate::atomic_file::write(&root.join(PORT_FILE), &bytes)
 }
 
 /// The numeric `port` of a request body as the reference's decoder reads it: absent or

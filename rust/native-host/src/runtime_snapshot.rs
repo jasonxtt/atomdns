@@ -216,19 +216,19 @@ impl FileCommit {
             let empty = crate::cache_dump::encode(&[])
                 .map_err(|error| ApplyFailure::Failed(error.to_string()))?;
             for dump in &self.cache_dumps {
-                write_durably(dump, &empty).map_err(|error| {
+                crate::atomic_file::write(dump, &empty).map_err(|error| {
                     ApplyFailure::Failed(format!("{}: {error}", dump.display()))
                 })?;
             }
         }
         if let Some(derived) = &self.derived {
-            write_durably(&derived.path, &derived.bytes)
+            crate::atomic_file::write(&derived.path, &derived.bytes)
                 .map_err(|error| ApplyFailure::Failed(error.to_string()))?;
         }
-        if let Err(error) = write_durably(&self.path, &self.bytes) {
+        if let Err(error) = crate::atomic_file::write(&self.path, &self.bytes) {
             if let Some(derived) = &self.derived {
                 let rollback = match &derived.expected {
-                    Some(bytes) => write_durably(&derived.path, bytes),
+                    Some(bytes) => crate::atomic_file::write(&derived.path, bytes),
                     None => std::fs::remove_file(&derived.path),
                 };
                 if let Err(rollback) = rollback {
@@ -244,48 +244,6 @@ impl FileCommit {
         }
         Ok(())
     }
-}
-
-/// Replaces `path` so that after a crash it holds either the old or the new
-/// bytes. The renamed file is the commit point: everything that can fail
-/// happens before it (the temporary file is flushed, a directory created for
-/// the first save is made durable in its parent), and flushing the directory
-/// entry afterwards is best effort, because a failure there cannot be undone
-/// and the running generation must agree with the file that now holds the
-/// new bytes.
-pub(crate) fn write_durably(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    if !parent.exists() {
-        std::fs::create_dir_all(parent)?;
-        if let Some(grandparent) = parent
-            .parent()
-            .filter(|grandparent| !grandparent.as_os_str().is_empty())
-        {
-            std::fs::File::open(grandparent)?.sync_all()?;
-        }
-    }
-    let mut name = path
-        .file_name()
-        .ok_or_else(|| std::io::Error::other("path has no file name"))?
-        .to_os_string();
-    name.push(format!(".tmp-{}", std::process::id()));
-    let temporary = parent.join(name);
-    let written = (|| {
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-        return written;
-    }
-    let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -1794,6 +1752,36 @@ mod file_commit_tests {
             derived: None,
             inputs: crate::special_groups::CandidateInputSet::default(),
         }
+    }
+
+    #[test]
+    fn a_failed_state_write_restores_the_derived_file() {
+        let dir = std::env::temp_dir().join(format!("file-commit-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("webinfo/settings.json");
+        let derived = dir.join("sub_config/special_groups.yaml");
+        let attempt = |expected: Option<&[u8]>| {
+            let mut commit = commit(&dir, Some(b"old"));
+            commit.derived = Some(super::DerivedFile {
+                path: derived.clone(),
+                expected: expected.map(<[u8]>::to_vec),
+                bytes: b"new derived".to_vec(),
+            });
+            assert!(matches!(commit.write(), Err(ApplyFailure::Failed(_))));
+        };
+        crate::atomic_file::write(&state, b"old").unwrap();
+        crate::atomic_file::blocked()
+            .lock()
+            .unwrap()
+            .insert(state.clone());
+        attempt(None);
+        assert!(!derived.exists());
+        crate::atomic_file::write(&derived, b"old derived").unwrap();
+        attempt(Some(b"old derived"));
+        crate::atomic_file::blocked().lock().unwrap().remove(&state);
+        assert_eq!(std::fs::read(&derived).unwrap(), b"old derived");
+        assert_eq!(std::fs::read(&state).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

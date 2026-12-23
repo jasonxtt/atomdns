@@ -441,14 +441,7 @@ async fn redirect<W: AsyncWrite + Unpin>(
     target: &str,
 ) -> io::Result<()> {
     // Encode decoded filesystem segments back into a URL, preserving only path separators.
-    let mut encoded = String::new();
-    for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
+    let encoded = crate::percent::encode_path(path);
     match crate::static_ui::redirect_target(&encoded, target) {
         Some(location) => header(writer, 301, 0, &format!("Location: {location}\r\n")).await,
         None => header(writer, 404, 0, "").await,

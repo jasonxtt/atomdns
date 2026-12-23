@@ -13,7 +13,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,6 @@ use crate::udp::{drain_tasks, reap_one_task};
 
 pub(crate) const AUDIT_SETTINGS_FILENAME: &str = "audit_settings.json";
 const MAX_AUDIT_CAPACITY: usize = 400_000;
-static AUDIT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Default)]
 pub(crate) struct AuditPersistenceFaults {
@@ -143,36 +142,23 @@ fn write_audit_settings(
     capacity: usize,
     faults: &AuditPersistenceFaults,
 ) -> io::Result<()> {
-    let directory = root.join("webinfo");
-    std::fs::create_dir_all(&directory)?;
     let bytes =
         serde_json::to_vec_pretty(&SavedAuditSettings { capacity }).map_err(io::Error::other)?;
     let mut bytes = bytes;
     bytes.push(b'\n');
-    let counter = AUDIT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temporary = directory.join(format!(
-        ".{AUDIT_SETTINGS_FILENAME}.tmp.{}.{}",
-        std::process::id(),
-        counter
-    ));
-    let result = (|| {
-        if faults.take_temp_write_failure() {
-            return Err(io::Error::other(
-                "injected audit settings temp-write failure",
-            ));
-        }
-        std::fs::write(&temporary, &bytes)?;
-        if faults.take_final_replace_failure() {
-            return Err(io::Error::other(
-                "injected audit settings final-replace failure",
-            ));
-        }
-        std::fs::rename(&temporary, directory.join(AUDIT_SETTINGS_FILENAME))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    if faults.take_temp_write_failure() {
+        return Err(io::Error::other(
+            "injected audit settings temp-write failure",
+        ));
     }
-    result
+    let path = audit_settings_path(root);
+    let staged = crate::atomic_file::Staged::new(&path, &bytes)?;
+    if faults.take_final_replace_failure() {
+        return Err(io::Error::other(
+            "injected audit settings final-replace failure",
+        ));
+    }
+    staged.commit()
 }
 
 async fn persist_and_publish_audit_capacity(
@@ -1038,27 +1024,6 @@ enum AuditV2Route {
     RankSlowest,
 }
 
-pub(crate) fn decode_plugin_tag(tag: &str) -> Option<std::borrow::Cow<'_, str>> {
-    if !tag.contains('%') {
-        return Some(std::borrow::Cow::Borrowed(tag));
-    }
-    let mut bytes = Vec::with_capacity(tag.len());
-    let mut position = 0;
-    while position < tag.len() {
-        if tag.as_bytes()[position] == b'%' {
-            let pair = tag.as_bytes().get(position + 1..position + 3)?;
-            let high = char::from(pair[0]).to_digit(16)?;
-            let low = char::from(pair[1]).to_digit(16)?;
-            bytes.push((high * 16 + low) as u8);
-            position += 3;
-        } else {
-            bytes.push(tag.as_bytes()[position]);
-            position += 1;
-        }
-    }
-    String::from_utf8(bytes).ok().map(std::borrow::Cow::Owned)
-}
-
 fn route(target: &str) -> Route<'_> {
     // Go's `/show` ignores the query string; the UI sends `?limit=10000`.
     let path = target.split_once('?').map_or(target, |(path, _query)| path);
@@ -1093,7 +1058,7 @@ fn route(target: &str) -> Route<'_> {
                 if raw_tag.is_empty() || raw_tag.contains('/') {
                     Route::Unknown
                 } else {
-                    match decode_plugin_tag(raw_tag) {
+                    match crate::percent::decode(raw_tag) {
                         Some(tag)
                             if !tag.is_empty()
                                 && !tag.contains('/')
@@ -1111,7 +1076,7 @@ fn route(target: &str) -> Route<'_> {
     }
     if let Some(rest) = path.strip_prefix("/plugins/") {
         if let Some((raw_tag, _action)) = rest.split_once('/') {
-            if let Some(decoded_tag) = decode_plugin_tag(raw_tag) {
+            if let Some(decoded_tag) = crate::percent::decode(raw_tag) {
                 if let Some(slot_text) = decoded_tag.strip_prefix("special_route_") {
                     let slot = slot_text
                         .parse::<u32>()
@@ -1156,10 +1121,12 @@ fn route(target: &str) -> Route<'_> {
         return Route::Unknown;
     }
     match action {
-        "show" | "save" | "post" | "flush" | "dump" | "load_dump" => match decode_plugin_tag(tag) {
-            Some(tag) => Route::Plugin { tag, action },
-            None => Route::Unknown,
-        },
+        "show" | "save" | "post" | "flush" | "dump" | "load_dump" => {
+            match crate::percent::decode(tag) {
+                Some(tag) => Route::Plugin { tag, action },
+                None => Route::Unknown,
+            }
+        }
         _ => Route::Unknown,
     }
 }
@@ -1358,7 +1325,7 @@ async fn local_plugin_reply(
         .map_or(request.target.as_str(), |(path, _)| path);
     let rest = path.strip_prefix("/plugins/")?;
     let (raw_tag, action) = rest.split_once('/').unwrap_or((rest, ""));
-    let tag = decode_plugin_tag(raw_tag)?;
+    let tag = crate::percent::decode(raw_tag)?;
     let not_found = || crate::rule_sources::Reply {
         status: 404,
         content_type: Some("text/plain; charset=utf-8"),
@@ -1446,7 +1413,7 @@ fn rule_source_path(target: &str) -> Option<(std::borrow::Cow<'_, str>, &str)> {
     if raw_tag.is_empty() {
         return None;
     }
-    Some((decode_plugin_tag(raw_tag)?, rest))
+    Some((crate::percent::decode(raw_tag)?, rest))
 }
 
 #[derive(Serialize)]
@@ -1962,41 +1929,6 @@ struct AuditPage {
     limit: usize,
 }
 
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn decode_query_component(value: &str) -> Result<String, ()> {
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'+' => decoded.push(b' '),
-            b'%' => {
-                let high = bytes
-                    .get(index + 1)
-                    .and_then(|byte| hex_value(*byte))
-                    .ok_or(())?;
-                let low = bytes
-                    .get(index + 2)
-                    .and_then(|byte| hex_value(*byte))
-                    .ok_or(())?;
-                decoded.push((high << 4) | low);
-                index += 2;
-            }
-            byte => decoded.push(byte),
-        }
-        index += 1;
-    }
-    String::from_utf8(decoded).map_err(|_| ())
-}
-
 fn query_pairs(target: &str) -> Result<Vec<(String, String)>, String> {
     let Some((_, query)) = target.split_once('?') else {
         return Ok(Vec::new());
@@ -2010,8 +1942,8 @@ fn query_pairs(target: &str) -> Result<Vec<(String, String)>, String> {
         .map(|part| {
             let (key, value) = part.split_once('=').unwrap_or((part, ""));
             Ok((
-                decode_query_component(key).map_err(|_| "invalid audit query encoding")?,
-                decode_query_component(value).map_err(|_| "invalid audit query encoding")?,
+                crate::percent::decode_query(key).ok_or("invalid audit query encoding")?,
+                crate::percent::decode_query(value).ok_or("invalid audit query encoding")?,
             ))
         })
         .collect()

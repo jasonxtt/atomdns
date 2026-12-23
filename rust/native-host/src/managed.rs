@@ -9,8 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
-use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -347,58 +346,29 @@ impl DomainSetHandle {
     }
 }
 
-/// Writes `rules` to `path` through a same-directory temporary file and a
-/// final rename. A failure removes the temporary file and never touches the
-/// existing target. This gives whole-file replacement and process-restart
-/// retention; it does not claim power-loss durability.
+/// Replaces the rule file `path` with `rules`, one per line. A failure never
+/// touches the existing file.
 pub(crate) fn persist_rules_atomically(
     path: &Path,
     rules: &[String],
     fault: PersistFault,
 ) -> io::Result<()> {
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "rule file has no file name"))?;
-    let mut temporary_name = std::ffi::OsString::from(".");
-    temporary_name.push(name);
-    temporary_name.push(format!(".tmp-{}", std::process::id()));
-    let temporary = directory.join(temporary_name);
-
-    let outcome = write_temporary_and_replace(&temporary, path, rules, fault);
-    if outcome.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    let mut bytes = Vec::with_capacity(rules.iter().map(|rule| rule.len() + 1).sum());
+    for rule in rules {
+        bytes.extend_from_slice(rule.as_bytes());
+        bytes.push(b'\n');
     }
-    outcome
+    persist_with_fault(path, &bytes, fault)
 }
 
-fn write_temporary_and_replace(
-    temporary: &Path,
-    target: &Path,
-    rules: &[String],
-    fault: PersistFault,
-) -> io::Result<()> {
+/// [`crate::atomic_file::write`] with the failure a test armed.
+pub(crate) fn persist_with_fault(path: &Path, bytes: &[u8], fault: PersistFault) -> io::Result<()> {
     if fault == PersistFault::WriteTemp {
-        // Leave a real temporary file behind so the cleanup path is exercised.
-        let mut partial = File::create(temporary)?;
-        partial.write_all(b"# injected partial write\n")?;
-        partial.flush()?;
         return Err(io::Error::other("injected temporary-write failure"));
     }
-    {
-        let file = File::create(temporary)?;
-        let mut writer = BufWriter::new(file);
-        for rule in rules {
-            writer.write_all(rule.as_bytes())?;
-            writer.write_all(b"\n")?;
-        }
-        writer.flush()?;
-    }
+    let staged = crate::atomic_file::Staged::new(path, bytes)?;
     if fault == PersistFault::Rename {
         return Err(io::Error::other("injected final replace failure"));
     }
-    std::fs::rename(temporary, target)
+    staged.commit()
 }

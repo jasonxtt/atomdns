@@ -1139,7 +1139,7 @@ fn persist(
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    crate::rule_sources::write_atomically(path, bytes)
+    crate::atomic_file::write(path, bytes)
 }
 
 fn reply(status: u16, content_type: Option<&'static str>, body: Vec<u8>) -> Reply {
@@ -1180,7 +1180,7 @@ impl Query {
 
 fn decode(value: &str) -> String {
     let value = value.replace('+', " ");
-    crate::api::decode_plugin_tag(&value).map_or(value.clone(), std::borrow::Cow::into_owned)
+    crate::percent::decode(&value).map_or(value.clone(), std::borrow::Cow::into_owned)
 }
 
 #[cfg(test)]

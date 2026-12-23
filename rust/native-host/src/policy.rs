@@ -814,9 +814,7 @@ pub(crate) fn persist_ip_seeds(config: &mut crate::config::CompiledConfig) {
                 continue;
             }
         }
-        if let Err(error) =
-            crate::runtime_snapshot::write_durably(&seed.file, seed.content.as_bytes())
-        {
+        if let Err(error) = crate::atomic_file::write(&seed.file, seed.content.as_bytes()) {
             crate::diag::warn_line!(
                 "ip_set seed not written for {}: {error}",
                 seed.file.display()

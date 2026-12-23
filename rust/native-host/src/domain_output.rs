@@ -834,7 +834,7 @@ fn text(status: u16, body: &str) -> Reply {
 
 fn decode(value: &str) -> String {
     let value = value.replace('+', " ");
-    crate::api::decode_plugin_tag(&value).map_or(value.clone(), std::borrow::Cow::into_owned)
+    crate::percent::decode(&value).map_or(value.clone(), std::borrow::Cow::into_owned)
 }
 
 /// AD and CD of a query wire. The reference also tests EDNS DO, but it does so
@@ -946,7 +946,7 @@ fn persist(
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    crate::rule_sources::write_atomically(path, bytes)
+    crate::atomic_file::write(path, bytes)
 }
 
 #[cfg(test)]

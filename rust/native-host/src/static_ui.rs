@@ -15,26 +15,17 @@ pub(crate) fn decoded_path(target: &str) -> Option<String> {
         if index > 0 {
             result.push('/');
         }
-        let mut bytes = Vec::new();
-        let mut input = component.bytes();
-        while let Some(byte) = input.next() {
-            let byte = if byte == b'%' {
-                let high = char::from(input.next()?).to_digit(16)?;
-                let low = char::from(input.next()?).to_digit(16)?;
-                u8::try_from(high * 16 + low).ok()?
-            } else {
-                byte
-            };
-            if byte == 0 || byte == b'/' || byte == b'\\' || byte.is_ascii_control() {
-                return None;
-            }
-            bytes.push(byte);
+        let part = crate::percent::decode(component)?;
+        if part
+            .bytes()
+            .any(|byte| matches!(byte, b'/' | b'\\') || byte.is_ascii_control())
+        {
+            return None;
         }
-        let part = std::str::from_utf8(&bytes).ok()?;
         if part == "." || part == ".." {
             return None;
         }
-        result.push_str(part);
+        result.push_str(&part);
     }
     Some(result)
 }
@@ -68,22 +59,12 @@ pub(crate) fn redirect_target(path: &str, target: &str) -> Option<String> {
     let Some((_, query)) = target.split_once('?') else {
         return Some(path.to_owned());
     };
-    let mut bytes = Vec::new();
-    let mut input = query.bytes();
-    while let Some(byte) = input.next() {
-        let byte = if byte == b'%' {
-            let high = char::from(input.next()?).to_digit(16)?;
-            let low = char::from(input.next()?).to_digit(16)?;
-            u8::try_from(high * 16 + low).ok()?
-        } else {
-            byte
-        };
-        if byte.is_ascii_control() {
-            return None;
-        }
-        bytes.push(byte);
+    if crate::percent::decode(query)?
+        .bytes()
+        .any(|byte| byte.is_ascii_control())
+    {
+        return None;
     }
-    std::str::from_utf8(&bytes).ok()?;
     Some(format!("{path}?{query}"))
 }
 

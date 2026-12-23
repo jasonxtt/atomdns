@@ -28,6 +28,8 @@ atomdns-dns-core = { path = "../dns-core" }
 atomdns-matcher-core = { path = "../matcher-core" }
 atomdns-sequence-core = { path = "../sequence-core" }
 atomdns-upstream-core = { path = "../upstream-core" }
+# Already in the graph through `url`.
+percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 getrandom = { version = "0.4.3", default-features = false, features = ["std"] }
@@ -37,6 +39,8 @@ rustls = { version = ">=0.23.46, <0.23.48", default-features = false, features =
 rustls-native-certs = "0.8"
 socket2 = "0.6"
 ring = "=0.17.14"
+# Atomic file replacement (atomic_file.rs).
+tempfile = { version = "3.27", default-features = false }
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["rt", "signal"] }
 tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring", "tls12"] }

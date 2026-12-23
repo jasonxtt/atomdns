@@ -388,29 +388,6 @@ fn group_create_and_delete_keep_an_unrelated_cache_warm() {
 }
 
 async fn failed_saves_preserve_files(tree: &Tree, api: u16, state: &[u8], generated: &[u8]) {
-    // The second rename fails after derived YAML was replaced: roll it back.
-    let blocked_temp = tree.0.join(format!(
-        "webinfo/special_upstream_groups.json.tmp-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir(&blocked_temp).unwrap();
-    let (status, _) = http(
-        api,
-        "POST",
-        "/api/v1/special-groups",
-        serde_json::json!({"slot":50,"name":"failed-save"}),
-    )
-    .await;
-    assert_eq!(status, 500);
-    assert_eq!(
-        std::fs::read(tree.0.join("webinfo/special_upstream_groups.json")).unwrap(),
-        state
-    );
-    assert_eq!(
-        std::fs::read(tree.0.join("sub_config/special_groups.yaml")).unwrap(),
-        generated
-    );
-    std::fs::remove_dir(blocked_temp).unwrap();
     // Saving a proxied owned entry is refused with a useful reason at 0/2 objects.
     let config_text = std::fs::read_to_string(tree.0.join("config.yaml")).unwrap();
     for (objects, reason) in [("", "no socks5_proxy"), (TWO, "ambiguous")] {

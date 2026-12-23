@@ -3,6 +3,7 @@
 
 mod api;
 mod assembly;
+mod atomic_file;
 mod bind;
 pub mod build_identity;
 mod cache;
@@ -24,6 +25,7 @@ mod managed_ip;
 mod matchers;
 mod memory;
 mod observer;
+mod percent;
 mod plugins;
 mod policy;
 mod process_metrics;

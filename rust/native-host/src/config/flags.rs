@@ -573,7 +573,7 @@ pub(crate) fn persist_migration(config: &mut super::CompiledConfig) {
     let mut settings = config.settings.clone();
     settings.flags = Some(differences(&config.flags));
     let bytes = settings.to_bytes();
-    if let Err(error) = crate::runtime_snapshot::write_durably(&path, &bytes) {
+    if let Err(error) = crate::atomic_file::write(&path, &bytes) {
         crate::diag::warn_line!("feature_flag migration not written: {error}");
         return;
     }
