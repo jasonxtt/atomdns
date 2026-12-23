@@ -965,8 +965,16 @@ fn an_update_is_refused_without_touching_anything_when_a_check_fails() {
 
 fn settle_after_guard(host: &Host) {
     // The service is the same process throughout; wait for the final program to be ready.
+    // Once `verified` is written, the candidate already reports `idle` for the moment until
+    // the guard stops it, so the main process must have stopped being the guard first.
+    let cmdline = format!("/proc/{}/cmdline", host.child.id());
     wait_until("the guard finished and the service is back", 60, || {
-        host.health()
+        std::fs::read(&cmdline).is_ok_and(|args| {
+            !args
+                .split(|byte| *byte == 0)
+                .any(|arg| arg == b"update-guard")
+        }) && host
+            .health()
             .is_some_and(|health| health["update"]["state"] == "idle")
             && host
                 .transactions()
