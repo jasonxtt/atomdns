@@ -1,0 +1,38 @@
+name: Dependency audit
+
+# Known vulnerabilities in the locked Rust and WebUI dependencies: weekly (new advisories come out for
+# unchanged locks), when a lock changes on main, or by hand.
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  push:
+    branches: [main]
+    paths:
+      - 'rust/Cargo.lock'
+      - 'rust/deny.toml'
+      - 'webui-log/package-lock.json'
+      - '.github/workflows/audit.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: rust/Cargo.toml
+          command: check advisories
+
+  webui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - working-directory: webui-log
+        run: npm audit --package-lock-only

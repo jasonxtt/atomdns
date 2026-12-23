@@ -1,0 +1,4 @@
+# `cargo deny check advisories` (.github/workflows/audit.yml): known vulnerabilities in rust/Cargo.lock.
+# An advisory that does not apply goes to `ignore` with the reason.
+[advisories]
+ignore = []
