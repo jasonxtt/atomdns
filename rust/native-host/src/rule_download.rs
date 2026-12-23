@@ -11,6 +11,7 @@ use std::time::Duration;
 use atomdns_upstream_core::TransportCancellation;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
+use hyper::header::{HeaderName, HeaderValue};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -49,6 +50,49 @@ pub(crate) struct Fetch<'a> {
     pub(crate) roots: Option<Arc<rustls::RootCertStore>>,
 }
 
+/// What a server names a version of a file by. Used only for the address that
+/// sent it, so a redirect elsewhere never carries it along.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Validators {
+    /// The address of the final answer, after redirects.
+    url: url::Url,
+    etag: Option<HeaderValue>,
+    modified: Option<HeaderValue>,
+}
+
+impl Validators {
+    fn of(url: &url::Url, headers: &hyper::HeaderMap) -> Option<Self> {
+        let etag = headers.get(hyper::header::ETAG).cloned();
+        let modified = headers.get(hyper::header::LAST_MODIFIED).cloned();
+        (etag.is_some() || modified.is_some()).then(|| Self {
+            url: url.clone(),
+            etag,
+            modified,
+        })
+    }
+
+    /// The condition to send to `url`. An `ETag` is used whatever the query,
+    /// which signed download links change every time; a date, which another
+    /// file may share or precede, only for the very same address.
+    fn condition(&self, url: &url::Url) -> Option<(HeaderName, &HeaderValue)> {
+        let same_file = self.url.origin() == url.origin() && self.url.path() == url.path();
+        match (&self.etag, &self.modified) {
+            (Some(etag), _) if same_file => Some((hyper::header::IF_NONE_MATCH, etag)),
+            (None, Some(date)) if self.url == *url => {
+                Some((hyper::header::IF_MODIFIED_SINCE, date))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The answer to [`fetch_changed`].
+pub(crate) enum Fetched {
+    Body(Vec<u8>, Option<Validators>),
+    /// 304: the file is still the one `known` came with.
+    Unchanged,
+}
+
 /// Downloads `fetch.url` and returns the body of the final 200 response.
 ///
 /// # Errors
@@ -59,7 +103,23 @@ pub(crate) async fn fetch(
     fetch: Fetch<'_>,
     cancel: &TransportCancellation,
 ) -> Result<Vec<u8>, String> {
-    let (status, body) = call(
+    match fetch_changed(fetch, None, cancel).await? {
+        Fetched::Body(body, _) => Ok(body),
+        Fetched::Unchanged => Err("bad status: 304".to_owned()),
+    }
+}
+
+/// [`fetch`], unless the file is still the version `known` came with.
+///
+/// # Errors
+///
+/// As [`fetch`].
+pub(crate) async fn fetch_changed(
+    fetch: Fetch<'_>,
+    known: Option<&Validators>,
+    cancel: &TransportCancellation,
+) -> Result<Fetched, String> {
+    let answer = exchange(
         Call {
             method: "GET",
             url: fetch.url,
@@ -71,13 +131,14 @@ pub(crate) async fn fetch(
             follow: true,
             error_body: false,
         },
+        known,
         cancel,
     )
     .await?;
-    if status == 200 {
-        Ok(body)
-    } else {
-        Err(format!("bad status: {status}"))
+    match answer.status {
+        200 => Ok(Fetched::Body(answer.body, answer.validators)),
+        304 if answer.conditional => Ok(Fetched::Unchanged),
+        status => Err(format!("bad status: {status}")),
     }
 }
 
@@ -92,21 +153,30 @@ pub(crate) async fn call(
     call: Call<'_>,
     cancel: &TransportCancellation,
 ) -> Result<(u16, Vec<u8>), String> {
+    let answer = exchange(call, None, cancel).await?;
+    Ok((answer.status, answer.body))
+}
+
+async fn exchange(
+    call: Call<'_>,
+    known: Option<&Validators>,
+    cancel: &TransportCancellation,
+) -> Result<Answer, String> {
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err("canceled by shutdown".to_owned()),
-        result = tokio::time::timeout(call.timeout, follow(&call)) => match result {
+        result = tokio::time::timeout(call.timeout, follow(&call, known)) => match result {
             Ok(result) => result,
             Err(_) => Err(format!("timed out after {}s", call.timeout.as_secs())),
         },
     }
 }
 
-async fn follow(call: &Call<'_>) -> Result<(u16, Vec<u8>), String> {
+async fn follow(call: &Call<'_>, known: Option<&Validators>) -> Result<Answer, String> {
     let mut url = url::Url::parse(call.url).map_err(|error| format!("invalid url: {error}"))?;
     for _ in 0..=MAX_REDIRECTS {
-        match call_once(&url, call).await? {
-            Reply::Done(status, body) => return Ok((status, body)),
+        match call_once(&url, call, known).await? {
+            Reply::Done(answer) => return Ok(answer),
             Reply::Redirect(location) => {
                 url = url
                     .join(&location)
@@ -117,15 +187,27 @@ async fn follow(call: &Call<'_>) -> Result<(u16, Vec<u8>), String> {
     Err(format!("stopped after {MAX_REDIRECTS} redirects"))
 }
 
+struct Answer {
+    status: u16,
+    body: Vec<u8>,
+    validators: Option<Validators>,
+    /// The request that got this answer had a condition.
+    conditional: bool,
+}
+
 enum Reply {
-    Done(u16, Vec<u8>),
+    Done(Answer),
     Redirect(String),
 }
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
-async fn call_once(url: &url::Url, call: &Call<'_>) -> Result<Reply, String> {
+async fn call_once(
+    url: &url::Url,
+    call: &Call<'_>,
+    known: Option<&Validators>,
+) -> Result<Reply, String> {
     let https = match url.scheme() {
         "http" => false,
         "https" => true,
@@ -173,6 +255,11 @@ async fn call_once(url: &url::Url, call: &Call<'_>) -> Result<Reply, String> {
     if call.body.is_some() {
         request = request.header(hyper::header::CONTENT_TYPE, "application/json");
     }
+    let condition = known.and_then(|known| known.condition(url));
+    let conditional = condition.is_some();
+    if let Some((name, value)) = condition {
+        request = request.header(name, value);
+    }
     let request = request
         .body(Full::new(Bytes::copy_from_slice(
             call.body.unwrap_or_default(),
@@ -195,8 +282,14 @@ async fn call_once(url: &url::Url, call: &Call<'_>) -> Result<Reply, String> {
             return Ok(Reply::Redirect(location.to_owned()));
         }
         if status != hyper::StatusCode::OK && !call.error_body {
-            return Ok(Reply::Done(status.as_u16(), Vec::new()));
+            return Ok(Reply::Done(Answer {
+                status: status.as_u16(),
+                body: Vec::new(),
+                validators: None,
+                conditional,
+            }));
         }
+        let validators = Validators::of(url, response.headers());
         let body = Limited::new(response.into_body(), call.max_bytes)
             .collect()
             .await
@@ -207,7 +300,12 @@ async fn call_once(url: &url::Url, call: &Call<'_>) -> Result<Reply, String> {
                     format!("read body: {error}")
                 }
             })?;
-        Ok(Reply::Done(status.as_u16(), body.to_bytes().to_vec()))
+        Ok(Reply::Done(Answer {
+            status: status.as_u16(),
+            body: body.to_bytes().to_vec(),
+            validators,
+            conditional,
+        }))
     };
     tokio::pin!(exchange);
     tokio::pin!(connection);
@@ -267,4 +365,51 @@ fn system_roots() -> Result<Arc<rustls::RootCertStore>, String> {
             }
         })
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validators(url: &str, etag: Option<&'static str>) -> Validators {
+        Validators {
+            url: url.parse().unwrap(),
+            etag: etag.map(HeaderValue::from_static),
+            modified: Some(HeaderValue::from_static("Tue, 22 Dec 2026 00:00:00 GMT")),
+        }
+    }
+
+    #[test]
+    fn a_condition_goes_only_to_the_address_it_came_from() {
+        let sent = |known: &Validators, url: &str| {
+            known
+                .condition(&url.parse().unwrap())
+                .map(|(name, _)| name.as_str().to_owned())
+        };
+        let tagged = validators("https://a.test/f.srs?sig=1", Some("\"1\""));
+        for url in [
+            "https://a.test/f.srs?sig=1",
+            "https://a.test:443/f.srs?sig=2",
+        ] {
+            assert_eq!(
+                sent(&tagged, url).as_deref(),
+                Some("if-none-match"),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://b.test/f.srs?sig=1",
+            "http://a.test/f.srs?sig=1",
+            "https://a.test:8443/f.srs?sig=1",
+            "https://a.test/v2/f.srs",
+        ] {
+            assert_eq!(sent(&tagged, url), None, "{url}");
+        }
+        let dated = validators("https://a.test/f?v=1", None);
+        assert_eq!(
+            sent(&dated, "https://a.test/f?v=1").as_deref(),
+            Some("if-modified-since")
+        );
+        assert_eq!(sent(&dated, "https://a.test/f?v=2"), None);
+    }
 }

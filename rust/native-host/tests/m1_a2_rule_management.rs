@@ -239,6 +239,8 @@ fn fast() -> RuleTiming {
 #[derive(Clone)]
 enum Answer {
     Body(Vec<u8>),
+    /// A body with a validator header; 304 to a request that names its value.
+    Version(&'static str, &'static str, Vec<u8>),
     Status(u16),
     Redirect(String),
     Stall,
@@ -249,6 +251,8 @@ enum Answer {
 struct Server {
     routes: Rc<RefCell<HashMap<String, Answer>>>,
     hits: Rc<RefCell<Vec<String>>>,
+    /// Path and condition headers of every request, in order.
+    conditions: Rc<RefCell<Vec<(String, String)>>>,
 }
 
 fn std_listener() -> std::net::TcpListener {
@@ -325,6 +329,13 @@ impl Server {
             .unwrap_or_default()
             .to_owned();
         self.hits.borrow_mut().push(path.clone());
+        let conditions: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("if-"))
+            .collect();
+        self.conditions
+            .borrow_mut()
+            .push((path.clone(), conditions.join(", ")));
         let answer = self.routes.borrow().get(&path).cloned();
         let reply = |status: &str, extra: &str, body: &[u8]| {
             let mut out = format!(
@@ -337,6 +348,14 @@ impl Server {
         };
         let bytes = match answer {
             Some(Answer::Body(body)) => reply("200 OK", "", &body),
+            Some(Answer::Version(name, value, body)) => {
+                let header = format!("{name}: {value}\r\n");
+                if conditions.iter().any(|line| line.ends_with(value)) {
+                    reply("304 Not Modified", &header, b"")
+                } else {
+                    reply("200 OK", &header, &body)
+                }
+            }
             Some(Answer::Slow(delay, body)) => {
                 tokio::time::sleep(delay).await;
                 reply("200 OK", "", &body)
@@ -986,6 +1005,89 @@ fn adguard_lists_are_managed_and_republish_the_direct_matcher() {
         assert_eq!(api(ports.api, "DELETE", "/plugins/adguard/rules/nope", "").await.status, 404);
         host.config().rule_sources().settle().await;
         assert_eq!(rcode(ports.dns, "old-ads.test").await, 9);
+        shutdown.cancel();
+        task.await.unwrap();
+    });
+}
+
+#[test]
+fn an_unchanged_source_is_not_sent_stored_or_built_again() {
+    let (tree, ports) = base_tree("unchanged", "");
+    let host = host(&tree, fast());
+    host.block_on(async {
+        let files = Server::default();
+        let files_at = files.start();
+        let front = Server::default();
+        let front_at = front.start();
+        let target = format!("http://{files_at}/v1.srs");
+        front.route("/latest", Answer::Redirect(target));
+        files.route("/v1.srs", Answer::Version("ETag", "\"1\"", keyword_srs(&["one"])));
+        let (shutdown, task) = serve(&host).await;
+        let sources = host.config().rule_sources();
+        let body = |enable_regexp: bool| {
+            format!(
+                r#"{{"name":"g","files":"srs/g.srs","url":"http://{front_at}/latest","enabled":true,"enable_regexp":{enable_regexp}}}"#
+            )
+        };
+        // Each step: the condition the file server saw, and whether it built.
+        let update = async || {
+            let builds = sources.completed_builds();
+            files.conditions.borrow_mut().clear();
+            let reply = api(ports.api, "POST", "/plugins/geosite/update/g", "").await;
+            assert_eq!(reply.status, 202);
+            sources.settle().await;
+            let seen: Vec<_> = std::mem::take(&mut *files.conditions.borrow_mut())
+                .into_iter()
+                .map(|(_, condition)| condition)
+                .collect();
+            (seen.join("; "), sources.completed_builds() > builds)
+        };
+        let updated = || json(&tree.text("srs/geosite.json"))[0]["last_updated"].clone();
+
+        assert_eq!(api(ports.api, "PUT", "/plugins/geosite/config/g", &body(false)).await.status, 200);
+        sources.settle().await;
+        assert_eq!(rcode(ports.dns, "one.test").await, 2);
+        let stored = std::fs::metadata(tree.path("srs/g.srs")).unwrap().modified().unwrap();
+        let before = updated();
+        assert_eq!(update().await, ("if-none-match: \"1\"".into(), false));
+        assert_eq!(
+            std::fs::metadata(tree.path("srs/g.srs")).unwrap().modified().unwrap(),
+            stored
+        );
+        assert_ne!(updated(), before, "checked: not due again until the next interval");
+        assert_eq!(rcode(ports.dns, "one.test").await, 2);
+        assert!(
+            front.conditions.borrow().iter().all(|(_, condition)| condition.is_empty()),
+            "the redirecting server never sees the file server's tag"
+        );
+
+        // A new version, then one at another address.
+        files.route("/v1.srs", Answer::Version("ETag", "\"2\"", keyword_srs(&["two"])));
+        assert_eq!(update().await, ("if-none-match: \"1\"".into(), true));
+        assert_eq!(rcode(ports.dns, "two.test").await, 2);
+        assert_eq!(update().await, ("if-none-match: \"2\"".into(), false));
+        front.route("/latest", Answer::Redirect(format!("http://{files_at}/v2.srs")));
+        let date = "Tue, 22 Dec 2026 00:00:00 GMT";
+        files.route("/v2.srs", Answer::Version("Last-Modified", date, keyword_srs(&["three"])));
+        assert_eq!(update().await, (String::new(), true));
+        assert_eq!(update().await, (format!("if-modified-since: {date}"), false));
+
+        // The local file was edited or removed, or is to be read another way.
+        tree.write("srs/g.srs", b"edited");
+        assert_eq!(update().await, (String::new(), true));
+        std::fs::remove_file(tree.path("srs/g.srs")).unwrap();
+        assert_eq!(update().await, (String::new(), true));
+        assert_eq!(tree.read("srs/g.srs"), keyword_srs(&["three"]));
+        files.conditions.borrow_mut().clear();
+        assert_eq!(api(ports.api, "PUT", "/plugins/geosite/config/g", &body(true)).await.status, 200);
+        sources.settle().await;
+        assert_eq!(files.conditions.borrow()[0].1, "");
+        // A 304 nobody asked for is a failure.
+        files.route("/v2.srs", Answer::Status(304));
+        tree.write("srs/g.srs", &keyword_srs(&["kept"]));
+        assert_eq!(update().await, (String::new(), false));
+        assert_eq!(tree.read("srs/g.srs"), keyword_srs(&["kept"]));
+
         shutdown.cancel();
         task.await.unwrap();
     });

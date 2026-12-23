@@ -30,6 +30,7 @@ use crate::config::providers::{
 use crate::managed::PersistGate;
 use crate::policy::IpListHandle;
 use crate::rule_binary::{self, Want};
+use crate::rule_download::{Fetched, Validators};
 use crate::rule_formats::{self, Format, Parsed, Skipped};
 
 /// A value read whole at each use and replaced whole on publication. A reader
@@ -113,6 +114,57 @@ struct ManifestOwner {
     /// Single flight per source key: `true` asks the running download to run
     /// once more when it finishes.
     flights: RefCell<std::collections::BTreeMap<String, bool>>,
+    /// The version of each source's stored download, by source key. In memory
+    /// and of this generation only: the first download after a start or an
+    /// applied configuration is a full one, and is rebuilt from.
+    versions: RefCell<std::collections::BTreeMap<String, Version>>,
+}
+
+/// A stored download: what the server names it by, how it was read, and the
+/// file as it was written.
+#[derive(Clone)]
+struct Version {
+    validators: Validators,
+    reading: Reading,
+    copy: FileCopy,
+}
+
+/// Everything about a source that decides what its file holds.
+#[derive(Clone, PartialEq)]
+struct Reading {
+    url: String,
+    format: Format,
+    category: String,
+    enable_regexp: bool,
+    file: PathBuf,
+}
+
+impl Reading {
+    fn of(entry: &SourceEntry, file: &Path) -> Self {
+        Self {
+            url: entry.url.clone(),
+            format: entry.format,
+            category: entry.category.clone(),
+            enable_regexp: entry.enable_regexp,
+            file: file.to_path_buf(),
+        }
+    }
+}
+
+/// Length and modification time: a file edited by hand is downloaded again.
+type FileCopy = (u64, std::time::SystemTime);
+
+fn file_copy(file: &Path) -> Option<FileCopy> {
+    let stored = std::fs::metadata(file).ok()?;
+    Some((stored.len(), stored.modified().ok()?))
+}
+
+/// Whether `file` is still the one `version` was stored as.
+async fn still_stored(version: &Version) -> bool {
+    let (file, copy) = (version.reading.file.clone(), version.copy);
+    tokio::task::spawn_blocking(move || file_copy(&file) == Some(copy))
+        .await
+        .unwrap_or(false)
 }
 
 /// One rule provider and its management state.
@@ -156,6 +208,7 @@ impl Provider {
             unreadable: manifest.unreadable,
             loaded_counts: RefCell::new(counts),
             flights: RefCell::new(std::collections::BTreeMap::new()),
+            versions: RefCell::new(std::collections::BTreeMap::new()),
         };
         let lock = write_lock(spec.manifest.clone());
         Self::new(spec.tag, kind, None, Some(owner), ip, lock)
@@ -231,6 +284,14 @@ impl Provider {
             .iter()
             .find(|entry| self.key(entry) == key)
             .cloned()
+    }
+
+    /// Makes the next download of every source a full one, which is built
+    /// again: the stored files are not what is live.
+    fn forget_versions(&self) {
+        if let Some(owner) = &self.manifest {
+            owner.versions.borrow_mut().clear();
+        }
     }
 
     fn load_plan(&self) -> Plan {
@@ -930,6 +991,7 @@ impl RuleSources {
             })
             .await;
         }
+        provider.owner().versions.borrow_mut().remove(key);
         drop(guard);
         let ctx = self.ctx();
         let provider = Rc::clone(provider);
@@ -1045,8 +1107,9 @@ impl RuleSources {
         let ctx = self.ctx();
         let provider = Rc::clone(provider);
         self.spawn(async move {
-            download_many(&ctx, &provider, ids).await;
-            changed(&ctx, &provider).await;
+            if download_many(&ctx, &provider, ids).await {
+                changed(&ctx, &provider).await;
+            }
         });
         Reply::text(
             202,
@@ -1282,7 +1345,7 @@ async fn download_source(ctx: &Ctx, provider: &Provider, key: String) -> bool {
             return replaced;
         }
         match attempt(ctx, provider, &key).await {
-            Ok(()) => replaced = true,
+            Ok(new) => replaced |= new,
             Err(error) => {
                 crate::diag::error_line!("{}: failed to update '{key}': {error}", provider.tag);
             }
@@ -1300,7 +1363,8 @@ async fn download_source(ctx: &Ctx, provider: &Provider, key: String) -> bool {
     }
 }
 
-async fn attempt(ctx: &Ctx, provider: &Provider, key: &str) -> Result<(), String> {
+/// Downloads a source; false when the server still has the stored version.
+async fn attempt(ctx: &Ctx, provider: &Provider, key: &str) -> Result<bool, String> {
     let owner = provider.owner();
     let entry = provider
         .find(key)
@@ -1317,7 +1381,15 @@ async fn attempt(ctx: &Ctx, provider: &Provider, key: &str) -> Result<(), String
     } else {
         ctx.env.timing.source_timeout
     };
-    let bytes = crate::rule_download::fetch(
+    let reading = Reading::of(&entry, &file);
+    let known = owner.versions.borrow().get(key).cloned();
+    let known = match known {
+        Some(version) if version.reading == reading && still_stored(&version).await => {
+            Some(version)
+        }
+        _ => None,
+    };
+    let fetched = crate::rule_download::fetch_changed(
         crate::rule_download::Fetch {
             url: &entry.url,
             socks5: &owner.spec.socks5,
@@ -1325,6 +1397,7 @@ async fn attempt(ctx: &Ctx, provider: &Provider, key: &str) -> Result<(), String
             max_bytes: ctx.env.timing.max_download_bytes,
             roots: ctx.env.roots.clone(),
         },
+        known.as_ref().map(|version| &version.validators),
         &ctx.cancel,
     )
     .await?;
@@ -1339,20 +1412,51 @@ async fn attempt(ctx: &Ctx, provider: &Provider, key: &str) -> Result<(), String
     if current.url != entry.url || owner.spec.source_file(&current) != file {
         return Err("source changed during the download; result discarded".to_owned());
     }
-    let (kind, tag, regexp) = (provider.kind, provider.tag.clone(), current.enable_regexp);
-    let (format, url) = (current.format, current.url.clone());
-    let category = current.category.clone();
-    crate::diag::debug_line!("{tag}: '{key}' downloaded {} bytes", bytes.len());
-    let count = on_build_thread(move || {
-        let source = Download {
-            format,
-            category: &category,
-            url: &url,
-        };
-        store_download(kind, &tag, &bytes, &file, regexp, &source)
-    })
-    .await
-    .map_err(|error| error.to_string())??;
+    let current_reading = Reading::of(&current, &file);
+    let (count, replaced) = match fetched {
+        Fetched::Unchanged => {
+            // Without the body, the stored file must still be the right one.
+            let kept = match &known {
+                Some(version) => current_reading == reading && still_stored(version).await,
+                None => false,
+            };
+            if !kept {
+                return Err("source changed during the download; result discarded".to_owned());
+            }
+            (None, false)
+        }
+        Fetched::Body(bytes, validators) => {
+            let (kind, tag) = (provider.kind, provider.tag.clone());
+            crate::diag::debug_line!("{tag}: '{key}' downloaded {} bytes", bytes.len());
+            let (count, copy) = on_build_thread(move || {
+                let source = Download {
+                    format: current.format,
+                    category: &current.category,
+                    url: &current.url,
+                };
+                let regexp = current.enable_regexp;
+                let count = store_download(kind, &tag, &bytes, &file, regexp, &source)?;
+                Ok::<_, String>((count, file_copy(&file)))
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+            let mut versions = owner.versions.borrow_mut();
+            match (validators, copy) {
+                (Some(validators), Some(copy)) => {
+                    let version = Version {
+                        validators,
+                        reading: current_reading,
+                        copy,
+                    };
+                    versions.insert(key.to_owned(), version);
+                }
+                _ => {
+                    versions.remove(key);
+                }
+            }
+            (count, true)
+        }
+    };
     let mut sources = owner.sources.borrow().clone();
     if let Some(entry) = sources.iter_mut().find(|e| provider.key(e) == key) {
         if let Some(count) = count {
@@ -1364,8 +1468,9 @@ async fn attempt(ctx: &Ctx, provider: &Provider, key: &str) -> Result<(), String
         // As the reference: the new metadata stays in memory.
         *owner.sources.borrow_mut() = sources;
     }
-    crate::diag::info_line!("{}: updated '{key}'", provider.tag);
-    Ok(())
+    let outcome = if replaced { "updated" } else { "no change to" };
+    crate::diag::info_line!("{}: {outcome} '{key}'", provider.tag);
+    Ok(replaced)
 }
 
 /// How a download is read: the source's `format`, `category` and address.
@@ -1699,15 +1804,19 @@ async fn reload_provider(ctx: &Ctx, provider: &Rc<Provider>) {
             if let Some(live) = live {
                 match filtered {
                     Ok(filtered) => drop_off_thread(live.replace(Rc::new(*filtered))).await,
-                    Err(error) => crate::diag::error_line!(
-                        "{}: rebuild failed, keeping the previous rules: {error}",
-                        provider.tag
-                    ),
+                    Err(error) => {
+                        provider.forget_versions();
+                        crate::diag::error_line!(
+                            "{}: rebuild failed, keeping the previous rules: {error}",
+                            provider.tag
+                        );
+                    }
                 }
             }
             counts
         }
         Err(error) => {
+            provider.forget_versions();
             crate::diag::error_line!("{}: reload failed: {error}", provider.tag);
             return;
         }
@@ -1759,18 +1868,24 @@ async fn rebuild_mapper(ctx: &Ctx, slot: &Rc<MapperSlot>) {
         .map_err(|error| error.to_string())
     })
     .await;
-    match built {
+    let error = match built {
         Ok(Ok(matcher)) => {
             let replaced = slot.live.replace(Rc::new(matcher));
             ctx.inner.builds.fetch_add(1, Ordering::SeqCst);
             drop_off_thread(replaced).await;
+            return;
         }
-        Ok(Err(error)) => crate::diag::error_line!(
-            "{}: rebuild failed, keeping the previous rules: {error}",
-            slot.spec.tag
-        ),
-        Err(error) => crate::diag::error_line!("{}: rebuild failed: {error}", slot.spec.tag),
+        Ok(Err(error)) | Err(error) => error,
+    };
+    for provider in &ctx.inner.providers {
+        if slot.spec.rules.iter().any(|rule| rule.tag == provider.tag) {
+            provider.forget_versions();
+        }
     }
+    crate::diag::error_line!(
+        "{}: rebuild failed, keeping the previous rules: {error}",
+        slot.spec.tag
+    );
 }
 
 // ----- scheduler -------------------------------------------------------------

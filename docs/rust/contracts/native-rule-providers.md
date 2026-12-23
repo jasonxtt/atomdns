@@ -233,7 +233,12 @@ by either implementation are read by the other (round-trip evidence in the recor
 HTTP/HTTPS with system roots, at most 10 redirects, optional SOCKS5 (no authentication, remote
 name resolution), 60 s (`sd_set_light`/`si_set`) or 30 s (AdGuard) overall, 64 MiB body limit;
 validated (SRS decode, or conversion of the other formats) before the rule file is replaced by rename. Downloads of one source never
-overlap: a request during a download makes it run once more. Auto-update uses the reference
+overlap: a request during a download makes it run once more. A server that names versions (`ETag`, else
+`Last-Modified`) is asked with `If-None-Match` / `If-Modified-Since`, sent only to the address the stored
+version came from (after redirects; the query may differ for an `ETag`). On `304` the rule file is not written
+and nothing is rebuilt; `last_updated` still moves, so the source is due again only after its interval. The
+versions are kept in memory: the first download after a start, an applied configuration, a failed rebuild, a
+hand-edited rule file or a changed `format`, `category` or `enable_regexp` is a full one. Auto-update uses the reference
 cadence (first check 1 min after start; sources every 10 min, AdGuard every minute) and predicate.
 Errors are logged, as in the reference.
 
@@ -261,7 +266,8 @@ Deliberate differences (data safety or not configuration):
   replaced by rename (the reference writes SRS files in place).
 - No `HTTP(S)_PROXY` environment proxy (the reference's default transport honours it); use `socks5`.
 - New `last_updated` values are written in UTC (`…Z`); the instant is the same.
-- Auto-update reloads only when a download succeeded (the reference reloads after every batch).
+- Auto-update and "update all" reload only when a download replaced a file (the reference reloads after
+  every batch).
 - Start-up count reconciliation rewrites only counts read while compiling (enabled sources); the
   reference also recounts disabled AdGuard lists at start.
 
