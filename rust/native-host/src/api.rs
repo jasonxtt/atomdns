@@ -3767,21 +3767,19 @@ fn cache_dns_text(wire: &[u8]) -> Result<(String, String), crate::cache::CacheAd
         .map_err(|_| crate::cache::CacheAdapterError::InvalidQuery)?;
     let mut text = format!(
         ";; ->>HEADER<<- opcode: {}, status: {}, id: {}\n",
-        message.op_code(),
-        message.response_code(),
-        message.id()
+        message.op_code, message.response_code, message.id
     );
     let flags: Vec<_> = [
         (
-            message.message_type() == hickory_proto::op::MessageType::Response,
+            message.message_type == hickory_proto::op::MessageType::Response,
             "qr",
         ),
-        (message.authoritative(), "aa"),
-        (message.truncated(), "tc"),
-        (message.recursion_desired(), "rd"),
-        (message.recursion_available(), "ra"),
-        (message.authentic_data(), "ad"),
-        (message.checking_disabled(), "cd"),
+        (message.authoritative, "aa"),
+        (message.truncation, "tc"),
+        (message.recursion_desired, "rd"),
+        (message.recursion_available, "ra"),
+        (message.authentic_data, "ad"),
+        (message.checking_disabled, "cd"),
     ]
     .into_iter()
     .filter_map(|(set, name)| set.then_some(name))
@@ -3790,13 +3788,13 @@ fn cache_dns_text(wire: &[u8]) -> Result<(String, String), crate::cache::CacheAd
         text,
         ";; flags: {}; QUERY: {}, ANSWER: {}, AUTHORITY: {}, ADDITIONAL: {}\n",
         flags.join(" "),
-        message.queries().len(),
-        message.answers().len(),
-        message.name_servers().len(),
-        message.additionals().len()
+        message.queries.len(),
+        message.answers.len(),
+        message.authorities.len(),
+        message.additionals.len()
     );
     text.push_str(";; QUESTION SECTION:\n");
-    for query in message.queries() {
+    for query in &message.queries {
         let _ = writeln!(
             text,
             ";{}\t{}\t{}",
@@ -3806,9 +3804,9 @@ fn cache_dns_text(wire: &[u8]) -> Result<(String, String), crate::cache::CacheAd
         );
     }
     for (title, records) in [
-        ("ANSWER", message.answers()),
-        ("AUTHORITY", message.name_servers()),
-        ("ADDITIONAL", message.additionals()),
+        ("ANSWER", &message.answers),
+        ("AUTHORITY", &message.authorities),
+        ("ADDITIONAL", &message.additionals),
     ] {
         if !records.is_empty() {
             let _ = writeln!(text, "\n;; {title} SECTION:");
@@ -3818,7 +3816,7 @@ fn cache_dns_text(wire: &[u8]) -> Result<(String, String), crate::cache::CacheAd
         }
     }
     let answers = message
-        .answers()
+        .answers
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()

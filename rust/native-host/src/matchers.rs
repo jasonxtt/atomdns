@@ -527,7 +527,7 @@ mod tests {
         let mut message =
             hickory_proto::op::Message::from_vec(&response_without_answers()).unwrap();
         let owner = hickory_proto::rr::Name::from_ascii("example.").unwrap();
-        message.add_name_server(hickory_proto::rr::Record::from_rdata(
+        message.add_authority(hickory_proto::rr::Record::from_rdata(
             owner.clone(),
             60,
             hickory_proto::rr::RData::AAAA(hickory_proto::rr::rdata::AAAA(

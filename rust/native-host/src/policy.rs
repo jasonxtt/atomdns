@@ -20,7 +20,7 @@ pub struct DomainPayload<T> {
 #[cfg(test)]
 mod special_group_cname_tests {
     use super::*;
-    use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
+    use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
     use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 
     #[test]
@@ -35,10 +35,8 @@ mod special_group_cname_tests {
         ] {
             let qname = Name::from_ascii("original.example.").unwrap();
             let target = Name::from_ascii("target.example.").unwrap();
-            let mut query = Message::new();
-            query
-                .set_id(91)
-                .add_query(Query::query(qname.clone(), kind));
+            let mut query = Message::new(91, MessageType::Query, OpCode::Query);
+            query.add_query(Query::query(qname.clone(), kind));
             let raw = query.to_vec().unwrap();
             let (header, question) = atomdns_dns_core::parse_query(&raw).unwrap();
             let mut state = ExecutionState::new(header, question);
@@ -46,11 +44,10 @@ mod special_group_cname_tests {
             state.routing.final_upstream = Some("actual_supplier".into());
             let route = state.routing.clone();
             let mut response = query.clone();
-            response
-                .set_message_type(MessageType::Response)
-                .set_response_code(rcode)
-                .set_recursion_available(true)
-                .set_authentic_data(true);
+            response.metadata.message_type = MessageType::Response;
+            response.metadata.response_code = rcode;
+            response.metadata.recursion_available = true;
+            response.metadata.authentic_data = true;
             response.add_answer(Record::from_rdata(
                 qname.clone(),
                 37,
@@ -74,7 +71,7 @@ mod special_group_cname_tests {
                     },
                 ));
             }
-            response.add_name_server(Record::from_rdata(
+            response.add_authority(Record::from_rdata(
                 target.clone(),
                 70,
                 RData::NS(rdata::NS(Name::from_ascii("ns.example.").unwrap())),
@@ -104,15 +101,13 @@ mod special_group_cname_tests {
                 continue;
             }
             let after = Message::from_vec(after.as_bytes()).unwrap();
-            assert_eq!(after.answers().len(), 1);
-            assert_eq!(after.answers()[0].name(), &qname);
-            assert_eq!(after.answers()[0].ttl(), 41);
-            let mut expected_header = *before.header();
-            expected_header.set_answer_count(1);
-            assert_eq!(after.header(), &expected_header);
-            assert_eq!(after.name_servers(), before.name_servers());
-            assert_eq!(after.additionals(), before.additionals());
-            assert_eq!(after.extensions(), before.extensions());
+            assert_eq!(after.answers.len(), 1);
+            assert_eq!(&after.answers[0].name, &qname);
+            assert_eq!(after.answers[0].ttl, 41);
+            assert_eq!(after.metadata, before.metadata);
+            assert_eq!(after.authorities, before.authorities);
+            assert_eq!(after.additionals, before.additionals);
+            assert_eq!(after.edns, before.edns);
         }
     }
 }
@@ -974,12 +969,12 @@ fn append_record(
 #[cfg(test)]
 mod wire_tests {
     use super::*;
-    use hickory_proto::op::{Message, Query};
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
     use hickory_proto::rr::{DNSClass, Name, RecordType};
     fn state(kind: RecordType, class: DNSClass, name: &str) -> (ExecutionState, Vec<u8>) {
         let mut query = Query::query(Name::from_ascii(name).unwrap(), kind);
         query.set_query_class(class);
-        let mut message = Message::new();
+        let mut message = Message::new(0, MessageType::Query, OpCode::Query);
         message.add_query(query);
         let wire = message.to_vec().unwrap();
         let (header, question) = atomdns_dns_core::parse_query(&wire).unwrap();

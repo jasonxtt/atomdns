@@ -171,8 +171,8 @@ fn original_wall_timestamps_are_preserved_and_opt_removal_rebuilds_later_pointer
     let hit = cache.lookup(&q).unwrap().unwrap();
     assert_eq!(hit[11], 1);
     let parsed = hickory_proto::op::Message::from_vec(&hit).unwrap();
-    assert!(parsed.extensions().is_none());
-    assert_eq!(parsed.additionals()[0].data().to_string(), ".");
+    assert!(parsed.edns.is_none());
+    assert_eq!(parsed.additionals[0].data.to_string(), ".");
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use atomdns_native_host::{HostAssembly, TcpServer, UdpServer, compile_yaml};
 use atomdns_upstream_core::TransportCancellation;
-use hickory_proto::op::{Message, Query};
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RecordType};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
@@ -42,8 +42,9 @@ plugins:
     HostAssembly::from_config(compile_yaml(&yaml).expect("client_ip config")).unwrap()
 }
 fn query() -> Vec<u8> {
-    let mut message = Message::new();
-    message.set_id(4321).add_query(Query::query(
+    let mut message = Message::new(0, MessageType::Query, OpCode::Query);
+    message.metadata.id = 4321;
+    message.add_query(Query::query(
         Name::from_ascii("client.example.").unwrap(),
         RecordType::A,
     ));
@@ -96,8 +97,8 @@ fn real_udp_trusted_peers_forged_ecs_and_audit_off() {
                 let response = tokio::task::spawn_blocking(move || udp(addr, bind))
                     .await
                     .unwrap();
-                assert_eq!(response.response_code().low(), rcode);
-                assert_eq!(response.id(), 4321);
+                assert_eq!(response.response_code.low(), rcode);
+                assert_eq!(response.id, 4321);
             }
             stop.cancel();
             task.await.unwrap().unwrap();
@@ -118,7 +119,7 @@ fn real_ipv6_udp_and_tcp_context() {
             tokio::task::spawn_blocking(move || udp(addr, "[::1]:0"))
                 .await
                 .unwrap()
-                .response_code()
+                .response_code
                 .low(),
             3
         );
@@ -142,7 +143,7 @@ fn real_ipv6_udp_and_tcp_context() {
                     tokio::task::spawn_blocking(move || tcp(addr))
                         .await
                         .unwrap()
-                        .response_code()
+                        .response_code
                         .low(),
                     3
                 );

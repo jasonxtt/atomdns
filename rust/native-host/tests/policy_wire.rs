@@ -3,7 +3,7 @@ use atomdns_native_host::{
     compile_yaml,
 };
 use atomdns_upstream_core::TransportCancellation;
-use hickory_proto::op::{Message, Query};
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
 use std::net::UdpSocket;
 use std::time::Duration;
@@ -31,10 +31,12 @@ fn assembly_options(
         .expect("policy runtime")
 }
 fn query(kind: RecordType, class: DNSClass, name: &str) -> Vec<u8> {
-    let mut message = Message::new();
+    let mut message = Message::new(0, MessageType::Query, OpCode::Query);
     let mut q = Query::query(Name::from_ascii(name).unwrap(), kind);
     q.set_query_class(class);
-    message.set_id(42).set_recursion_desired(true).add_query(q);
+    message.metadata.id = 42;
+    message.metadata.recursion_desired = true;
+    message.add_query(q);
     message.to_vec().unwrap()
 }
 fn request(assembly: &HostAssembly, query: Vec<u8>) -> Message {
@@ -90,9 +92,9 @@ fn hosts_dual_stack_order_ttl_and_continue_into_quick_ttl() {
     );
     for kind in [RecordType::A, RecordType::AAAA] {
         let response = request(&host, query(kind, DNSClass::IN, "a.example."));
-        assert_eq!(response.answers().len(), 2);
-        assert!(response.answers().iter().all(|r| r.ttl() == 10));
-        let first = response.answers()[0].data().to_string();
+        assert_eq!(response.answers.len(), 2);
+        assert!(response.answers.iter().all(|r| r.ttl == 10));
+        let first = response.answers[0].data.to_string();
         assert_eq!(
             first,
             if kind == RecordType::A {
@@ -110,25 +112,19 @@ fn hosts_empty_family_has_complete_fake_soa() {
         "['a.example 192.0.2.1']",
     );
     let response = request(&host, query(RecordType::AAAA, DNSClass::IN, "a.example."));
-    assert_eq!(response.response_code().low(), 0);
-    assert!(response.answers().is_empty());
-    assert_eq!(response.name_servers().len(), 1);
-    let record = &response.name_servers()[0];
-    assert_eq!(record.name().to_ascii(), "a.example.");
-    assert_eq!(record.ttl(), 300);
-    let RData::SOA(soa) = record.data() else {
+    assert_eq!(response.response_code.low(), 0);
+    assert!(response.answers.is_empty());
+    assert_eq!(response.authorities.len(), 1);
+    let record = &response.authorities[0];
+    assert_eq!(record.name.to_ascii(), "a.example.");
+    assert_eq!(record.ttl, 300);
+    let RData::SOA(soa) = &record.data else {
         panic!("SOA required")
     };
-    assert_eq!(soa.mname().to_ascii(), "fake-ns.atomdns.fake.root.");
-    assert_eq!(soa.rname().to_ascii(), "fake-mbox.atomdns.fake.root.");
+    assert_eq!(soa.mname.to_ascii(), "fake-ns.atomdns.fake.root.");
+    assert_eq!(soa.rname.to_ascii(), "fake-mbox.atomdns.fake.root.");
     assert_eq!(
-        (
-            soa.serial(),
-            soa.refresh(),
-            soa.retry(),
-            soa.expire(),
-            soa.minimum()
-        ),
+        (soa.serial, soa.refresh, soa.retry, soa.expire, soa.minimum),
         (2_021_110_400, 1800, 900, 604_800, 86400)
     );
 }
@@ -145,7 +141,7 @@ fn hosts_no_hit_no_addresses_non_in_and_non_address_continue() {
         ("a.example.", RecordType::A, DNSClass::CH),
     ] {
         let response = request(&host, query(kind, class, name));
-        assert_eq!(response.response_code().low(), 3);
+        assert_eq!(response.response_code.low(), 3);
     }
 }
 #[test]
@@ -163,7 +159,7 @@ fn ttl_fixed_zero_is_noop_and_range_zero_is_unbounded() {
             "['a.example 192.0.2.1']",
         );
         let response = request(&host, query(RecordType::A, DNSClass::IN, "a.example."));
-        assert_eq!(response.answers()[0].ttl(), expected);
+        assert_eq!(response.answers[0].ttl, expected);
     }
 }
 
@@ -178,7 +174,7 @@ fn hosts_replaces_upstream_supplier_but_preserves_actual_attempts() {
         let mut wire = vec![0; 65535];
         let (len, peer) = socket.recv_from(&mut wire).unwrap();
         let mut response = Message::from_vec(&wire[..len]).unwrap();
-        response.set_message_type(hickory_proto::op::MessageType::Response);
+        response.metadata.message_type = hickory_proto::op::MessageType::Response;
         response.add_answer(hickory_proto::rr::Record::from_rdata(
             Name::from_ascii("a.example.").unwrap(),
             60,
@@ -193,8 +189,8 @@ fn hosts_replaces_upstream_supplier_but_preserves_actual_attempts() {
     );
     let response = request(&host, query(RecordType::A, DNSClass::IN, "a.example."));
     peer.join().unwrap();
-    assert_eq!(response.answers()[0].data().to_string(), "192.0.2.1");
-    assert!(response.recursion_desired());
+    assert_eq!(response.answers[0].data.to_string(), "192.0.2.1");
+    assert!(response.recursion_desired);
     let audit = host.audit_snapshot();
     let record = &audit.records[0];
     assert_eq!(record.upstream_attempts.len(), 1);
@@ -226,7 +222,7 @@ fn direct_fallback_hosts_target_continues_into_branch_ttl() {
         "  - tag: choice\n    type: fallback\n    args:\n      primary: $local\n      secondary: $upstream\n      threshold: 100\n",
     );
     let response = request(&host, query(RecordType::A, DNSClass::IN, "a.example."));
-    assert_eq!(response.answers()[0].ttl(), 77);
+    assert_eq!(response.answers[0].ttl, 77);
     assert_eq!(
         host.audit_snapshot().records[0].response,
         ResponseState::Dns {
@@ -256,11 +252,11 @@ fn redirect_peer_ip(negative: bool, ip: &str) -> (String, std::thread::JoinHandl
         let (len, peer) = socket.recv_from(&mut wire).unwrap();
         let query = Message::from_vec(&wire[..len]).unwrap();
         let mut response = query.clone();
-        response.set_message_type(hickory_proto::op::MessageType::Response);
-        response.set_authoritative(true);
+        response.metadata.message_type = hickory_proto::op::MessageType::Response;
+        response.metadata.authoritative = true;
         if negative {
-            response.set_response_code(hickory_proto::op::ResponseCode::NXDomain);
-            response.add_name_server(hickory_proto::rr::Record::from_rdata(
+            response.metadata.response_code = hickory_proto::op::ResponseCode::NXDomain;
+            response.add_authority(hickory_proto::rr::Record::from_rdata(
                 Name::from_ascii("target.example.").unwrap(),
                 321,
                 RData::SOA(hickory_proto::rr::rdata::SOA::new(
@@ -275,7 +271,7 @@ fn redirect_peer_ip(negative: bool, ip: &str) -> (String, std::thread::JoinHandl
             ));
         } else {
             response.add_answer(hickory_proto::rr::Record::from_rdata(
-                query.queries()[0].name().clone(),
+                query.queries[0].name().clone(),
                 60,
                 RData::CNAME(hickory_proto::rr::rdata::CNAME(
                     Name::from_ascii("final.example.").unwrap(),
@@ -306,18 +302,18 @@ fn redirect_sends_actual_target_preserves_existing_chain_and_admission_audit() {
         query(RecordType::A, DNSClass::IN, "original.example."),
     );
     assert_eq!(
-        peer.join().unwrap().queries()[0].name().to_ascii(),
+        peer.join().unwrap().queries[0].name().to_ascii(),
         "target.example."
     );
-    assert_eq!(response.queries()[0].name().to_ascii(), "original.example.");
-    assert_eq!(response.answers().len(), 3);
-    assert_eq!(response.answers()[0].name().to_ascii(), "original.example.");
-    assert_eq!(response.answers()[0].data().to_string(), "target.example.");
-    assert_eq!(response.answers()[0].ttl(), 1);
-    assert_eq!(response.answers()[1].name().to_ascii(), "target.example.");
-    assert_eq!(response.answers()[1].ttl(), 60);
-    assert_eq!(response.answers()[2].ttl(), 70);
-    assert!(response.authoritative());
+    assert_eq!(response.queries[0].name().to_ascii(), "original.example.");
+    assert_eq!(response.answers.len(), 3);
+    assert_eq!(response.answers[0].name.to_ascii(), "original.example.");
+    assert_eq!(response.answers[0].data.to_string(), "target.example.");
+    assert_eq!(response.answers[0].ttl, 1);
+    assert_eq!(response.answers[1].name.to_ascii(), "target.example.");
+    assert_eq!(response.answers[1].ttl, 60);
+    assert_eq!(response.answers[2].ttl, 70);
+    assert!(response.authoritative);
     let record = &host.audit_snapshot().records[0];
     assert_eq!(record.qname, "original.example.");
     assert!(record.selected_upstream.is_some());
@@ -345,30 +341,27 @@ fn nested_redirect_restores_each_question_and_negative_soa() {
         query(RecordType::A, DNSClass::IN, "original.example."),
     );
     assert_eq!(
-        peer.join().unwrap().queries()[0].name().to_ascii(),
+        peer.join().unwrap().queries[0].name().to_ascii(),
         "target.example."
     );
     assert_eq!(
-        response.response_code(),
+        response.response_code,
         hickory_proto::op::ResponseCode::NXDomain
     );
-    assert_eq!(response.queries()[0].name().to_ascii(), "original.example.");
+    assert_eq!(response.queries[0].name().to_ascii(), "original.example.");
     assert_eq!(
         response
-            .answers()
+            .answers
             .iter()
-            .map(|r| (r.name().to_ascii(), r.data().to_string(), r.ttl()))
+            .map(|r| (r.name.to_ascii(), r.data.to_string(), r.ttl))
             .collect::<Vec<_>>(),
         vec![
             ("original.example.".into(), "middle.example.".into(), 1),
             ("middle.example.".into(), "target.example.".into(), 1)
         ]
     );
-    assert_eq!(
-        response.name_servers()[0].name().to_ascii(),
-        "target.example."
-    );
-    assert_eq!(response.name_servers()[0].ttl(), 321);
+    assert_eq!(response.authorities[0].name.to_ascii(), "target.example.");
+    assert_eq!(response.authorities[0].ttl, 321);
 }
 
 #[test]
@@ -390,11 +383,11 @@ fn cache_before_and_inside_redirect_owns_correct_wire_and_key() {
         let target = query(RecordType::A, DNSClass::IN, "target.example.");
         let first = request(&host, original.clone());
         assert_eq!(
-            peer.join().unwrap().queries()[0].name().to_ascii(),
+            peer.join().unwrap().queries[0].name().to_ascii(),
             "target.example."
         );
         let second = request(&host, original.clone());
-        assert_eq!(first.answers(), second.answers());
+        assert_eq!(first.answers, second.answers);
         let cache = host.cache().get(atomdns_native_host::CacheId(0)).unwrap();
         let (stored, absent) = if outer {
             (&original, &target)
@@ -403,7 +396,7 @@ fn cache_before_and_inside_redirect_owns_correct_wire_and_key() {
         };
         let stored_wire = cache.lookup(stored).unwrap().expect("correct cache key");
         let stored_message = Message::from_vec(&stored_wire).unwrap();
-        assert_eq!(stored_message.answers().len(), if outer { 3 } else { 2 });
+        assert_eq!(stored_message.answers.len(), if outer { 3 } else { 2 });
         assert!(cache.lookup(absent).unwrap().is_none());
         assert_eq!(
             host.audit_snapshot().records[1].response,
@@ -424,8 +417,8 @@ fn redirect_exit_decorates_response_and_publishes_outer_cache() {
     );
     let original = query(RecordType::A, DNSClass::IN, "original.example.");
     let response = request(&host, original.clone());
-    assert_eq!(response.answers().len(), 2);
-    assert_eq!(response.queries()[0].name().to_ascii(), "original.example.");
+    assert_eq!(response.answers.len(), 2);
+    assert_eq!(response.queries[0].name().to_ascii(), "original.example.");
     assert!(
         host.cache()
             .get(atomdns_native_host::CacheId(0))
@@ -448,7 +441,7 @@ fn redirect_cycle_shares_root_fuel_and_cannot_manufacture_success() {
         query(RecordType::A, DNSClass::IN, "original.example."),
     );
     let response = response.expect("live fuel exhaustion must answer SERVFAIL");
-    assert_eq!(u16::from(response.response_code()), 2);
+    assert_eq!(u16::from(response.response_code), 2);
     assert_eq!(
         host.audit_snapshot().records[0].response,
         ResponseState::Dns {
@@ -469,9 +462,10 @@ fn redirect_query_view_preserves_flags_qtype_and_opt() {
     );
     let mut original =
         Message::from_vec(&query(RecordType::AAAA, DNSClass::IN, "original.example.")).unwrap();
-    original.set_id(0xaa55).set_checking_disabled(true);
+    original.metadata.id = 0xaa55;
+    original.metadata.checking_disabled = true;
     original
-        .extensions_mut()
+        .edns
         .get_or_insert_with(hickory_proto::op::Edns::new)
         .set_max_payload(1232)
         .set_dnssec_ok(true);
@@ -479,13 +473,13 @@ fn redirect_query_view_preserves_flags_qtype_and_opt() {
     let target = peer.join().unwrap();
     // The UDP upstream sees a fresh DNS ID; the client's ID is checked on the
     // response below.
-    assert_eq!(target.queries()[0].query_type(), RecordType::AAAA);
-    assert_eq!(target.queries()[0].query_class(), DNSClass::IN);
-    assert!(target.recursion_desired());
-    assert!(target.checking_disabled());
-    assert_eq!(target.extensions(), original.extensions());
-    assert_eq!(response.extensions(), original.extensions());
-    assert_eq!(response.id(), original.id());
+    assert_eq!(target.queries[0].query_type(), RecordType::AAAA);
+    assert_eq!(target.queries[0].query_class(), DNSClass::IN);
+    assert!(target.recursion_desired);
+    assert!(target.checking_disabled);
+    assert_eq!(target.edns, original.edns);
+    assert_eq!(response.edns, original.edns);
+    assert_eq!(response.id, original.id);
 }
 #[test]
 fn redirect_non_in_is_noop_and_direct_fallback_redirect_uses_current_target() {
@@ -500,7 +494,7 @@ fn redirect_non_in_is_noop_and_direct_fallback_redirect_uses_current_target() {
         let response = request(&host, query(RecordType::A, class, "original.example."));
         let target = peer.join().unwrap();
         assert_eq!(
-            target.queries()[0].name().to_ascii(),
+            target.queries[0].name().to_ascii(),
             if class == DNSClass::IN {
                 "target.example."
             } else {
@@ -508,10 +502,10 @@ fn redirect_non_in_is_noop_and_direct_fallback_redirect_uses_current_target() {
             }
         );
         assert_eq!(
-            response.answers().len(),
+            response.answers.len(),
             if class == DNSClass::IN { 3 } else { 2 }
         );
-        assert_eq!(response.queries()[0].query_class(), class);
+        assert_eq!(response.queries[0].query_class(), class);
     }
 }
 
@@ -525,8 +519,8 @@ fn redirect_exit_through_named_fallback_target_publishes_and_skips_parent_tail()
     );
     let original = query(RecordType::A, DNSClass::IN, "original.example.");
     let response = request(&host, original.clone());
-    assert_eq!(response.answers()[0].ttl(), 1);
-    assert_eq!(response.answers()[1].ttl(), 10);
+    assert_eq!(response.answers[0].ttl, 1);
+    assert_eq!(response.answers[1].ttl, 10);
     assert!(
         host.cache()
             .get(atomdns_native_host::CacheId(0))
@@ -550,11 +544,10 @@ fn redirect_consumes_jump_continuation_exactly_once_before_restoration() {
         query(RecordType::A, DNSClass::IN, "original.example."),
     );
     assert_eq!(
-        response.answers()[0].ttl(),
-        1,
+        response.answers[0].ttl, 1,
         "caller tail runs once in captured target scope, before CNAME restoration"
     );
-    assert_eq!(response.answers()[1].ttl(), 42);
+    assert_eq!(response.answers[1].ttl, 42);
 }
 
 #[test]
@@ -590,7 +583,7 @@ fn response_ip_named_cidr_or_ipv6_and_mapped_addresses_drive_real_sequence() {
         );
         let response = request(&host, query(kind, DNSClass::IN, "a.example."));
         assert_eq!(
-            response.answers()[0].ttl(),
+            response.answers[0].ttl,
             if hit { 99 } else { 10 },
             "{address} / {expression}"
         );
@@ -619,11 +612,11 @@ fn response_ip_text_file_is_or_snapshot_not_request_time_io() {
         "  - tag: empty\n    type: ip_set\n",
     );
     let original = query(RecordType::A, DNSClass::IN, "a.example.");
-    assert_eq!(request(&host, original.clone()).answers()[0].ttl(), 99);
+    assert_eq!(request(&host, original.clone()).answers[0].ttl, 99);
     std::fs::write(&path, "198.51.100.0/24\n").unwrap();
-    assert_eq!(request(&host, original.clone()).answers()[0].ttl(), 99);
+    assert_eq!(request(&host, original.clone()).answers[0].ttl, 99);
     std::fs::remove_file(&path).unwrap();
-    assert_eq!(request(&host, original).answers()[0].ttl(), 99);
+    assert_eq!(request(&host, original).answers[0].ttl, 99);
 }
 
 #[test]
@@ -643,25 +636,25 @@ fn composition_ttl_inside_and_outside_cache_keep_distinct_stored_ttls() {
             HostOptions::default().with_cache_clock(std::rc::Rc::new(clock.clone())),
         );
         let raw = query(RecordType::A, DNSClass::IN, "a.example.");
-        assert_eq!(request(&host, raw.clone()).answers()[0].ttl(), 30);
+        assert_eq!(request(&host, raw.clone()).answers[0].ttl, 30);
         let cache = host.cache().get(atomdns_native_host::CacheId(0)).unwrap();
         assert_eq!(
             Message::from_vec(&cache.lookup(&raw).unwrap().unwrap())
                 .unwrap()
-                .answers()[0]
-                .ttl(),
+                .answers[0]
+                .ttl,
             if inside { 30 } else { 10 }
         );
         clock.advance(3);
         assert_eq!(
-            request(&host, raw.clone()).answers()[0].ttl(),
+            request(&host, raw.clone()).answers[0].ttl,
             if inside { 27 } else { 30 }
         );
         assert_eq!(
             Message::from_vec(&cache.lookup(&raw).unwrap().unwrap())
                 .unwrap()
-                .answers()[0]
-                .ttl(),
+                .answers[0]
+                .ttl,
             if inside { 27 } else { 7 }
         );
     }
@@ -691,8 +684,8 @@ fn composition_retained_dump_can_hit_old_policy_until_quiescent_durable_flush() 
     old.block_on(async {
         let task = tokio::task::spawn_local(server.serve(stop.clone()));
         assert_eq!(
-            ask(addr, raw.clone()).await.unwrap().answers()[0]
-                .data()
+            ask(addr, raw.clone()).await.unwrap().answers[0]
+                .data
                 .to_string(),
             "192.0.2.1"
         );
@@ -722,8 +715,8 @@ fn composition_retained_dump_can_hit_old_policy_until_quiescent_durable_flush() 
     changed.block_on(async {
         let task = tokio::task::spawn_local(server.serve(stop.clone()));
         assert_eq!(
-            ask(addr, raw.clone()).await.unwrap().answers()[0]
-                .data()
+            ask(addr, raw.clone()).await.unwrap().answers[0]
+                .data
                 .to_string(),
             "192.0.2.1",
             "retained v2 dump has no policy generation"
@@ -745,7 +738,7 @@ fn composition_retained_dump_can_hit_old_policy_until_quiescent_durable_flush() 
         )
         .unwrap();
     assert_eq!(
-        request(&after_flush, raw).answers()[0].data().to_string(),
+        request(&after_flush, raw).answers[0].data.to_string(),
         "192.0.2.2"
     );
     drop(after_flush);
@@ -775,14 +768,11 @@ fn composition_lazy_refresh_uses_same_immutable_hosts_snapshot() {
     let shutdown = TransportCancellation::new();
     host.block_on(async {
         let task = tokio::task::spawn_local(server.serve(shutdown.clone()));
-        assert_eq!(
-            ask(address, raw.clone()).await.unwrap().answers()[0].ttl(),
-            10
-        );
+        assert_eq!(ask(address, raw.clone()).await.unwrap().answers[0].ttl, 10);
         std::fs::write(&path, "a.example 192.0.2.2\n").unwrap();
         clock.advance(11);
         let lazy = ask(address, raw.clone()).await.unwrap();
-        assert_eq!(lazy.answers()[0].data().to_string(), "192.0.2.1");
+        assert_eq!(lazy.answers[0].data.to_string(), "192.0.2.1");
         let cache = host.cache().get(atomdns_native_host::CacheId(0)).unwrap();
         let limit = std::time::Instant::now() + Duration::from_secs(1);
         while cache.lookup_entry(&raw).unwrap().unwrap().state
@@ -795,10 +785,7 @@ fn composition_lazy_refresh_uses_same_immutable_hosts_snapshot() {
             cache.lookup_entry(&raw).unwrap().unwrap().state,
             atomdns_cache_core::LookupState::Fresh
         );
-        assert_eq!(
-            ask(address, raw.clone()).await.unwrap().answers()[0].ttl(),
-            10
-        );
+        assert_eq!(ask(address, raw.clone()).await.unwrap().answers[0].ttl, 10);
         shutdown.cancel();
         task.await.unwrap().unwrap();
     });
@@ -821,7 +808,7 @@ fn composition_ip_condition_selects_fallback_supplier_and_keeps_both_attempts() 
     let response = request(&host, query(RecordType::A, DNSClass::IN, "a.example."));
     first.join().unwrap();
     second.join().unwrap();
-    assert_eq!(response.answers()[1].data().to_string(), "198.51.100.1");
+    assert_eq!(response.answers[1].data.to_string(), "198.51.100.1");
     let audit = host.audit_snapshot();
     let record = &audit.records[0];
     assert_eq!(record.upstream_attempts.len(), 2);
@@ -850,9 +837,9 @@ fn composition_redirect_preference_probe_uses_current_question_and_qtype_matcher
         &host,
         query(RecordType::AAAA, DNSClass::IN, "original.example."),
     );
-    assert_eq!(response.queries()[0].query_type(), RecordType::AAAA);
-    assert_eq!(response.answers().len(), 1);
-    assert_eq!(response.answers()[0].data().to_string(), "target.example.");
+    assert_eq!(response.queries[0].query_type(), RecordType::AAAA);
+    assert_eq!(response.answers.len(), 1);
+    assert_eq!(response.answers[0].data.to_string(), "target.example.");
     let audit = host.audit_snapshot();
     assert!(
         audit.records[0]
@@ -905,23 +892,20 @@ fn composition_fallback_redirect_siblings_are_isolated_and_cancelled_supplier_ne
     );
     release.send(()).unwrap();
     assert_eq!(
-        first.join().unwrap().queries()[0].name().to_ascii(),
+        first.join().unwrap().queries[0].name().to_ascii(),
         "primary.example."
     );
     assert_eq!(
-        second.join().unwrap().queries()[0].name().to_ascii(),
+        second.join().unwrap().queries[0].name().to_ascii(),
         "secondary.example."
     );
-    assert_eq!(response.queries()[0].name().to_ascii(), "original.example.");
-    assert_eq!(
-        response.answers()[0].data().to_string(),
-        "secondary.example."
-    );
+    assert_eq!(response.queries[0].name().to_ascii(), "original.example.");
+    assert_eq!(response.answers[0].data.to_string(), "secondary.example.");
     assert!(
         response
-            .answers()
+            .answers
             .iter()
-            .all(|answer| !answer.data().to_string().contains("primary.example"))
+            .all(|answer| !answer.data.to_string().contains("primary.example"))
     );
     let audit = host.audit_snapshot();
     let record = &audit.records[0];
@@ -949,8 +933,8 @@ fn composition_ip_matchers_see_target_and_restored_cached_answers_at_their_own_b
     let raw = query(RecordType::A, DNSClass::IN, "original.example.");
     for _ in 0..2 {
         let response = request(&host, raw.clone());
-        assert_eq!(response.answers().len(), 2);
-        assert!(response.answers().iter().all(|answer| answer.ttl() == 30));
+        assert_eq!(response.answers.len(), 2);
+        assert!(response.answers.iter().all(|answer| answer.ttl == 30));
     }
     let stored = Message::from_vec(
         &host
@@ -962,6 +946,6 @@ fn composition_ip_matchers_see_target_and_restored_cached_answers_at_their_own_b
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(stored.answers()[0].ttl(), 1);
-    assert_eq!(stored.answers()[1].ttl(), 20);
+    assert_eq!(stored.answers[0].ttl, 1);
+    assert_eq!(stored.answers[1].ttl, 20);
 }

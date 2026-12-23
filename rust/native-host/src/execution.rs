@@ -283,7 +283,7 @@ impl QueryView {
             .map_err(|error| ExecutorError::new(format!("invalid redirect query: {error}")))?;
         let name = hickory_proto::rr::Name::from_ascii(target)
             .map_err(|error| ExecutorError::new(format!("invalid redirect name: {error}")))?;
-        let Some(question) = message.queries_mut().first_mut() else {
+        let Some(question) = message.queries.first_mut() else {
             return Err(ExecutorError::new("missing redirect question"));
         };
         question.set_name(name);
@@ -4490,11 +4490,11 @@ fn decorate_redirect(
         ExecutorError::new(format!("redirect original query decode failed: {error}"))
     })?;
     let question = query
-        .queries()
+        .queries
         .first()
         .ok_or_else(|| ExecutorError::new("missing original question"))?
         .clone();
-    response.queries_mut().clear();
+    response.queries.clear();
     response.add_query(question.clone());
     let cname = hickory_proto::rr::Record::from_rdata(
         question.name().clone(),
@@ -4504,7 +4504,7 @@ fn decorate_redirect(
                 .map_err(|_| ExecutorError::new("invalid target name"))?,
         )),
     );
-    response.answers_mut().insert(0, cname);
+    response.answers.insert(0, cname);
     let wire = response
         .to_vec()
         .map_err(|error| ExecutorError::new(format!("redirect response encode failed: {error}")))?;

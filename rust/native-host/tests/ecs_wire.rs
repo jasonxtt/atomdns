@@ -1,19 +1,18 @@
 use atomdns_native_host::{HostAssembly, UdpServer, compile_yaml};
 use atomdns_upstream_core::TransportCancellation;
-use hickory_proto::op::{Message, MessageType, Query};
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::A};
 use std::net::UdpSocket;
 use std::time::Duration;
 
 fn query(ecs: Option<&[u8]>, opt: bool) -> Vec<u8> {
-    let mut message = Message::new();
-    message
-        .set_id(45)
-        .set_recursion_desired(true)
-        .add_query(Query::query(
-            Name::from_ascii("ecs.example.").unwrap(),
-            RecordType::A,
-        ));
+    let mut message = Message::new(0, MessageType::Query, OpCode::Query);
+    message.metadata.id = 45;
+    message.metadata.recursion_desired = true;
+    message.add_query(Query::query(
+        Name::from_ascii("ecs.example.").unwrap(),
+        RecordType::A,
+    ));
     let mut wire = message.to_vec().unwrap();
     if opt {
         let mut body = vec![0, 10, 0, 2, 5, 6]; // permitted non-ECS option
@@ -42,7 +41,7 @@ fn config(args: &str, quick: Option<&str>, peer_addr: &str) -> String {
 }
 fn run(args: &str, quick: Option<&str>, raw: Vec<u8>) -> Vec<u8> {
     let (response, wire) = run_response(args, quick, raw);
-    assert_eq!(response.answers()[0].data().to_string(), "192.0.2.1");
+    assert_eq!(response.answers[0].data.to_string(), "192.0.2.1");
     wire.expect("upstream request")
 }
 fn run_response(args: &str, quick: Option<&str>, raw: Vec<u8>) -> (Message, Option<Vec<u8>>) {
@@ -113,16 +112,15 @@ fn run_scenario_requests(
                 Err(error) => panic!("{error}"),
             };
             let request = Message::from_vec(&buf[..len]).unwrap();
-            let mut response = Message::new();
-            response
-                .set_id(request.id())
-                .set_message_type(MessageType::Response)
-                .add_queries(request.queries().to_vec())
-                .add_answer(Record::from_rdata(
-                    request.queries()[0].name().clone(),
-                    60,
-                    RData::A(A("192.0.2.1".parse().unwrap())),
-                ));
+            let mut response = Message::new(0, MessageType::Query, OpCode::Query);
+            response.metadata.id = request.id;
+            response.metadata.message_type = MessageType::Response;
+            response.add_queries(request.queries.clone());
+            response.add_answer(Record::from_rdata(
+                request.queries[0].name().clone(),
+                60,
+                RData::A(A("192.0.2.1".parse().unwrap())),
+            ));
             let mut response_wire = response.to_vec().unwrap();
             if let Some(options) = &supplier_options {
                 response_wire[11] = 1;
@@ -162,7 +160,7 @@ fn run_scenario_requests(
         })
         .await
         .unwrap();
-        assert_eq!(response.id(), 45);
+        assert_eq!(response.id, 45);
         stop.cancel();
         task.await.unwrap().unwrap();
         response
@@ -317,7 +315,7 @@ fn malformed_incoming_ecs_fails_locally_without_forwarding() {
     ] {
         let (response, wire) =
             run_response("{preset: '192.0.2.1'}", None, query(Some(&data), true));
-        assert_eq!(response.response_code().low(), 2);
+        assert_eq!(response.response_code.low(), 2);
         assert!(wire.is_none());
     }
     let mut duplicate = query(Some(&[0, 1, 24, 0, 203, 0, 113]), true);
@@ -327,7 +325,7 @@ fn malformed_incoming_ecs_fails_locally_without_forwarding() {
     duplicate[offset + 9..offset + 11].copy_from_slice(&(old + 11).to_be_bytes());
     duplicate.extend_from_slice(&[0, 8, 0, 7, 0, 1, 24, 0, 203, 0, 113]);
     let (response, wire) = run_response("{forward: true}", None, duplicate);
-    assert_eq!(response.response_code().low(), 2);
+    assert_eq!(response.response_code.low(), 2);
     assert!(wire.is_none());
 }
 
@@ -347,14 +345,14 @@ fn generated_policy_cannot_echo_supplier_ecs() {
     );
     assert!(
         response
-            .extensions()
+            .edns
             .as_ref()
             .unwrap()
             .options()
             .get(hickory_proto::rr::rdata::opt::EdnsCode::Subnet)
             .is_none()
     );
-    assert_eq!(response.answers()[0].data().to_string(), "192.0.2.1");
+    assert_eq!(response.answers[0].data.to_string(), "192.0.2.1");
 }
 
 #[test]
@@ -378,7 +376,7 @@ fn only_legal_matching_supplier_ecs_can_echo() {
             query(Some(&incoming), true),
             Some(supplier_ecs(&payload)),
         );
-        let opt = response.extensions().as_ref().unwrap();
+        let opt = response.edns.as_ref().unwrap();
         assert_eq!(
             opt.options().get(EdnsCode::Subnet).is_some(),
             allowed,
@@ -386,9 +384,9 @@ fn only_legal_matching_supplier_ecs_can_echo() {
         );
         assert!(opt.flags().dnssec_ok);
         assert_eq!(opt.max_payload(), 1232);
-        assert_eq!(response.id(), 45);
-        assert_eq!(response.queries()[0].name().to_ascii(), "ecs.example.");
-        assert_eq!(response.answers()[0].data().to_string(), "192.0.2.1");
+        assert_eq!(response.id, 45);
+        assert_eq!(response.queries[0].name().to_ascii(), "ecs.example.");
+        assert_eq!(response.answers[0].data.to_string(), "192.0.2.1");
         assert!(opt.options().get(EdnsCode::from(10)).is_some());
     }
     let mut duplicate = supplier_ecs(&[0, 1, 24, 20, 203, 0, 113]);
@@ -401,7 +399,7 @@ fn only_legal_matching_supplier_ecs_can_echo() {
     );
     assert!(
         response
-            .extensions()
+            .edns
             .as_ref()
             .unwrap()
             .options()
@@ -412,7 +410,7 @@ fn only_legal_matching_supplier_ecs_can_echo() {
         run_with_supplier("{forward: true}", None, query(Some(&incoming), true), None);
     assert!(
         response
-            .extensions()
+            .edns
             .as_ref()
             .unwrap()
             .options()
@@ -425,7 +423,7 @@ fn only_legal_matching_supplier_ecs_can_echo() {
         query(None, false),
         Some(supplier_ecs(&[0, 1, 24, 20, 203, 0, 113])),
     );
-    assert!(response.extensions().is_none());
+    assert!(response.edns.is_none());
 }
 
 #[test]
@@ -443,11 +441,11 @@ fn nested_redirect_and_handler_inherit_echo_permission() {
         },
     );
     assert_eq!(ecs(&wire.unwrap()).unwrap().address, vec![203, 0, 113, 0]);
-    assert_eq!(response.queries()[0].name().to_ascii(), "ecs.example.");
-    assert_eq!(response.answers()[0].record_type(), RecordType::CNAME);
+    assert_eq!(response.queries[0].name().to_ascii(), "ecs.example.");
+    assert_eq!(response.answers[0].record_type(), RecordType::CNAME);
     assert!(
         response
-            .extensions()
+            .edns
             .as_ref()
             .unwrap()
             .options()
@@ -480,10 +478,10 @@ fn preference_local_suppression_has_no_supplier_echo() {
             )
         },
     );
-    assert!(response.answers().is_empty());
+    assert!(response.answers.is_empty());
     assert!(
         response
-            .extensions()
+            .edns
             .as_ref()
             .unwrap()
             .options()
@@ -513,8 +511,8 @@ fn cache_hit_reconstructs_client_opt_without_inventing_ecs() {
             )
         },
     );
-    assert_eq!(response.answers()[0].data().to_string(), "192.0.2.1");
-    let opt = response.extensions().as_ref().unwrap();
+    assert_eq!(response.answers[0].data.to_string(), "192.0.2.1");
+    let opt = response.edns.as_ref().unwrap();
     assert!(opt.flags().dnssec_ok);
     assert!(opt.options().get(EdnsCode::Subnet).is_none());
 }
@@ -531,18 +529,17 @@ fn fallback_echo_uses_only_winning_supplier() {
         let (len, client) = backup.recv_from(&mut buf).unwrap();
         let query = Message::from_vec(&buf[..len]).unwrap();
         assert_eq!(ecs(&buf[..len]).unwrap().address, vec![203, 0, 113, 0]);
-        let mut answer = Message::new();
+        let mut answer = Message::new(0, MessageType::Query, OpCode::Query);
+        answer.metadata.id = query.id;
+        answer.metadata.message_type = MessageType::Response;
+        answer.add_queries(query.queries.clone());
+        answer.add_answer(Record::from_rdata(
+            query.queries[0].name().clone(),
+            60,
+            RData::A(A("192.0.2.2".parse().unwrap())),
+        ));
         answer
-            .set_id(query.id())
-            .set_message_type(MessageType::Response)
-            .add_queries(query.queries().to_vec())
-            .add_answer(Record::from_rdata(
-                query.queries()[0].name().clone(),
-                60,
-                RData::A(A("192.0.2.2".parse().unwrap())),
-            ));
-        answer
-            .extensions_mut()
+            .edns
             .get_or_insert_with(hickory_proto::op::Edns::new)
             .options_mut()
             .insert(EdnsOption::Unknown(8, vec![0, 1, 24, 12, 203, 0, 113]));
@@ -560,9 +557,9 @@ fn fallback_echo_uses_only_winning_supplier() {
         },
     );
     secondary.join().unwrap();
-    assert_eq!(response.answers()[0].data().to_string(), "192.0.2.2");
+    assert_eq!(response.answers[0].data.to_string(), "192.0.2.2");
     let EdnsOption::Subnet(subnet) = response
-        .extensions()
+        .edns
         .as_ref()
         .unwrap()
         .options()
@@ -593,7 +590,7 @@ fn ecs_scope_preserves_exit_and_local_terminal_completion() {
     );
     assert!(
         response
-            .extensions()
+            .edns
             .as_ref()
             .unwrap()
             .options()
@@ -614,10 +611,10 @@ fn ecs_scope_preserves_exit_and_local_terminal_completion() {
             )
         },
     );
-    assert_eq!(u16::from(response.response_code()), 2);
+    assert_eq!(u16::from(response.response_code), 2);
     assert!(
         response
-            .extensions()
+            .edns
             .as_ref()
             .unwrap()
             .options()
@@ -688,7 +685,7 @@ fn forwarded_ipv6_supplier_has_legal_echo() {
         Some(supplier_ecs(&actual)),
     );
     let EdnsOption::Subnet(subnet) = response
-        .extensions()
+        .edns
         .as_ref()
         .unwrap()
         .options()
@@ -723,10 +720,10 @@ fn enabled_cache_uses_current_policy_ecs_and_hit_has_no_echo_scope() {
         },
     );
     assert_eq!(ecs(&wire.unwrap()).unwrap().address, vec![203, 0, 113, 0]);
-    assert_eq!(response.answers()[0].data().to_string(), "192.0.2.1");
+    assert_eq!(response.answers[0].data.to_string(), "192.0.2.1");
     assert!(
         response
-            .extensions()
+            .edns
             .as_ref()
             .unwrap()
             .options()

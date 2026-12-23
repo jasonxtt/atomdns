@@ -1,7 +1,7 @@
 //! Same-key followers cannot replace the first lazy refresh's state or wire.
 use atomdns_native_host::{CacheTestClock, HostAssembly, HostOptions, compile_yaml};
 use atomdns_upstream_core::TransportCancellation;
-use hickory_proto::op::{Message, MessageType, Query};
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::A};
 use std::net::UdpSocket;
 use std::rc::Rc;
@@ -13,14 +13,13 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn query(marker: u8) -> Vec<u8> {
-    let mut message = Message::new();
-    message
-        .set_id(77)
-        .set_recursion_desired(true)
-        .add_query(Query::query(
-            Name::from_ascii("refresh.example.").unwrap(),
-            RecordType::A,
-        ));
+    let mut message = Message::new(0, MessageType::Query, OpCode::Query);
+    message.metadata.id = 77;
+    message.metadata.recursion_desired = true;
+    message.add_query(Query::query(
+        Name::from_ascii("refresh.example.").unwrap(),
+        RecordType::A,
+    ));
     let mut wire = message.to_vec().unwrap();
     wire[11] = 1;
     let body = [0, 8, 0, 7, 0, 1, 24, 0, 203, 0, 113, 253, 233, 0, 1, marker];
@@ -73,14 +72,13 @@ fn peer_loop(
             gate.recv_timeout(Duration::from_secs(3)).unwrap();
         }
         let request = Message::from_vec(&buffer[..len]).unwrap();
-        let mut response = Message::new();
-        response
-            .set_id(request.id())
-            .set_message_type(MessageType::Response)
-            .set_recursion_available(true)
-            .add_query(request.queries()[0].clone());
+        let mut response = Message::new(0, MessageType::Query, OpCode::Query);
+        response.metadata.id = request.id;
+        response.metadata.message_type = MessageType::Response;
+        response.metadata.recursion_available = true;
+        response.add_query(request.queries[0].clone());
         response.add_answer(Record::from_rdata(
-            request.queries()[0].name().clone(),
+            request.queries[0].name().clone(),
             if index == 0 { 1 } else { 60 },
             RData::A(A::new(192, 0, 2, 20 + u8::try_from(index).unwrap())),
         ));
@@ -134,8 +132,8 @@ fn run(tcp: bool) {
         let scope = stop.clone();
         let serving = tokio::task::spawn_local(async move { bound.serve(scope).await });
         assert_eq!(
-            dns(address, "127.0.0.2", 11, tcp).await.answers()[0]
-                .data()
+            dns(address, "127.0.0.2", 11, tcp).await.answers[0]
+                .data
                 .to_string(),
             "192.0.2.20"
         );
@@ -144,8 +142,8 @@ fn run(tcp: bool) {
             drop(tcp_send(address, "127.0.0.2", 42).await);
         } else {
             assert_eq!(
-                dns(address, "127.0.0.2", 42, false).await.answers()[0]
-                    .data()
+                dns(address, "127.0.0.2", 42, false).await.answers[0]
+                    .data
                     .to_string(),
                 "192.0.2.20"
             );
@@ -158,8 +156,8 @@ fn run(tcp: bool) {
         .await
         .unwrap();
         assert_eq!(
-            dns(address, "127.0.0.3", 99, tcp).await.answers()[0]
-                .data()
+            dns(address, "127.0.0.3", 99, tcp).await.answers[0]
+                .data
                 .to_string(),
             "192.0.2.20"
         );
@@ -168,8 +166,8 @@ fn run(tcp: bool) {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if cache.lookup(&query(42)).unwrap().is_some_and(|wire| {
-                    Message::from_vec(&wire).unwrap().answers()[0]
-                        .data()
+                    Message::from_vec(&wire).unwrap().answers[0]
+                        .data
                         .to_string()
                         == "192.0.2.21"
                 }) {
@@ -181,8 +179,8 @@ fn run(tcp: bool) {
         .await
         .unwrap();
         assert_eq!(
-            dns(address, "127.0.0.3", 99, tcp).await.answers()[0]
-                .data()
+            dns(address, "127.0.0.3", 99, tcp).await.answers[0]
+                .data
                 .to_string(),
             "192.0.2.21"
         );

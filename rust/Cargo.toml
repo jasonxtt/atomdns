@@ -12,14 +12,16 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 license = "GPL-3.0-only"
-rust-version = "1.87"
+rust-version = "1.89"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
-all = "deny"
-pedantic = "deny"
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+# Let chains (Rust 1.88) would flatten these; the code written before them nests these on purpose.
+collapsible_if = "allow"
 
 # One optimisation unit across all crates: smaller, faster code, and less of
 # the program mapped into memory (its code pages count towards RSS).

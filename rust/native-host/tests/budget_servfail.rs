@@ -5,7 +5,7 @@ use atomdns_native_host::{
     QueryTerminalOutcome, ResponseSource, ResponseState, TcpServer, UdpServer, compile_yaml,
 };
 use atomdns_upstream_core::TransportCancellation;
-use hickory_proto::op::{Edns, Message, Query};
+use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RecordType, rdata::opt::EdnsCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -162,18 +162,17 @@ fn run(path: &str, tcp: bool, edns: bool, cancel: bool) {
 }
 
 fn query(path: &str, edns: bool) -> Message {
-    let mut query = Message::new();
-    query
-        .set_id(0x1234)
-        .set_recursion_desired(true)
-        .add_query(Query::query(
-            Name::from_ascii("budget.example.").unwrap(),
-            if path == "preference" {
-                RecordType::AAAA
-            } else {
-                RecordType::A
-            },
-        ));
+    let mut query = Message::new(0, MessageType::Query, OpCode::Query);
+    query.metadata.id = 0x1234;
+    query.metadata.recursion_desired = true;
+    query.add_query(Query::query(
+        Name::from_ascii("budget.example.").unwrap(),
+        if path == "preference" {
+            RecordType::AAAA
+        } else {
+            RecordType::A
+        },
+    ));
     if edns {
         let mut opt = Edns::new();
         opt.set_max_payload(1232).set_dnssec_ok(true);
@@ -194,20 +193,19 @@ fn assert_answer(
     } else {
         2
     };
-    assert_eq!(u16::from(response.response_code()), rcode, "{path}");
-    assert_eq!(response.id(), query.id());
+    assert_eq!(u16::from(response.response_code), rcode, "{path}");
+    assert_eq!(response.id, query.id);
     assert_eq!(
-        response.queries(),
-        query.queries(),
+        response.queries, query.queries,
         "restore admission question"
     );
-    assert!(response.answers().is_empty());
+    assert!(response.answers.is_empty());
     if matches!(
         path,
         "ecs" | "quick_ecs" | "redirect" | "fallback" | "preference" | "sleep"
     ) {
-        assert_eq!(response.extensions().is_some(), edns);
-        if let Some(opt) = response.extensions() {
+        assert_eq!(response.edns.is_some(), edns);
+        if let Some(opt) = &response.edns {
             assert_eq!(opt.max_payload(), 1232);
             assert!(opt.flags().dnssec_ok);
             assert!(opt.options().get(EdnsCode::Subnet).is_none());

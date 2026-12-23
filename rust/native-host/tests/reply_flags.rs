@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use atomdns_native_host::{HostAssembly, HostOptions, TcpServer, UdpServer, compile_yaml};
 use atomdns_upstream_core::TransportCancellation;
-use hickory_proto::op::{Message, Query};
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RecordType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -54,15 +54,14 @@ plugins:
 }
 
 fn query(rd: bool, cd: bool) -> Message {
-    let mut query = Message::new();
-    query
-        .set_id(0x4321)
-        .set_recursion_desired(rd)
-        .set_checking_disabled(cd)
-        .add_query(Query::query(
-            Name::from_ascii("flags.example.").unwrap(),
-            RecordType::A,
-        ));
+    let mut query = Message::new(0, MessageType::Query, OpCode::Query);
+    query.metadata.id = 0x4321;
+    query.metadata.recursion_desired = rd;
+    query.metadata.checking_disabled = cd;
+    query.add_query(Query::query(
+        Name::from_ascii("flags.example.").unwrap(),
+        RecordType::A,
+    ));
     query
 }
 
@@ -128,13 +127,13 @@ fn run(path: &str, rcode: u16, tcp: bool, rd: bool, cd: bool) {
 
         let label = format!("{path} tcp={tcp} rd={rd} cd={cd}");
         let reply = Message::from_vec(&response).unwrap();
-        assert_eq!(u16::from(reply.response_code()), rcode, "{label}");
-        assert_eq!(reply.id(), request.id(), "{label}");
-        assert_eq!(reply.queries(), request.queries(), "{label}");
-        assert_eq!(reply.recursion_desired(), rd, "{label}: RD");
-        assert_eq!(reply.checking_disabled(), cd, "{label}: CD");
-        assert!(reply.recursion_available(), "{label}: RA");
-        assert!(!reply.authentic_data(), "{label}: AD");
+        assert_eq!(u16::from(reply.response_code), rcode, "{label}");
+        assert_eq!(reply.id, request.id, "{label}");
+        assert_eq!(reply.queries, request.queries, "{label}");
+        assert_eq!(reply.recursion_desired, rd, "{label}: RD");
+        assert_eq!(reply.checking_disabled, cd, "{label}: CD");
+        assert!(reply.recursion_available, "{label}: RA");
+        assert!(!reply.authentic_data, "{label}: AD");
         // The raw bits, not only the decoded view.
         assert_eq!(response[2] & 0x81, if rd { 0x81 } else { 0x80 }, "{label}");
         assert_eq!(response[3] & 0x90, if cd { 0x90 } else { 0x80 }, "{label}");

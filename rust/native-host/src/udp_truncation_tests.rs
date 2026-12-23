@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use atomdns_upstream_core::TransportCancellation;
-use hickory_proto::op::{Edns, Message, MessageType, Query};
+use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::A};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -10,14 +10,13 @@ use tokio::net::{TcpStream, UdpSocket};
 use crate::{CacheStatus, HostAssembly, ListenerKind, TcpServer, UdpServer};
 
 fn query(id: u16, size: Option<u16>) -> Vec<u8> {
-    let mut message = Message::new();
-    message
-        .set_id(id)
-        .set_recursion_desired(true)
-        .add_query(Query::query(
-            Name::from_ascii("large.example.com.").unwrap(),
-            RecordType::A,
-        ));
+    let mut message = Message::new(0, MessageType::Query, OpCode::Query);
+    message.metadata.id = id;
+    message.metadata.recursion_desired = true;
+    message.add_query(Query::query(
+        Name::from_ascii("large.example.com.").unwrap(),
+        RecordType::A,
+    ));
     if let Some(size) = size {
         let mut opt = Edns::new();
         opt.set_max_payload(size);
@@ -28,16 +27,15 @@ fn query(id: u16, size: Option<u16>) -> Vec<u8> {
 
 fn answer(query: &[u8]) -> Vec<u8> {
     let request = Message::from_vec(query).unwrap();
-    let mut message = Message::new();
-    message
-        .set_id(request.id())
-        .set_message_type(MessageType::Response)
-        .set_recursion_desired(true)
-        .set_recursion_available(true)
-        .add_queries(request.queries().iter().cloned());
+    let mut message = Message::new(0, MessageType::Query, OpCode::Query);
+    message.metadata.id = request.id;
+    message.metadata.message_type = MessageType::Response;
+    message.metadata.recursion_desired = true;
+    message.metadata.recursion_available = true;
+    message.add_queries(request.queries.iter().cloned());
     for index in 1..=96 {
         message.add_answer(Record::from_rdata(
-            request.queries()[0].name().clone(),
+            request.queries[0].name().clone(),
             60,
             RData::A(A::new(192, 0, 2, index)),
         ));
@@ -171,14 +169,14 @@ plugins:
             );
             let response =
                 decode_fixture(&buffer[..size], rejected_additional && budget == Some(4096));
-            assert_eq!(response.id(), u16::try_from(index).unwrap());
-            assert_eq!(response.truncated(), budget != Some(4096));
+            assert_eq!(response.id, u16::try_from(index).unwrap());
+            assert_eq!(response.truncation, budget != Some(4096));
             // The cached supplier response has no OPT; EDNS admission changes
             // this client's budget without fabricating supplier options.
             if budget.is_none() {
-                assert!(response.extensions().is_none());
+                assert!(response.edns.is_none());
             }
-            counts.push(response.answers().len());
+            counts.push(response.answers.len());
         }
         if rejected_additional {
             assert_eq!(counts, [0, 0, 96, 0]);
@@ -201,8 +199,8 @@ plugins:
             .await
             .unwrap();
         let response = decode_fixture(&buffer[..usize::from(size)], rejected_additional);
-        assert!(!response.truncated());
-        assert_eq!(response.answers().len(), 96);
+        assert!(!response.truncation);
+        assert_eq!(response.answers.len(), 96);
         assert_eq!(
             calls.get(),
             1,

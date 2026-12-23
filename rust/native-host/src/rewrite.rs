@@ -480,8 +480,8 @@ impl Rewrite {
             return Resolved::Failed;
         };
         match Message::from_vec(&response) {
-            Ok(message) if message.response_code() == ResponseCode::NoError => {
-                Resolved::Answers(message.answers().to_vec())
+            Ok(message) if message.response_code == ResponseCode::NoError => {
+                Resolved::Answers(message.answers)
             }
             _ => Resolved::Failed,
         }
@@ -587,18 +587,15 @@ fn ip_response(state: &ExecutionState, raw: &[u8], ip: IpAddr, qtype: u16) -> Op
 fn upstream_query(domain: &str, qtype: u16, raw: &[u8]) -> Option<Vec<u8>> {
     let original = Message::from_vec(raw).ok()?;
     let dnssec_ok = original
-        .extensions()
+        .edns
         .as_ref()
         .is_some_and(|edns| edns.flags().dnssec_ok);
     let mut id = [0_u8; 2];
     getrandom::fill(&mut id).ok()?;
-    let mut query = Message::new();
-    query.set_id(u16::from_be_bytes(id));
-    query.set_message_type(MessageType::Query);
-    query.set_op_code(OpCode::Query);
-    query.set_recursion_desired(original.recursion_desired());
-    query.set_authentic_data(original.authentic_data());
-    query.set_checking_disabled(original.checking_disabled());
+    let mut query = Message::new(u16::from_be_bytes(id), MessageType::Query, OpCode::Query);
+    query.metadata.recursion_desired = original.recursion_desired;
+    query.metadata.authentic_data = original.authentic_data;
+    query.metadata.checking_disabled = original.checking_disabled;
     query.add_query(hickory_proto::op::Query::query(
         Name::from_ascii(domain).ok()?,
         RecordType::from(qtype),
@@ -614,19 +611,15 @@ fn upstream_query(domain: &str, qtype: u16, raw: &[u8]) -> Option<Vec<u8>> {
 /// server's answers, every TTL fixed.
 fn domain_response(raw: &[u8], answers: &[hickory_proto::rr::Record]) -> Option<Vec<u8>> {
     let original = Message::from_vec(raw).ok()?;
-    let mut reply = Message::new();
-    reply.set_id(original.id());
-    reply.set_message_type(MessageType::Response);
-    reply.set_op_code(original.op_code());
-    reply.set_recursion_desired(original.recursion_desired());
-    reply.set_checking_disabled(original.checking_disabled());
-    reply.set_response_code(ResponseCode::NoError);
-    for query in original.queries() {
+    let mut reply = Message::response(original.id, original.op_code);
+    reply.metadata.recursion_desired = original.recursion_desired;
+    reply.metadata.checking_disabled = original.checking_disabled;
+    for query in &original.queries {
         reply.add_query(query.clone());
     }
     for answer in answers {
         let mut answer = answer.clone();
-        answer.set_ttl(FIXED_TTL);
+        answer.ttl = FIXED_TTL;
         reply.add_answer(answer);
     }
     reply.to_vec().ok()

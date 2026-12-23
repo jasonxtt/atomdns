@@ -63,11 +63,11 @@ fn free_port() -> u16 {
 }
 
 fn make_query(name: &str, qtype: RecordType) -> Vec<u8> {
-    let mut msg = Message::new();
-    msg.set_id(0x1234)
-        .set_message_type(MessageType::Query)
-        .set_op_code(OpCode::Query)
-        .set_recursion_desired(true);
+    let mut msg = Message::new(0, MessageType::Query, OpCode::Query);
+    msg.metadata.id = 0x1234;
+    msg.metadata.message_type = MessageType::Query;
+    msg.metadata.op_code = OpCode::Query;
+    msg.metadata.recursion_desired = true;
     let mut q = hickory_proto::op::Query::new();
     q.set_name(Name::from_ascii(name).unwrap())
         .set_query_type(qtype);
@@ -77,15 +77,14 @@ fn make_query(name: &str, qtype: RecordType) -> Vec<u8> {
 
 fn make_a_reply(req: &[u8], ips: &[Ipv4Addr], ttl: u32) -> Vec<u8> {
     let query = Message::from_vec(req).unwrap();
-    let mut reply = Message::new();
-    reply
-        .set_id(query.id())
-        .set_message_type(MessageType::Response)
-        .set_op_code(OpCode::Query)
-        .set_recursion_desired(true)
-        .set_recursion_available(true)
-        .set_response_code(ResponseCode::NoError);
-    let q = query.queries()[0].clone();
+    let mut reply = Message::new(0, MessageType::Query, OpCode::Query);
+    reply.metadata.id = query.id;
+    reply.metadata.message_type = MessageType::Response;
+    reply.metadata.op_code = OpCode::Query;
+    reply.metadata.recursion_desired = true;
+    reply.metadata.recursion_available = true;
+    reply.metadata.response_code = ResponseCode::NoError;
+    let q = query.queries[0].clone();
     let qname = q.name().clone();
     let qtype = q.query_type();
     reply.add_query(q);
@@ -108,14 +107,14 @@ async fn dns_query(port: u16, name: &str, qtype: RecordType) -> (ResponseCode, V
         .unwrap();
     let msg = Message::from_vec(&buf[..n]).unwrap();
     let ips = msg
-        .answers()
+        .answers
         .iter()
-        .filter_map(|rec| match rec.data() {
+        .filter_map(|rec| match rec.data {
             RData::A(a) => Some(a.0),
             _ => None,
         })
         .collect();
-    (msg.response_code(), ips)
+    (msg.response_code, ips)
 }
 
 async fn http(port: u16, method: &str, path: &str, body: &str) -> (u16, String) {
@@ -181,7 +180,7 @@ impl MockDns {
                 hits_bg.fetch_add(1, Ordering::SeqCst);
                 let req = &buf[..n];
                 let msg = Message::from_vec(req).unwrap();
-                let qname = msg.queries()[0]
+                let qname = msg.queries[0]
                     .name()
                     .to_ascii()
                     .trim_end_matches('.')

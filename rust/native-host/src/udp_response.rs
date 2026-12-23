@@ -1,8 +1,8 @@
 //! Client-specific UDP presentation, after execution and full cache publication.
+use hickory_proto::ProtoError;
 use hickory_proto::op::Message;
 use hickory_proto::rr::{Record, RecordType};
 use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
-use hickory_proto::{ProtoError, ProtoErrorKind};
 
 /// Admission already validated the question. Malformed/unsupported OPT profiles
 /// keep the ordinary 512-byte error-response budget rather than supplying one.
@@ -74,17 +74,18 @@ pub(crate) fn limit_response(wire: Vec<u8>, limit: usize) -> Result<(Vec<u8>, bo
         return Ok((wire, false));
     }
     let message = Message::from_vec(&wire)?;
-    if message
-        .signature()
-        .last()
-        .or_else(|| message.additionals().last())
-        .is_some_and(|record| record.record_type() == RecordType::TSIG)
+    // Without hickory's DNSSEC feature a TSIG stays an ordinary last additional.
+    if message.signature().is_some()
+        || message
+            .additionals
+            .last()
+            .is_some_and(|record| record.record_type() == RecordType::TSIG)
     {
         // A signed response cannot be repacked without breaking its MAC.
         return Ok((wire, false));
     }
     let opt = message
-        .extensions()
+        .edns
         .as_ref()
         .map(|edns| Record::from(edns).to_bytes())
         .transpose()?;
@@ -94,7 +95,7 @@ pub(crate) fn limit_response(wire: Vec<u8>, limit: usize) -> Result<(Vec<u8>, bo
     let mut output = Vec::with_capacity(limit.min(wire.len()));
     let mut encoder = BinEncoder::new(&mut output);
     encoder.emit_vec(&wire[..12])?;
-    for question in message.queries() {
+    for question in &message.queries {
         question.emit(&mut encoder)?;
     }
     if encoder.len() > budget {
@@ -102,20 +103,12 @@ pub(crate) fn limit_response(wire: Vec<u8>, limit: usize) -> Result<(Vec<u8>, bo
     }
     let mut counts = [0_u16; 3];
     let mut removed = false;
-    'sections: for (section, records) in [
-        message.answers(),
-        message.name_servers(),
-        message.additionals(),
-    ]
-    .into_iter()
-    .enumerate()
+    'sections: for (section, records) in
+        [&message.answers, &message.authorities, &message.additionals]
+            .into_iter()
+            .enumerate()
     {
-        let signatures = if section == 2 {
-            message.signature()
-        } else {
-            &[]
-        };
-        for record in records.iter().chain(signatures) {
+        for record in records {
             let offset = encoder.offset();
             let emitted = record.emit(&mut encoder);
             match emitted {
@@ -126,7 +119,7 @@ pub(crate) fn limit_response(wire: Vec<u8>, limit: usize) -> Result<(Vec<u8>, bo
                     removed = true;
                     break 'sections;
                 }
-                Err(error) if matches!(error.kind(), ProtoErrorKind::MaxBufferSizeExceeded(_)) => {
+                Err(ProtoError::MaxBufferSizeExceeded(_)) => {
                     encoder.set_offset(offset);
                     encoder.trim();
                     removed = true;
@@ -157,21 +150,20 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use super::*;
-    use hickory_proto::op::{Edns, MessageType, Query};
+    use hickory_proto::op::{Edns, MessageType, OpCode, Query};
     use hickory_proto::rr::{
         DNSClass, Name, RData,
         rdata::{A, NULL},
     };
 
     fn message() -> Message {
-        let mut message = Message::new();
-        message
-            .set_id(7)
-            .set_message_type(MessageType::Response)
-            .add_query(Query::query(
-                Name::from_ascii("large.example.com.").unwrap(),
-                RecordType::A,
-            ));
+        let mut message = Message::new(0, MessageType::Query, OpCode::Query);
+        message.metadata.id = 7;
+        message.metadata.message_type = MessageType::Response;
+        message.add_query(Query::query(
+            Name::from_ascii("large.example.com.").unwrap(),
+            RecordType::A,
+        ));
         message
     }
 
@@ -251,7 +243,7 @@ mod tests {
         let mut message = message();
         message.add_answer(opaque(0));
         let overhead = message.to_vec().unwrap().len();
-        message.answers_mut().clear();
+        message.answers.clear();
         message.add_answer(opaque(512 - overhead));
         let wire = message.to_vec().unwrap();
         assert_eq!(wire.len(), 512);
@@ -270,15 +262,15 @@ mod tests {
         }
         let mut wire = Vec::new();
         let mut encoder = BinEncoder::new(&mut wire);
-        encoder.set_canonical_names(true);
+        encoder.set_name_encoding(hickory_proto::serialize::binary::NameEncoding::Uncompressed);
         message.emit(&mut encoder).unwrap();
         assert!(wire.len() > 512);
         let (wire, changed) = check("compression_only", wire, 512);
         assert!(!changed);
         assert!(wire.len() <= 512);
         let response = Message::from_vec(&wire).unwrap();
-        assert_eq!(response.answers().len(), 20);
-        assert!(!response.truncated());
+        assert_eq!(response.answers.len(), 20);
+        assert!(!response.truncation);
     }
 
     #[test]
@@ -286,14 +278,14 @@ mod tests {
         let mut message = message();
         message
             .add_answer(opaque(600))
-            .add_name_server(address())
+            .add_authority(address())
             .add_additional(address());
         let (wire, changed) = check("single_rr_too_large", message.to_vec().unwrap(), 512);
         let response = Message::from_vec(&wire).unwrap();
-        assert!(changed && response.truncated());
-        assert!(response.answers().is_empty());
-        assert!(response.name_servers().is_empty());
-        assert!(response.additionals().is_empty());
+        assert!(changed && response.truncation);
+        assert!(response.answers.is_empty());
+        assert!(response.authorities.is_empty());
+        assert!(response.additionals.is_empty());
     }
 
     #[test]
@@ -301,14 +293,14 @@ mod tests {
         let mut message = message();
         message
             .add_answer(address())
-            .add_name_server(address())
+            .add_authority(address())
             .add_additional(opaque(600));
         let (wire, _) = check("additional_only", message.to_vec().unwrap(), 512);
         let response = Message::from_vec(&wire).unwrap();
-        assert_eq!(response.answers().len(), 1);
-        assert_eq!(response.name_servers().len(), 1);
-        assert!(response.additionals().is_empty());
-        assert!(response.truncated());
+        assert_eq!(response.answers.len(), 1);
+        assert_eq!(response.authorities.len(), 1);
+        assert!(response.additionals.is_empty());
+        assert!(response.truncation);
     }
 
     #[test]
@@ -316,16 +308,16 @@ mod tests {
         let mut message = message();
         message.add_answer(opaque(0));
         let overhead = message.to_vec().unwrap().len();
-        message.answers_mut().clear();
+        message.answers.clear();
         message.add_answer(opaque(512 - overhead));
         let mut opt = Edns::new();
         opt.set_max_payload(4096).set_dnssec_ok(true);
         message.set_edns(opt);
         let (wire, _) = check("reserve_opt", message.to_vec().unwrap(), 512);
         let response = Message::from_vec(&wire).unwrap();
-        assert!(response.truncated());
-        assert!(response.answers().is_empty());
-        let opt = response.extensions().as_ref().unwrap();
+        assert!(response.truncation);
+        assert!(response.answers.is_empty());
+        let opt = response.edns.as_ref().unwrap();
         assert_eq!(opt.max_payload(), 4096);
         assert!(opt.flags().dnssec_ok);
         assert!(wire.len() <= 512);
@@ -334,7 +326,8 @@ mod tests {
     #[test]
     fn budgets_512_1232_4096_keep_section_prefixes() {
         let mut message = message();
-        for _ in 0..200 {
+        // The encoder compresses at most 120 names of a message.
+        for _ in 0..110 {
             message.add_answer(address());
         }
         let mut counts = Vec::new();
@@ -342,17 +335,17 @@ mod tests {
             let (wire, _) = check(&format!("budget_{limit}"), message.to_vec().unwrap(), limit);
             assert!(wire.len() <= limit);
             let response = Message::from_vec(&wire).unwrap();
-            assert_eq!(response.truncated(), limit != 4096);
-            counts.push(response.answers().len());
+            assert_eq!(response.truncation, limit != 4096);
+            counts.push(response.answers.len());
         }
         assert!(counts[0] < counts[1] && counts[1] < counts[2]);
-        assert_eq!(counts[2], 200);
+        assert_eq!(counts[2], 110);
     }
 
     #[test]
     fn upstream_tc_is_never_cleared() {
         let mut message = message();
-        message.set_truncated(true);
+        message.metadata.truncation = true;
         for _ in 0..96 {
             message.add_answer(address());
         }
@@ -362,7 +355,7 @@ mod tests {
                 message.to_vec().unwrap(),
                 limit,
             );
-            assert!(Message::from_vec(&wire).unwrap().truncated());
+            assert!(Message::from_vec(&wire).unwrap().truncation);
         }
     }
 
@@ -382,7 +375,7 @@ mod tests {
                 rdata: NULL::with(data),
             },
         );
-        signature.set_dns_class(DNSClass::ANY);
+        signature.dns_class = DNSClass::ANY;
         message.add_additional(signature);
         let original = message.to_vec().unwrap();
         let (wire, changed) = check("tsig", original.clone(), 512);
@@ -394,7 +387,7 @@ mod tests {
     fn original_client_opt_controls_limit_with_a_512_floor() {
         for size in [0, 100, 511, 512, 1232, 4096] {
             let mut query = message();
-            query.set_message_type(MessageType::Query);
+            query.metadata.message_type = MessageType::Query;
             let mut opt = Edns::new();
             opt.set_max_payload(size);
             query.set_edns(opt);
@@ -409,7 +402,7 @@ mod tests {
     #[test]
     fn undecodable_oversized_response_falls_back_to_original_question_and_header() {
         let mut query = message();
-        query.set_message_type(MessageType::Query);
+        query.metadata.message_type = MessageType::Query;
         let query = query.to_vec().unwrap();
         let mut wire = message().to_vec().unwrap();
         wire[3] |= 0x83; // Preserve RA and NXDOMAIN from the response header.
@@ -428,13 +421,13 @@ mod tests {
         let (output, changed) = prepare_response(wire, 512, &query).unwrap();
         assert!(changed);
         assert_eq!(output, expected);
-        assert!(Message::from_vec(&output).unwrap().truncated());
+        assert!(Message::from_vec(&output).unwrap().truncation);
     }
 
     #[test]
     fn tc_fallback_keeps_the_response_header_rd_and_cd() {
         let mut query = message();
-        query.set_message_type(MessageType::Query);
+        query.metadata.message_type = MessageType::Query;
         let query = query.to_vec().unwrap();
         let mut wire = message().to_vec().unwrap();
         wire[2] |= 0x01; // RD
@@ -452,7 +445,7 @@ mod tests {
     #[test]
     fn oversized_opt_uses_the_same_minimal_tc_fallback() {
         let mut query = message();
-        query.set_message_type(MessageType::Query);
+        query.metadata.message_type = MessageType::Query;
         let query = query.to_vec().unwrap();
         let mut wire = message().to_vec().unwrap();
         wire[10..12].copy_from_slice(&1_u16.to_be_bytes());
@@ -464,7 +457,7 @@ mod tests {
         assert!(limit_response(wire.clone(), 512).is_err());
         let (output, changed) = prepare_response(wire, 512, &query).unwrap();
         let response = Message::from_vec(&output).unwrap();
-        assert!(changed && response.truncated());
+        assert!(changed && response.truncation);
         assert_eq!(&output[12..], &query[12..]);
         assert_eq!(&output[6..12], &[0; 6]);
         assert!(output.len() <= 512);
